@@ -3,18 +3,64 @@
 <head>
 <meta charset="utf-8">
 <title>Retcon</title>
-<meta name="claude:search" content="Retcon is a tool that takes one wrong action out of a database's history and keeps everything that did not depend on it. This page runs it live on a small invented shop staffed by agents: click any action on a transit-map timeline, take it out or change it, and see who was affected and what to put right. Undo for AI agents, time machine for databases, what-if replay.">
+<meta name="claude:search" content="Retcon takes one wrong action out of a database's history and keeps everything that did not depend on it. The page opens on an illustrated night mountain search run by ten AI agents, where correcting one word moves the teams. Below, it runs live on an invented shop: click any stop on a transit-map timeline, change it and see who was affected. Undo for AI agents, time machine for databases, what-if replay.">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;800&display=swap">
 <link rel="stylesheet" href="studio/style.css">
 </head>
 <body>
-<section class="hero">
-  <header><b>Retcon</b><nav><a href="#people">Who was affected</a><a href="#proof">Check it</a><a href="#how">How it works</a></nav></header>
+<section class="night" id="night">
+  <header><b>Retcon</b><nav><a href="#agents">The ten agents</a><a href="#shop">Try it live</a><a href="#proof">Check it</a><a href="#how">How it works</a><a href="#yours">Use it</a></nav></header>
+  <div class="open">
+    <h1>One wrong word sent the rope team up the wrong mountain</h1>
+    <p>Ten AI agents ran a night search for a missing hiker, in a simulation. They shared one database. The first note in it said her phone was last seen on Raven Ridge. It was in Mill Gully, and nobody noticed.</p>
+  </div>
+  <div class="scene" id="scene" data-now="was">
+    <svg viewBox="0 0 1000 560" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0c1738"/><stop offset="1" stop-color="#3a5590"/></linearGradient>
+        <linearGradient id="snow" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#dfeaff"/><stop offset="1" stop-color="#7f9bd0"/></linearGradient>
+        <linearGradient id="rock" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3f558c"/><stop offset="1" stop-color="#1c2a56"/></linearGradient>
+        <linearGradient id="near" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9db5e2"/><stop offset="1" stop-color="#5b76b3"/></linearGradient>
+        <path id="fir" d="M0-34 7-20 4-20 11-8 6-8 13 5-13 5-6-8-11-8-4-20-7-20Z"/>
+      </defs>
+      <path fill="url(#sky)" d="M0 0h1000v560H0z"/>
+      <path fill="#3d5892" d="M0 270Q60 215 110 235T215 170Q250 150 290 200T400 185Q450 130 500 175T610 200Q660 160 720 190L1000 150V560H0z"/>
+      <path fill="url(#rock)" d="M520 420Q590 330 640 285Q668 262 690 205L730 128Q742 112 752 84L772 40Q782 26 794 46L822 98Q836 130 862 146L906 214Q940 250 1000 268V560H470z"/>
+      <path fill="url(#snow)" d="M520 420Q590 330 640 285Q668 262 690 205L730 128Q742 112 752 84L772 40Q782 26 786 40L778 104L792 150L764 204L776 262L738 318L748 372L700 440L470 520z"/>
+      <path fill="#dfeaff" opacity=".55" d="M822 98Q836 130 862 146L906 214L884 206L868 178L846 168zM940 250Q966 262 1000 268V300L958 282z"/>
+      <path fill="#6c88c4" d="M0 330Q70 262 130 258Q180 256 212 300L250 372Q300 330 360 318Q430 296 500 330T640 392L720 560H0z"/>
+      <path fill="url(#snow)" d="M0 330Q70 262 130 258Q180 256 212 300L196 338L168 330L142 372L98 360L52 412L0 420zM300 338Q330 324 360 318Q430 296 500 330Q520 342 540 352Q470 344 438 360Q360 352 300 338z"/>
+      <ellipse cx="447" cy="352" rx="58" ry="10" fill="#c9f1ff"/><ellipse cx="452" cy="350" rx="40" ry="5" fill="#effbff"/>
+      <path fill="#22335f" d="M212 300L250 372L292 338Q276 392 262 430T238 560H150Q196 470 206 420T196 338z"/>
+      <path fill="#bfe6ff" d="M236 372Q246 392 236 414T226 462Q222 500 200 560H226Q240 500 246 468T256 414Q260 390 250 372z"/>
+      <path fill="url(#near)" d="M0 452Q110 420 190 470T400 480Q560 440 700 478T1000 430V560H0z"/>
+      <path fill="#44598f" d="M770 470h40v-16h38v-16h42v-14h44v-10h66v120H740z"/><path fill="#2b3c6e" d="M770 470h40v8h-40zM810 454h38v8h-38zM848 438h42v8h-42zM890 424h44v8h-44z"/><path fill="#0d1636" d="M862 496q0-22 13-22t13 22v14h-26zM924 482q0-20 12-20t12 20v14h-24z"/>
+      <g fill="#142247" id="firs"></g>
+      <path fill="#101b3d" d="M470 494l34-24 34 24v32h-68z"/><path fill="#dfeaff" d="M462 498l42-32 42 32-6 4-36-26-36 26z"/><path fill="#ffd66b" d="M480 502h14v12h-14zM512 502h14v12h-14z"/>
+      <path fill="#dfe9fb" d="M0 528Q200 500 420 524T760 520T1000 512V560H0z"/>
+    </svg>
+    <i class="gust" aria-hidden="true"></i><i class="gust two" aria-hidden="true"></i>
+    <b class="place" style="left:79%;top:3%">Raven Ridge</b><b class="place" style="left:20%;top:41%">Mill Gully</b><b class="place" style="left:45%;top:49%">Upper Tarn</b><b class="place dark" style="left:89%;top:93%">Old Quarry</b><b class="place dark" style="left:50.4%;top:95%">Base</b>
+    <i class="ring-phone"></i><span class="tag phone">Phone, 14:52</span>
+    <span class="tag drone">Drone, 04:00</span>
+    <span class="crew alder"><i></i><i></i><i></i><i></i><i></i><em>Alder, ropes</em></span>
+    <span class="crew birch"><i></i><i></i><i></i><i></i><em>Birch, dogs</em></span>
+    <span class="crew cedar"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><em>Cedar, on foot</em></span>
+  </div>
+  <div class="note">
+    <p><span>Intake, 17:05</span> “Her phone last connected at 14:52, in a 300 m circle.” Place: <b id="word"><s>Raven Ridge</s> <ins>Mill Gully</ins></b></p>
+    <button class="main" id="fix">Correct that one word</button>
+  </div>
+</section>
+
+<section class="white" id="agents"><div class="in" id="crew"></div></section>
+
+<section class="hero" id="shop">
   <div class="open">
     <div>
-      <h1 id="title">On Tuesday, an agent recalled the wrong kettle</h1>
-      <p id="lede">Fernwood Home is an invented shop run by agents. A supplier wrote that the <b>Alta</b> kettle can overheat. The inbox agent marked the <b>Alto</b> instead. It is now Friday night, and <span id="since">a lot</span> has happened since.</p>
+      <h2 id="title">On Tuesday, an agent recalled the wrong kettle</h2>
+      <p id="lede">The search was recorded. This one runs live in your browser. Fernwood Home is an invented shop run by agents, and you can change any moment of its week. A supplier wrote that the <b>Alta</b> kettle can overheat. The inbox agent marked the <b>Alto</b> instead. It is now Friday night, and <span id="since">a lot</span> has happened since.</p>
     </div>
     <div class="acts" id="acts">
       <button class="main" id="amend">Make it the right kettle</button>
@@ -57,8 +103,23 @@
     <li>People react to things. It doesn't guess what a customer would have done differently, only what your system would have.</li>
   </ul>
 </div></section>
-<div id="yours"></div>
+<section class="white" id="yours"><div class="in">
+  <h2>Use it on a database you already have</h2>
+  <p>Point it at a SQLite file. It adds its own tables and triggers and leaves yours alone, and changes made by programs that have never heard of it are recorded too. It needs Node 22 and nothing else.</p>
+  <div class="use">
+    <div><h3>Start watching</h3><pre>git clone https://github.com/rajat1299/claude-experiment retcon
+node retcon/src/cli.js init app.db</pre></div>
+    <div><h3>Let your agents work through it</h3><p>Any agent that speaks MCP gets tools to look, change and send. It never needs to know Retcon is there.</p><pre>{ "command": "node",
+  "args": ["retcon/src/cli.js", "mcp", "app.db",
+           "--as", "Dispatcher"] }</pre></div>
+    <div><h3>Fix something from last Tuesday</h3><p>Without <code>--apply</code> it only tells you what would happen.</p><pre>node retcon/src/cli.js log app.db
+node retcon/src/cli.js undo app.db 65
+node retcon/src/cli.js undo app.db 65 --apply</pre></div>
+    <div><h3>Or see it all on a map</h3><p>Studio opens the timeline from this page on your own data, on your own machine. Nothing is uploaded.</p><pre>node retcon/src/cli.js studio app.db</pre></div>
+  </div>
+</div></section>
 <script defer src="studio/vendor/sql-wasm-inline.js"></script>
+<script type="module" src="studio/rescue.js"></script>
 <script type="module" src="studio/demo.js"></script>
 </body>
 </html>

@@ -109,7 +109,7 @@ export class Retcon {
         rec.net.clear(); rec.effects = []; rec.pins = {};
       }
       raw.exec('RELEASE action');
-      this.append({ id, rev: 0, pos: id, ts, actor, session, name, input: clean, code: codeOf(fn), state: error ? 'failed' : 'ok', error: error?.message ?? null, result, rec, note: note ?? rec.said });
+      this.append({ id, rev: 0, pos: id, ts, actor, session, name, input: clean, code: codeOf(name, fn), state: error ? 'failed' : 'ok', error: error?.message ?? null, result, rec, note: note ?? rec.said });
       for (const e of rec.effects) raw.all('INSERT INTO _retcon_effects(id,action,kind,want) VALUES(?,?,?,?)', [e.id, id, e.kind, dump(e.payload)]);
       raw.exec('COMMIT');
       if (error) throw Object.assign(error, { action: id });
@@ -251,12 +251,13 @@ export class Retcon {
   /** Settled history can be long. This is how much of it there is. */
   size() { return this.raw.all("SELECT count(*) FROM _retcon_log WHERE ended IS NULL").rows[0][0]; }
 
-  codeOf(fn) { return codeOf(fn); }
+  codeOf(name, fn) { return codeOf(name, fn); }
 
   close() { this.raw.close(); }
 }
 
-export const codeOf = (fn) => hash(String(fn)).toString(36);
+// Retcon's own steps (@look, @do, @effect) mean the same thing in every version, so upgrading must not look like new code.
+export const codeOf = (name, fn) => (name[0] === '@' ? name : hash(String(fn)).toString(36));
 
 const JSONS = new Set(['input', 'result', 'tables', 'ops', 'changes', 'pins', 'effects']);
 export const unpack = (cols, row) => Object.fromEntries(cols.map((c, i) => [c, JSONS.has(c) ? load(row[i]) : row[i]]));

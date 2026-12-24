@@ -262,7 +262,7 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
         }
         if (!now) {
           if (!step) asked = true;
-          if (handlers[a.name]) { now = await execute(a, old, job, input); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
+          if (handlers[a.name]) { now = await execute(a, old, job, input); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(a.name, handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
           else if (job?.type === 'insert' || job?.type === 'amend') throw new Error(`No handler named "${a.name}", so this action cannot be run.`);
           else { now = await repeat(a, old, job); outcome = 'held'; count.held++; reason = 'No code is registered for this action, so it was repeated as it was.'; }
           if (verdict?.verdict === 'hold') { outcome = 'held'; count.held++; reason = 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
