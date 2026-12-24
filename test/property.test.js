@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { open } from '../src/index.js';
+import { open, openNode } from '../src/index.js';
 import { rng } from '../src/codec.js';
 import { schema, handlers, patches, randomAction } from './shop.js';
-import { fromScratch } from './oracle.js';
+import { fromScratch, contents } from '../src/scratch.js';
 
 const RUNS = Number(process.env.RUNS ?? 150), SEED = Number(process.env.SEED ?? 1);
 
@@ -35,7 +35,6 @@ export function randomChange(r, line, gone, auto, code) {
   return { remove: ids };
 }
 
-const read = (all) => Object.fromEntries(['acct', 'item', 'ord', 'stat', 'slot', 'memo'].map((t) => [t, all(`SELECT * FROM ${t} ORDER BY 1`)]));
 
 test(`${RUNS} random histories: every repair equals replaying everything from scratch`, async () => {
   const seen = {};
@@ -54,9 +53,8 @@ test(`${RUNS} random histories: every repair equals replaying everything from sc
       for (const o of Object.keys(summary)) if (typeof summary[o] === 'number') seen[o] = (seen[o] ?? 0) + summary[o];
       if (change.insert) { const pos = plan.line.find((a) => a.inserted); line.splice(line.findIndex((a) => a.pos > pos.pos) < 0 ? line.length : line.findIndex((a) => a.pos > pos.pos), 0, { ...pos }); }
       await plan.apply();
-      const oracle = await fromScratch(schema(false), code, line.filter((a) => !gone.has(a.id)));
-      const theirs = read((q) => oracle.db.prepare(q).all().map((x) => Object.values(x)));
-      assert.deepEqual(read((q) => rc.raw.all(q).rows), theirs, why);
+      const oracle = await fromScratch(openNode(), schema(false), code, line.filter((a) => !gone.has(a.id)));
+      assert.deepEqual([...contents(rc.raw).keys()].sort(), [...contents(oracle.db).keys()].sort(), why);
       const want = Object.fromEntries(rc.raw.all('SELECT id, want FROM _retcon_effects WHERE want IS NOT NULL').rows);
       assert.deepEqual(want, oracle.effects, 'effects, ' + why);
       const states = Object.fromEntries(rc.raw.all("SELECT id, state, error FROM _retcon_log WHERE ended IS NULL AND state != 'removed'").rows.map(([id, st, e]) => [id, st === 'ok' ? 'ok' : 'failed: ' + e]));

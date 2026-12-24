@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Retcon</title>
+<meta name="claude:search" content="Retcon is a tool that takes one wrong action out of a database's history and keeps everything that did not depend on it. This page runs it live on a small invented shop staffed by agents: click any action on a transit-map timeline, take it out or change it, and see who was affected and what to put right. Undo for AI agents, time machine for databases, what-if replay.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;800&display=swap">
+<link rel="stylesheet" href="studio/style.css">
+</head>
+<body>
+<section class="hero">
+  <header><b>Retcon</b><nav><a href="#people">Who was affected</a><a href="#proof">Check it</a><a href="#how">How it works</a><a href="#yours">Use it</a></nav></header>
+  <div class="open">
+    <div>
+      <h1 id="title">On Tuesday, an agent recalled the wrong kettle</h1>
+      <p id="lede">Fernwood Home is an invented shop run by agents. A supplier wrote that the <b>Alta</b> kettle can overheat. The inbox agent marked the <b>Alto</b> instead. It is now Friday night, and <span id="since">a lot</span> has happened since.</p>
+    </div>
+    <div class="acts" id="acts">
+      <button class="main" id="amend">Make it the right kettle</button>
+      <button id="remove">Take the mistake out</button>
+    </div>
+  </div>
+  <div id="line" class="line"><p class="wait" id="wait">Living through the week…</p></div>
+  <p class="key" id="key"></p>
+  <div id="inspect" class="inspect" hidden></div>
+</section>
+
+<section class="white" id="people"><div class="in" id="result"></div></section>
+
+<section class="blue" id="proof"><div class="in">
+  <h2>Don't take its word for it</h2>
+  <p>There is a slow way to get the same answer: open an empty shop and live the whole week again from Monday morning, with the mistake corrected. Both ways run here in your browser. If Retcon is right, they end up identical, row for row.</p>
+  <div class="acts"><button class="main" id="check">Replay this one from Monday</button><button id="many">Try 40 random changes</button></div>
+  <div id="checked" aria-live="polite"></div>
+</div></section>
+
+<section class="white" id="others"><div class="in">
+  <h2>Four more ways to change the past</h2>
+  <p>Each one runs on the same week. You can also pick any stop on the map above.</p>
+  <div class="pick" id="pick"></div>
+</div></section>
+
+<section class="black" id="how"><div class="in">
+  <h2>An agent only needs to think again if what it saw would have been different</h2>
+  <ol class="steps">
+    <li><b>Write down what was read</b><span>Every action records the questions it asked the database, the answers it got, the rows it changed and the messages it sent.</span></li>
+    <li><b>Go back, on a copy</b><span>Roll a copy back to just before the mistake, change that one thing, and walk forward again.</span></li>
+    <li><b>Ask the same questions</b><span>If an action would get the same answers, its decision stands. Only its sums are redone. Nobody is asked to think twice.</span></li>
+    <li><b>Redo the rest</b><span>Code runs again. For an AI agent, Retcon shows what it saw then and what it would see now, and asks for a new decision or holds it for a person.</span></li>
+    <li><b>List what left the building</b><span>You can't unsend an email. You can know exactly which ones were wrong, and who got them.</span></li>
+  </ol>
+  <h3>What it cannot know</h3>
+  <ul class="limits">
+    <li>It sees what went through the database. If an agent acted on something it read elsewhere, that has to be recorded too.</li>
+    <li>A model asked twice may answer differently. Retcon can say which decisions need another look, not what an agent would certainly have done.</li>
+    <li>People react to things. It doesn't guess what a customer would have done differently, only what your system would have.</li>
+  </ul>
+</div></section>
+<div id="yours"></div>
+<script defer src="studio/vendor/sql-wasm-inline.js"></script>
+<script type="module" src="studio/demo.js"></script>
+</body>
+</html>

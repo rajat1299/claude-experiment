@@ -268,8 +268,8 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
 
     const row = { input, state: now.state, error: now.error, result: now.result, tables: [...now.rec.tables], ops: now.rec.ops, changes: now.changes, pins: now.pins, effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held';
-    if (differs) updates.push({ a, row: { ...row, note: reason ?? old.note ?? null, code: old.code ?? null }, wasEffects });
-    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, because, reason, input: old.input, newInput: same(input, old.input) ? undefined : input,
+    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, wasEffects });
+    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
       rows: { before: old.changes.length, after: now.changes.length }, effects: { before: wasEffects, after: now.effects } };
     entries.push(entry);
     onStep?.(entry);

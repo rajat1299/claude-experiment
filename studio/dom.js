@@ -1,0 +1,25 @@
+export const $ = (id) => document.getElementById(id);
+/** Build an element. Strings always become text, never markup. */
+export function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else if (k === 'class') n.className = v; else n.setAttribute(k, v === true ? '' : v);
+  }
+  n.append(...kids.flat(9).filter((k) => k != null && k !== false).map((k) => (k instanceof Node ? k : String(k))));
+  return n;
+}
+export const svg = (tag, props = {}, ...kids) => {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(props)) if (v != null) n.setAttribute(k, v);
+  n.append(...kids);
+  return n;
+};
+export const plural = (n, one, many = one + 's') => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+export const when = (ts) => new Date(ts).toLocaleString('en', { weekday: 'long', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
+export const show = (v) => (v == null ? '—' : v instanceof Uint8Array ? `${v.length} bytes` : typeof v === 'object' ? JSON.stringify(v) : String(v));
+export const pause = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+
+/** A small table from column names and rows. */
+export const grid = (cols, rows, max = 8) => el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, cols.map((c) => el('th', {}, c)))), el('tbody', {}, rows.slice(0, max).map((r) => el('tr', {}, r.map((v) => el('td', {}, show(v))))))),
+  rows.length > max && el('p', { class: 'meta' }, `and ${rows.length - max} more`));

@@ -100,7 +100,7 @@ export class Retcon {
         rec.net.clear(); rec.effects = []; rec.pins = {};
       }
       raw.exec('RELEASE action');
-      this.append({ id, rev: 0, pos: id, ts, actor, session, name, input: clean, code: codeOf(fn), state: error ? 'failed' : 'ok', error: error?.message ?? null, result, rec, note });
+      this.append({ id, rev: 0, pos: id, ts, actor, session, name, input: clean, code: codeOf(fn), state: error ? 'failed' : 'ok', error: error?.message ?? null, result, rec, note: note ?? rec.said });
       for (const e of rec.effects) raw.all('INSERT INTO _retcon_effects(id,action,kind,want) VALUES(?,?,?,?)', [e.id, id, e.kind, dump(e.payload)]);
       raw.exec('COMMIT');
       if (error) throw Object.assign(error, { action: id });

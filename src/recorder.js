@@ -13,6 +13,7 @@ export class Recorder {
     this.pins = {};
     this.tables = new Set();
     this.ids = 0;
+    this.said = null;
     this.asked = new Map();
     this.random_ = rng(hash('rng' + action.id));
   }
@@ -33,6 +34,7 @@ export class Recorder {
       id: (prefix = '') => prefix + hash(`${this.action.id}/${this.ids++}`).toString(36),
       observe: (name, args, fn) => this.observe(name, args, fn),
       effect: (kind, payload, opts) => this.effect(kind, payload, opts),
+      say: (text) => { this.said = String(text); },
     };
   }
 
