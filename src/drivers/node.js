@@ -2,6 +2,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { World } from '../world.js';
 
 /** Raw access to SQLite through Node's built-in module. */
 export function openNode(path = ':memory:') {
@@ -18,8 +19,8 @@ export function openNode(path = ':memory:') {
     }
     return s;
   };
-  return {
-    path,
+  const raw = {
+    path, World,
     all(sql, params = []) {
       const s = stmt(sql);
       const rows = Array.isArray(params) ? s.all(...params) : s.all(params);
@@ -39,4 +40,6 @@ export function openNode(path = ':memory:') {
     },
     close() { cache.clear(); db.close(); },
   };
+  raw.own = raw.all;
+  return raw;
 }

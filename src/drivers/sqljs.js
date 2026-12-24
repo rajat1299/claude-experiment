@@ -1,3 +1,5 @@
+import { World } from '../world.js';
+
 /** Raw access to SQLite through sql.js, for the browser. Pass the initialised SQL module. */
 export function openSqljs(SQL, bytes) {
   const db = new SQL.Database(bytes);
@@ -10,8 +12,8 @@ export function openSqljs(SQL, bytes) {
     db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON');
     return out;
   };
-  return {
-    path: ':memory:',
+  const raw = {
+    path: ':memory:', World,
     all(sql, params = []) {
       let s = cache.get(sql);
       if (!s) {
@@ -31,4 +33,6 @@ export function openSqljs(SQL, bytes) {
     export: bytesOf,
     close() { cache.clear(); db.close(); },
   };
+  raw.own = raw.all;
+  return raw;
 }

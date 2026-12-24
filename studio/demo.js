@@ -11,8 +11,8 @@ const SQL = await globalThis.initSqlJs();
 const fresh = () => openSqljs(SQL);
 const rc = await Retcon.on(fresh(), { schema, handlers });
 const wrong = await live(rc);
-const actions = rc.history({ limit: 1e9 });
-const mistake = rc.action(wrong);
+const actions = await rc.history({ limit: 1e9 });
+const mistake = await rc.action(wrong);
 const after = actions.filter((a) => a.id > wrong).length;
 $('since').parentNode.lastChild.data = ' have happened since.';
 $('since').textContent = `${after} more actions`;
@@ -24,7 +24,7 @@ map.set({ ...base, marks: {} });
 $('key').textContent = 'Every stop is one action. Pick any of them to see what it saw and what it did.';
 
 const inspect = inspector($('inspect'), {
-  read: (id) => { const a = rc.action(id); return a && { ...a, cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t).cols])) }; },
+  read: async (id) => { const a = await rc.action(id); return a && { ...a, cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t).cols])) }; },
   entry: (id) => plan?.entries.find((e) => e.id === id),
   canChange: true,
   run,
@@ -32,7 +32,7 @@ const inspect = inspector($('inspect'), {
 });
 
 async function run(next, { title, callout, at } = {}) {
-  plan?.discard();
+  await plan?.discard();
   change = next;
   plan = await rc.plan(next);
   code = { ...handlers, ...next.patch };
@@ -105,7 +105,7 @@ async function result(title) {
 async function threeWays(owners) {
   const truth = contents((await truthFor(change)).db);
   const wrongRows = (db) => { const mine = contents(db); let n = 0; for (const k of truth.keys()) if (!mine.has(k)) n++; return n; };
-  plan.settleCopy();
+  await plan.settleCopy();
   const reverted = rc.raw.export();
   const plain = openSqljs(SQL, reverted);
   plain.exec("UPDATE product SET status='on sale' WHERE id='alto'; UPDATE product SET status='recalled' WHERE id='alta'");
@@ -129,7 +129,7 @@ async function truthFor(ch) {
 
 async function compare() {
   const slow = await truthFor(change);
-  plan.settleCopy();
+  await plan.settleCopy();
   const a = contents(plan.world.raw), b = contents(slow.db);
   const rows = [...b.keys()].filter((k) => !a.has(k)).length + [...a.keys()].filter((k) => !b.has(k)).length;
   const want = new Map(rc.raw.all('SELECT id, want FROM _retcon_effects').rows);
@@ -174,7 +174,7 @@ $('many').onclick = () => busy($('many'), async () => {
     good += !r.off;
     const c = plan.summary; total += c.actions; skipped += c.actions - (c.changed ?? 0) - (c.removed ?? 0);
     ticks[i].className = r.off ? 'no' : '';
-    plan.discard();
+    await plan.discard();
     score.textContent = `${good} of ${i + 1} identical to a full replay`;
     await pause();
   }

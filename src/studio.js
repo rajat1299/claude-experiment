@@ -13,13 +13,13 @@ export async function studio(rc, { file, port = 0, quiet = false }) {
   let plan = null;
   const show = (p) => ({ summary: p.summary, entries: p.entries.map((e) => ({ ...e, note: { before: sentence({ ...e, note: e.note.before }), after: e.note.after } })), rows: p.rows, outside: p.outside.filter((o) => o.type !== 'cancel'), from: p.line[0].ts });
   const api = {
-    overview: ({ before }) => ({ file, size: rc.size(), actions: rc.history({ limit: 1500, before: before ?? Infinity }).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: rc.amends(), held: rc.held(), revisions: rc.revisions().map(({ entries, ...r }) => ({ ...r, touched: entries.length })), code: Object.keys(rc.handlers).filter((n) => !n.startsWith('@')) }),
-    action: ({ id }) => { const a = rc.action(id); return a && { ...a, note: sentence(a), cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t)?.cols])) }; },
+    overview: async ({ before }) => ({ file, size: await rc.size(), actions: (await rc.history({ limit: 1500, before: before ?? Infinity })).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: await rc.amends(), held: await rc.held(), revisions: (await rc.revisions()).map(({ entries, ...r }) => ({ ...r, touched: entries.length })), code: Object.keys(rc.handlers).filter((n) => !n.startsWith('@')) }),
+    action: async ({ id }) => { const a = await rc.action(id); return a && { ...a, note: sentence(a), cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t)?.cols])) }; },
     why: ({ table, key: k }) => rc.why(table, k),
-    async plan({ change: { remove, amend, restore, distrust } }) { plan?.discard(); plan = null; plan = await rc.plan({ remove, amend, restore, distrust }); return show(plan); },
+    async plan({ change: { remove, amend, restore, distrust } }) { await plan?.discard(); plan = null; plan = await rc.plan({ remove, amend, restore, distrust }); return show(plan); },
     async apply({ reason }) { if (!plan) throw new Error('Nothing is planned.'); const p = plan; plan = null; return p.apply({ by: process.env.USER ?? null, reason: reason || null }); },
-    discard: () => { plan?.discard(); plan = null; return {}; },
-    settle: ({ id, note }) => { rc.settle(id, note || null); return {}; },
+    discard: async () => { await plan?.discard(); plan = null; return {}; },
+    settle: async ({ id, note }) => { await rc.settle(id, note || null); return {}; },
     decide: ({ id, ...answer }) => rc.decide(id, answer),
   };
   const server = createServer(async (req, res) => {

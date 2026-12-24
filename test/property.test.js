@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { open, openNode } from '../src/index.js';
 import { rng } from '../src/codec.js';
 import { schema, handlers, patches, randomAction } from './shop.js';
+import { randomChange } from './change.js';
 import { fromScratch, contents } from '../src/scratch.js';
 
 const RUNS = Number(process.env.RUNS ?? 150), SEED = Number(process.env.SEED ?? 1);
@@ -16,25 +17,11 @@ export async function build(seed, auto) {
   for (let i = 0; i < n; i++) {
     const [name, input] = randomAction(r);
     await rc.act(name, input, { actor: 'bot' + (i % 3) }).catch(() => {});
-    line.push(rc.history({ limit: 1 })[0]);
+    line.push((await rc.history({ limit: 1 }))[0]);
   }
   await rc.dispatch(Object.fromEntries(['sorry', 'receipt', 'refund', 'brag', 'declined'].map((k) => [k, async () => {}])));
   return { rc, line, r };
 }
-
-/** A random edit to history, as both a Retcon change and a plain edit of the list for the oracle. */
-export function randomChange(r, line, gone, auto, code) {
-  const alive = line.filter((a) => !gone.has(a.id)), any = () => alive[Math.floor(r() * alive.length)];
-  const kind = Math.floor(r() * 6);
-  if (kind === 5 && gone.size) { const id = [...gone.keys()][Math.floor(r() * gone.size)]; gone.delete(id); return { restore: [id] }; }
-  if (kind === 1) { const a = any(); let next; do next = randomAction(r); while (next[0] !== a.name); a.input = next[1]; return { amend: { [a.id]: next[1] } }; }
-  if (kind === 2) { const a = any(), [name, input] = randomAction(r); return { insert: [{ [r() < 0.5 ? 'before' : 'after']: a.id, name, input }] }; }
-  if (kind === 3 && alive.some((a) => a.name === 'order')) { const p = patches(auto); Object.assign(code, p); return { patch: p }; }
-  const ids = [...new Set([any(), ...(r() < 0.3 ? [any()] : [])].map((a) => a.id))];
-  for (const id of ids) gone.set(id, true);
-  return { remove: ids };
-}
-
 
 test(`${RUNS} random histories: every repair equals replaying everything from scratch`, async () => {
   const seen = {};
@@ -45,7 +32,7 @@ test(`${RUNS} random histories: every repair equals replaying everything from sc
     // Several repairs in a row, so the log a repair writes is itself put to the test.
     for (let k = 0; k < 4; k++) {
       if (line.filter((a) => !gone.has(a.id)).length < 2) break;
-      const change = randomChange(r, line, gone, false, code);
+      const change = randomChange(r, line, gone, code, patches(false));
       const plan = await rc.plan(change);
       const why = `seed ${s}, repair ${k}: ${JSON.stringify(change)}`;
       total += plan.line.length; skipped += plan.count.untouched;
@@ -59,11 +46,11 @@ test(`${RUNS} random histories: every repair equals replaying everything from sc
       assert.deepEqual(want, oracle.effects, 'effects, ' + why);
       const states = Object.fromEntries(rc.raw.all("SELECT id, state, error FROM _retcon_log WHERE ended IS NULL AND state != 'removed'").rows.map(([id, st, e]) => [id, st === 'ok' ? 'ok' : 'failed: ' + e]));
       assert.deepEqual(states, oracle.states, 'outcomes, ' + why);
-      assert.deepEqual(rc.world.unclaimed(), []);
+      assert.deepEqual(await rc.world.unclaimed(), []);
       oracle.db.close();
       repairs++;
     }
-    rc.close();
+    await rc.close();
   }
   console.log(`  ${repairs} repairs over ${total} actions; ${skipped} were proven untouched without running anything`, JSON.stringify(seen));
 });
@@ -74,22 +61,22 @@ test('automatic ids: a shortcut repair equals running everything, and surviving 
     const gone = new Map();
     for (let k = 0; k < 3; k++) {
       if (line.every((a) => gone.has(a.id))) break;
-      const change = randomChange(r, line, gone, true, {});
+      const change = randomChange(r, line, gone, {}, patches(true));
       const quick = await rc.plan(change), slow = await rc.plan(change, { brute: true });
       const why = `seed ${s}, repair ${k}: ${JSON.stringify(change)}`;
-      quick.settleCopy(); slow.settleCopy();
-      const a = quick.world.snapshot();
-      assert.deepEqual(a, slow.world.snapshot(), why);
+      await quick.settleCopy(); await slow.settleCopy();
+      const a = await quick.world.snapshot();
+      assert.deepEqual(a, await slow.world.snapshot(), why);
       assert.deepEqual(quick.outside, slow.outside, why);
-      slow.discard();
+      await slow.discard();
       const before = new Map(rc.raw.all("SELECT id, pins, state FROM _retcon_log WHERE ended IS NULL AND name='order'").rows.map((x) => [x[0], x]));
       await quick.apply();
-      assert.deepEqual(rc.world.snapshot(), a, 'applied, ' + why);
+      assert.deepEqual(await rc.world.snapshot(), a, 'applied, ' + why);
       for (const [id, pins, state] of rc.raw.all("SELECT id, pins, state FROM _retcon_log WHERE ended IS NULL AND name='order'").rows) {
         const was = before.get(id);
         if (was && was[2] === 'ok' && state === 'ok' && was[1] !== '{}' && pins !== '{}') assert.equal(pins, was[1], 'order id moved, ' + why);
       }
     }
-    rc.close();
+    await rc.close();
   }
 });

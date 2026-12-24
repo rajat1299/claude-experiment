@@ -95,13 +95,13 @@ test('changes made by programs that never heard of Retcon are recorded and kept'
   const other = new DatabaseSync(f);
   other.exec("PRAGMA busy_timeout=2000; UPDATE product SET stock=7 WHERE id='grinder'; INSERT INTO product VALUES('pot',50,1)");
   await rc.act('reprice', { id: 'mug', price: 15 });
-  assert.deepEqual(rc.history().map((a) => a.name), ['reprice', '@outside', 'reprice']);
+  assert.deepEqual((await rc.history()).map((a) => a.name), ['reprice', '@outside', 'reprice']);
   const p = await rc.plan({ remove: [1] });
   assert.equal(p.summary.held ?? 0, 0);
   other.exec("UPDATE product SET stock=8 WHERE id='mug'"); // arrives while the preview is open
   await p.apply();
   assert.deepEqual(rc.raw.all('SELECT * FROM product ORDER BY id').rows, [['grinder', 389, 7], ['mug', 15, 8], ['pot', 50, 1]]);
-  rc.close();
+  await rc.close();
 });
 
 test('a hand edit on top of a value that changes is flagged, not lost', async () => {
@@ -112,8 +112,8 @@ test('a hand edit on top of a value that changes is flagged, not lost', async ()
   assert.equal(p.summary.held, 1);
   await p.apply();
   assert.equal(rc.raw.all("SELECT price FROM product WHERE id='mug'").rows[0][0], 2);
-  assert.match(rc.held()[0].reason, /set by hand/);
-  rc.close();
+  assert.match((await rc.held())[0].reason, /set by hand/);
+  await rc.close();
 });
 
 test('studio: works with the key, and only from this computer', async () => {
@@ -129,7 +129,7 @@ test('studio: works with the key, and only from this computer', async () => {
   assert.equal((await post('plan', { change: { remove: [99] } })).status, 400);
   await post('plan', { change: { remove: [1] } });
   assert.equal((await (await post('apply', { reason: 'test' })).json()).rev, 1);
-  server.close(); rc.close();
+  server.close(); await rc.close();
 });
 
 test('a schema change starts a new stretch of history', async () => {
@@ -144,7 +144,7 @@ test('a schema change starts a new stretch of history', async () => {
   new DatabaseSync(f).exec('CREATE TABLE extra(id INTEGER PRIMARY KEY, x)'); // behind our back
   await rc.act('set', { price: 5 });
   await assert.rejects(rc.plan({ remove: [2] }), /schema change/);
-  rc.close();
+  await rc.close();
 });
 
 test('rows keep their place, so an unordered SELECT still gives the same answer', async () => {
@@ -157,24 +157,24 @@ test('rows keep their place, so an unordered SELECT still gives the same answer'
   assert.deepEqual(p.entries.map((e) => e.outcome), ['removed', 'stands', 'stands', 'stands', 'stands', 'stands', 'stands']);
   await p.apply();
   assert.deepEqual(rc.raw.all('SELECT * FROM s').rows.map((r) => r[0]), ['c', 'a', 'b', 'z', 'd', 'y']);
-  rc.close();
+  await rc.close();
 });
 
 test('an open question stays open, and keeps what the agent first saw, when another repair passes over it', async () => {
   const rc = await open(':memory:', { schema: "CREATE TABLE fact(id TEXT PRIMARY KEY, says TEXT, n INT); INSERT INTO fact VALUES('a','old',0),('b','old',0); CREATE TABLE note(id INTEGER PRIMARY KEY, text TEXT)" });
-  const one = rc.session({ actor: 'One' }), two = rc.session({ actor: 'Two' });
+  const one = await rc.session({ actor: 'One' }), two = await rc.session({ actor: 'Two' });
   await one.do("UPDATE fact SET says='wrong' WHERE id='a'");
   await one.do("UPDATE fact SET n=n+1 WHERE id='b'");
   await two.look('SELECT says FROM fact WHERE id=?', ['a']);
   await two.do("UPDATE fact SET n=n+10 WHERE id='b'");
   await (await rc.plan({ amend: { 1: { sql: "UPDATE fact SET says='right' WHERE id='a'", params: [] } } })).apply();
-  assert.deepEqual(rc.held().map((h) => h.id), [4]);
-  assert.deepEqual(rc.held()[0].brief.seen[0].sawBefore, [{ says: 'wrong' }]);
+  assert.deepEqual((await rc.held()).map((h) => h.id), [4]);
+  assert.deepEqual((await rc.held())[0].brief.seen[0].sawBefore, [{ says: 'wrong' }]);
   await (await rc.plan({ amend: { 2: { sql: "UPDATE fact SET n=n+2 WHERE id='b'", params: [] } } })).apply();
-  assert.deepEqual(rc.held().map((h) => h.id), [4], 'only the sums under it moved, so it is still open');
+  assert.deepEqual((await rc.held()).map((h) => h.id), [4], 'only the sums under it moved, so it is still open');
   await (await rc.plan({ amend: { 1: { sql: "UPDATE fact SET says='truly right' WHERE id='a'", params: [] } } })).apply();
-  assert.deepEqual([rc.held()[0].brief.seen[0].saw, rc.held()[0].brief.seen[0].sawBefore], [[{ says: 'truly right' }], [{ says: 'wrong' }]]);
+  assert.deepEqual([(await rc.held())[0].brief.seen[0].saw, (await rc.held())[0].brief.seen[0].sawBefore], [[{ says: 'truly right' }], [{ says: 'wrong' }]]);
   await rc.decide(4, { verdict: 'keep' });
-  assert.deepEqual(rc.held(), []);
-  rc.close();
+  assert.deepEqual(await rc.held(), []);
+  await rc.close();
 });

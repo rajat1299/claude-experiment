@@ -19,19 +19,19 @@ const said = (a) => [
   ...a.effects.map((e) => [`${{ radio: 'Radio call', notice: 'Notice', phone: 'Phone call' }[e.kind]} to ${{ all: 'everyone', sister: 'her sister' }[e.payload.to] ?? e.payload.to}`, e.payload.text]),
 ];
 const why = {};
-for (const r of after.revisions()) for (const e of r.entries) if (r.by !== 'Shift lead' && !/^(The|This) /.test(r.reason)) why[e.id] ??= r.reason;
-const asked = new Set(after.revisions()[0].entries.filter((e) => e.outcome === 'held').map((e) => e.id));
-for (const r of after.revisions()) for (const e of r.entries) if (e.outcome === 'held') asked.add(e.id);
+for (const r of (await after.revisions())) for (const e of r.entries) if (r.by !== 'Shift lead' && !/^(The|This) /.test(r.reason)) why[e.id] ??= r.reason;
+const asked = new Set((await after.revisions())[0].entries.filter((e) => e.outcome === 'held').map((e) => e.id));
+for (const r of (await after.revisions())) for (const e of r.entries) if (e.outcome === 'held') asked.add(e.id);
 const agents = new Map();
-for (const a of before.history({ limit: 1e9 })) {
+for (const a of (await before.history({ limit: 1e9 }))) {
   const g = agents.get(a.actor) ?? { name: a.actor, looks: 0, did: [] };
   agents.set(a.actor, g);
   if (a.name === '@look') { g.looks++; continue; }
-  const was = said(before.action(a.id)), now = said(after.action(a.id));
+  const was = said((await before.action(a.id))), now = said((await after.action(a.id)));
   if (!was.length) continue; // wrote nothing
   const same = JSON.stringify(was) === JSON.stringify(now);
   g.did.push({ id: a.id, state: !asked.has(a.id) ? (same ? 'left' : 'fixed') : same ? 'kept' : 'changed', was, ...(same ? {} : { now }) });
 }
 console.log('// Recorded from a real run by ten AI agents. Written by examples/rescue/export.js; do not edit.');
 console.log(`export const agents = ${JSON.stringify([...agents.values()], null, 1)};`);
-before.close(); after.close();
+await before.close(); await after.close();

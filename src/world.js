@@ -1,7 +1,7 @@
-import { dump } from './codec.js';
+import { dump, hash } from './codec.js';
+import { onlyOne } from './sql.js';
 
 const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
-const FORBIDDEN = /^\s*(create|drop|alter|pragma|vacuum|attach|detach|begin|commit|end|rollback|savepoint|release|reindex|analyze)\b/i;
 const DATES = 'datetime|date|time|julianday|unixepoch|strftime|timediff';
 const CLOCK = new RegExp(`\\bcurrent_(timestamp|date|time)\\b|\\b(${DATES})\\s*\\([^)]*'now'|\\brandom(blob)?\\s*\\(|\\b(${DATES})\\s*\\(\\s*\\)|\\bstrftime\\s*\\(\\s*'[^']*'\\s*\\)`, 'i');
 
@@ -14,12 +14,12 @@ export class World {
     this.raw = raw;
     this.tables = new Map();
     this.touched = new Map();
-    raw.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON');
-    this.loadSchema();
   }
 
-  loadSchema() {
+  async loadSchema() {
     const { raw } = this;
+    raw.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON');
+    this.unclaimedSql = null;
     this.tables.clear();
     this.touched.clear();
     this.roots = new Map();
@@ -47,12 +47,13 @@ export class World {
     this.triggers = master.filter(([type, name]) => type === 'trigger' && !name.startsWith('_retcon_')).map(([, name, , , sql]) => ({ name, sql }));
     for (const t of [...this.triggers, ...this.tables.values()]) {
       const m = CLOCK.exec(t.sql);
-      if (m) this.clockInSchema = `${t.name} uses ${m[0]}, which gives a different answer on replay. Set the value from ctx.now() instead.`;
+      if (m) throw new Error(`${t.name} uses ${m[0]}, which gives a different answer on replay. Set the value from ctx.now() instead.`);
     }
   }
 
   /** Permanent triggers write every row change to a shadow table, including changes made by programs that never heard of Retcon. */
-  installCapture() {
+  async installCapture() {
+    for (const [name] of this.raw.all(`SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE '\\_retcon\\_c\\_%' ESCAPE '\\'`).rows) this.raw.exec(`DROP TABLE ${q(name)}`);
     for (const t of this.tables.values()) {
       const shadow = q('_retcon_c_' + t.name);
       const o = t.cols.map((_, i) => 'o' + i), n = t.cols.map((_, i) => 'n' + i);
@@ -65,14 +66,27 @@ export class World {
         CREATE TRIGGER ${trig('u')} AFTER UPDATE ON ${q(t.name)} BEGIN INSERT INTO ${shadow}(op,${[...o, ...n].join(',')}) VALUES('u',${side('OLD')},${side('NEW')}); END;
         CREATE TRIGGER ${trig('d')} AFTER DELETE ON ${q(t.name)} BEGIN INSERT INTO ${shadow}(op,${o.join(',')}) VALUES('d',${side('OLD')}); END;`);
     }
-    this.loadSchema();
+    await this.loadSchema();
   }
 
+  /** Take the triggers off for a moment, because SQLite refuses some schema changes while they are there. */
+  async uninstall() { for (const t of this.tables.keys()) for (const ev of 'iud') this.raw.exec(`DROP TRIGGER IF EXISTS ${q(`_retcon_${ev}_${t}`)}`); }
+
+  async fingerprint() { return String(hash(dump([...this.tables.values()].map((t) => t.sql)))); }
+  async version() { return this.raw.all('PRAGMA schema_version').rows[0][0]; }
+
+  async begin() { this.raw.exec('BEGIN IMMEDIATE'); }
+  async commit() { this.raw.exec('COMMIT'); }
+  async rollback() { this.raw.exec('ROLLBACK'); }
+  async step() { this.raw.exec('SAVEPOINT step'); }
+  async keep() { this.raw.exec('RELEASE step'); }
+  async undo() { this.raw.exec('ROLLBACK TO step; RELEASE step'); }
+
   /** Which tables a statement can read or write, from SQLite's own compiled program. Covers views, triggers and cascades. */
-  inspect(sql) {
+  async inspect(sql) {
     let hit = this.touched.get(sql);
     if (hit) return hit;
-    if (FORBIDDEN.test(sql)) throw new Error(`Not allowed inside an action: ${sql.trim().split(/\s+/)[0].toUpperCase()}. Use retcon.migrate() for schema changes.`);
+    onlyOne(sql);
     const clock = CLOCK.exec(sql);
     if (clock) throw new Error(`${clock[0]} gives a different answer on replay. Pass ctx.now() or ctx.random() as a parameter instead.`);
     const reads = new Set(), writes = new Set();
@@ -93,7 +107,7 @@ export class World {
   keyOf(t, img) { return t.key.length === 1 && typeof img[t.key[0]] !== 'object' ? String(img[t.key[0]]) : dump(t.key.map((i) => img[i])); }
 
   /** Collect and clear captured changes, reduced to one [table, key, before, after] per row. `inserted` keeps raw insert order. */
-  drain(tables, net = new Map(), inserted = null) {
+  async drain(tables, net = new Map(), inserted = null) {
     for (const name of tables) {
       const t = this.tables.get(name), w = t.cols.length, shadow = q('_retcon_c_' + name);
       const { rows } = this.raw.all(`SELECT * FROM ${shadow} ORDER BY seq`);
@@ -115,7 +129,7 @@ export class World {
   }
 
   /** Tables that hold changes nobody has claimed yet. */
-  unclaimed() {
+  async unclaimed() {
     this.unclaimedSql ??= [...this.tables.keys()].map((n) => `SELECT '${n.replaceAll("'", "''")}' WHERE EXISTS(SELECT 1 FROM ${q('_retcon_c_' + n)})`).join(' UNION ALL ');
     return this.unclaimedSql ? this.raw.all(this.unclaimedSql).rows.map((r) => r[0]) : [];
   }
@@ -135,51 +149,118 @@ export class World {
     this.raw.all(`UPDATE ${q(name)} SET ${a}=? WHERE ${a}=?`, [to, from]);
   }
 
+  async prepare() { /* ids are pinned statement by statement, and the clock is refused */ }
+
+  async read(sql, params) { return this.raw.all(sql, params); }
+
+  /** Run a statement that writes. Returns what it reported and which rows it changed. */
+  async run(sql, params, rec, { info }) {
+    const { raw } = this, { writes } = info;
+    const inserts = /\b(insert|replace)\b/i.test(sql) || this.triggers.length;
+    const tops = new Map((inserts ? writes.filter((t) => this.tables.get(t).auto) : []).map((t) => [t, this.top(t)]));
+    const { cols, rows } = raw.all(sql, params);
+    const n = raw.all('SELECT changes()').rows[0][0];
+    const inserted = [], net = await this.drain(writes, new Map(), inserted);
+    const moved = this.pin(rec, tops, inserted);
+    if (moved.size) await this.drain(writes, net);
+    const r = { n };
+    const target = /\binto\s+["'`[]?([\w ]+?)["'`\]]?\s*(\(|values|select|default|as\b|with\b)/i.exec(sql)?.[1];
+    const mine = inserted.filter(([t]) => t.toLowerCase() === target?.toLowerCase());
+    if (mine.length) {
+      const t = this.tables.get(mine[0][0]);
+      if (t.auto) { const id = mine.at(-1)[1][t.key[0]]; r.id = moved.get(t.name + '\0' + id) ?? id; }
+    }
+    if (cols.length) {
+      const at = mine.length ? cols.findIndex((c) => c.toLowerCase() === this.tables.get(mine[0][0]).auto?.toLowerCase()) : -1;
+      r.c = cols;
+      r.v = at < 0 ? rows : rows.map((row) => row.with(at, moved.get(mine[0][0] + '\0' + row[at]) ?? row[at]));
+    }
+    return { r, net };
+  }
+
   /**
-   * Force each changed row to its "after" image. Runs outside any transaction with foreign keys and the app's own triggers off,
-   * because the images already include whatever those did.
+   * SQLite hands out ids by counting, so removing one insert would renumber everything after it, and "order 57"
+   * in a customer's inbox would point at someone else's order. The k-th automatic id an action was given is its to keep.
    */
-  force(changes, { inTransaction } = {}) {
-    if (!changes.length && !inTransaction) return;
+  pin(rec, tops, inserted) {
+    const moves = [];
+    const next = new Map(tops);
+    for (const [name, img] of inserted) {
+      if (!tops.has(name)) continue;
+      const t = this.tables.get(name), raw = img[t.key[0]];
+      if (raw !== next.get(name) + 1) continue;
+      next.set(name, raw);
+      const list = (rec.pins[name] ??= []);
+      let want = raw;
+      if (rec.freshId) {
+        want = rec.oldPins[name]?.[list.length];
+        const taken = want == null || (want !== raw && this.has(name, want) && !inserted.some(([n, i]) => n === name && i[t.key[0]] === want));
+        if (taken) want = rec.freshId(name);
+      }
+      list.push(want);
+      if (want !== raw) moves.push([name, raw, want]);
+    }
+    // Through negative numbers first, so ids that trade places do not collide.
+    for (const [name, raw] of moves) this.move(name, raw, -raw - 1);
+    for (const [name, raw, want] of moves) this.move(name, -raw - 1, want);
+    return new Map(moves.map(([name, raw, want]) => [name + '\0' + raw, want]));
+  }
+
+  /** Ids that never existed before start above everything SQLite has handed out. */
+  async ids() {
+    const at = new Map([...this.tables.values()].filter((t) => t.auto).map((t) => [t.name, this.top(t.name)]));
+    return { fresh: (t) => { at.set(t, at.get(t) + 1); return at.get(t); }, save: () => new Map(at), back(was) { for (const [k, v] of was) at.set(k, v); } };
+  }
+
+  /** One transaction in which rows can be forced. Foreign keys can only be switched off outside it. */
+  async rewrite(fn) {
     const { raw } = this;
     raw.exec('PRAGMA foreign_keys=OFF');
-    raw.exec('BEGIN IMMEDIATE');
     try {
-      for (const t of this.triggers) raw.exec(`DROP TRIGGER ${q(t.name)}`);
-      const names = new Set(changes.map(([name]) => name));
-      // Rows another program changed a moment ago are not ours to clear.
-      const marks = new Map([...names].map((n) => [n, raw.all(`SELECT coalesce(max(seq),0) FROM ${q('_retcon_c_' + n)}`).rows[0][0]]));
-      // Delete first, then insert, so rows that swap unique values never collide.
-      const place = new Map();
-      for (const c of changes) {
-        const [name, , before, after] = c, t = this.tables.get(name), img = after ?? before;
-        if (t.placed && after) {
-          const at = raw.all(t.at ??= `SELECT _rowid_ FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i])).rows[0];
-          if (at) place.set(c, at[0]);
-        }
-        raw.all(t.del ??= `DELETE FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i]));
-      }
-      for (const c of [...changes].sort((a, b) => place.has(b) - place.has(a))) {
-        const [name, , , img] = c;
-        if (!img) continue;
-        const t = this.tables.get(name), marks = t.cols.map(() => '?').join(',');
-        if (place.has(c)) raw.all(t.put ??= `INSERT INTO ${q(name)}(_rowid_,${t.cols.map(q).join(',')}) VALUES(?,${marks})`, [place.get(c), ...img]);
-        else raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${marks})`, img);
-      }
-      for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)} WHERE seq > ?`, [marks.get(n)]);
-      for (const t of this.triggers) raw.exec(t.sql);
-      inTransaction?.();
-      raw.exec('COMMIT');
-    } catch (e) {
-      raw.exec('ROLLBACK');
-      throw e;
+      raw.exec('BEGIN IMMEDIATE');
+      try { await fn(); raw.exec('COMMIT'); } catch (e) { raw.exec('ROLLBACK'); throw e; }
     } finally { raw.exec('PRAGMA foreign_keys=ON'); }
   }
 
-  brokenLinks() { return this.raw.all('PRAGMA foreign_key_check').rows.map(([table, rowid, parent]) => ({ table, rowid, parent })); }
+  /** Whoever holds a SQLite file's write lock is alone with it, so there is nobody to calm. */
+  calming() { return ''; }
+
+  /** Force each changed row to its "after" image, in a transaction of its own unless one is open. The app's triggers stay quiet, because the images already include what they did. */
+  async force(changes, { open = false } = {}) {
+    if (!changes.length) return;
+    if (!open) return this.rewrite(() => this.force(changes, { open: true }));
+    const { raw } = this;
+    for (const t of this.triggers) raw.exec(`DROP TRIGGER ${q(t.name)}`);
+    const names = new Set(changes.map(([name]) => name));
+    // Delete first, then insert, so rows that swap unique values never collide.
+    const place = new Map();
+    for (const c of changes) {
+      const [name, , before, after] = c, t = this.tables.get(name), img = after ?? before;
+      if (t.placed && after) {
+        const at = raw.all(t.at ??= `SELECT _rowid_ FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i])).rows[0];
+        if (at) place.set(c, at[0]);
+      }
+      raw.all(t.del ??= `DELETE FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i]));
+    }
+    for (const c of [...changes].sort((a, b) => place.has(b) - place.has(a))) {
+      const [name, , , img] = c;
+      if (!img) continue;
+      const t = this.tables.get(name), marks = t.cols.map(() => '?').join(',');
+      if (place.has(c)) raw.all(t.put ??= `INSERT INTO ${q(name)}(_rowid_,${t.cols.map(q).join(',')}) VALUES(?,${marks})`, [place.get(c), ...img]);
+      else raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${marks})`, img);
+    }
+    for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)}`);
+    for (const t of this.triggers) raw.exec(t.sql);
+  }
+
+  async brokenLinks() { return this.raw.all('PRAGMA foreign_key_check').rows.map(([table, rowid, parent]) => ({ table, rowid, parent })); }
 
   /** Everything in the app's tables, as text. Two worlds are the same when this is the same. */
-  snapshot() {
+  named(name, img) { const { cols } = this.tables.get(name); return img && Object.fromEntries(cols.map((c, i) => [c, img[i]])); }
+
+  sameAnswer(sql, a, b, same) { return same(a, b); }
+
+  async snapshot() {
     const out = {};
     for (const t of this.tables.values()) {
       out[t.name] = this.raw.all(`SELECT ${t.cols.map(q).join(',')} FROM ${q(t.name)} ORDER BY ${t.key.map((i) => q(t.cols[i])).join(',')}`).rows.map(dump);
@@ -187,3 +268,18 @@ export class World {
     return out;
   }
 }
+World.WHY = "SELECT l.id, c.value FROM _retcon_log l, json_each(l.changes) c WHERE l.ended IS NULL AND c.value->>0 = ? AND c.value->>1 = ? ORDER BY l.pos";
+World.LOG = `
+CREATE TABLE IF NOT EXISTS _retcon_meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _retcon_log(
+  id INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 0, ended INTEGER,
+  pos REAL NOT NULL, ts INTEGER NOT NULL, actor TEXT, session TEXT, name TEXT NOT NULL, input TEXT, code TEXT,
+  state TEXT NOT NULL, error TEXT, result TEXT,
+  tables TEXT NOT NULL, ops TEXT NOT NULL, changes TEXT NOT NULL, pins TEXT NOT NULL, effects TEXT NOT NULL, note TEXT, held TEXT,
+  PRIMARY KEY(id, rev));
+CREATE INDEX IF NOT EXISTS _retcon_log_now ON _retcon_log(pos) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS _retcon_log_session ON _retcon_log(session) WHERE session IS NOT NULL;
+CREATE TABLE IF NOT EXISTS _retcon_effects(
+  id TEXT PRIMARY KEY, action INTEGER NOT NULL, kind TEXT NOT NULL, want TEXT, sent TEXT, held INTEGER NOT NULL DEFAULT 0, note TEXT);
+CREATE TABLE IF NOT EXISTS _retcon_revisions(
+  rev INTEGER PRIMARY KEY, ts INTEGER NOT NULL, by TEXT, reason TEXT, change TEXT NOT NULL, stats TEXT NOT NULL, entries TEXT NOT NULL);`;

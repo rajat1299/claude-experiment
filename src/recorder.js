@@ -15,6 +15,7 @@ export class Recorder {
     this.ids = 0;
     this.said = null;
     this.asked = new Map();
+    this.turn = Promise.resolve();
     this.random_ = rng(hash('rng' + action.id));
   }
 
@@ -23,10 +24,10 @@ export class Recorder {
     return this.ctx_ ??= {
       action: this.action.id,
       actor: this.action.actor,
-      query: async (sql, params) => objects(this.query(sql, params)),
-      one: async (sql, params) => objects(this.query(sql, params))[0],
+      query: async (sql, params) => objects(await this.query(sql, params)),
+      one: async (sql, params) => objects(await this.query(sql, params))[0],
       exec: async (sql, params) => {
-        const r = this.exec(sql, params);
+        const r = await this.exec(sql, params);
         return { changes: r.n, id: r.id, rows: r.c ? objects({ cols: r.c, rows: r.v }) : [] };
       },
       now: () => new Date(this.action.ts).toISOString(),
@@ -38,80 +39,36 @@ export class Recorder {
     };
   }
 
+  /** Statements run one at a time, in the order they were asked for, even if a handler does not wait for each. */
   attempt(op, run) {
-    const { tables } = this.world.inspect(op.sql);
-    this.guard?.(tables);
-    this.ops.push(op);
-    for (const t of tables) this.tables.add(t);
-    try { op.r = run(); } catch (e) { op.e = e.message; throw e; }
-    return op.r;
+    const go = async () => {
+      const info = await this.world.inspect(op.sql);
+      this.guard?.(info);
+      if (op.k === 'q' && info.writes.length) throw new Error('query() is for reading. Use exec() to change data.');
+      this.ops.push(op);
+      for (const t of info.tables) this.tables.add(t);
+      try { op.r = await run({ info, reach: (t) => this.tables.add(t) }); } catch (e) { op.e = e.message; if (e.again) this.again = e; throw e; }
+      return op.r;
+    };
+    const turn = this.turn.then(go);
+    this.turn = turn.catch(() => {});
+    return turn;
   }
 
-  query(sql, params = []) {
-    if (this.world.inspect(sql).writes.length) throw new Error('query() is for reading. Use exec() to change data.');
-    const op = { k: 'q', sql, p: params };
-    this.attempt(op, () => { const { cols, rows } = this.world.raw.all(sql, params); return { c: cols, v: rows }; });
-    return { cols: op.r.c, rows: op.r.v };
+  async query(sql, params = []) {
+    const r = await this.attempt({ k: 'q', sql, p: params }, async (how) => { const { cols, rows } = await this.world.read(sql, params, how); return { c: cols, v: rows }; });
+    return { cols: r.c, rows: r.v };
   }
 
   exec(sql, params = []) {
-    const { world } = this, { writes } = world.inspect(sql);
-    return this.attempt({ k: 'x', sql, p: params }, () => {
-      const inserts = /\b(insert|replace)\b/i.test(sql) || world.triggers.length;
-      const autos = inserts ? writes.filter((t) => world.tables.get(t).auto) : [];
-      const tops = new Map(autos.map((t) => [t, world.top(t)]));
-      const { cols, rows } = world.raw.all(sql, params);
-      const n = world.raw.all('SELECT changes()').rows[0][0];
-      const inserted = [];
-      const net = world.drain(writes, new Map(), inserted);
-      const moved = this.pin(tops, inserted);
-      if (moved.size) world.drain(writes, net);
+    return this.attempt({ k: 'x', sql, p: params }, async (how) => {
+      const { r, net } = await this.world.run(sql, params, this, how);
       for (const [id, c] of net) {
         const prev = this.net.get(id);
         this.net.set(id, prev ? [c[0], c[1], prev[2], c[3]] : c);
       }
-      const r = { n };
-      const target = /\binto\s+["'`[]?([\w ]+?)["'`\]]?\s*(\(|values|select|default|as\b|with\b)/i.exec(sql)?.[1];
-      const mine = inserted.filter(([t]) => t.toLowerCase() === target?.toLowerCase());
-      if (mine.length) {
-        const t = world.tables.get(mine[0][0]);
-        if (t.auto) { const raw = mine.at(-1)[1][t.key[0]]; r.id = moved.get(t.name + '\0' + raw) ?? raw; }
-      }
-      if (cols.length) {
-        const at = mine.length ? cols.findIndex((c) => c.toLowerCase() === world.tables.get(mine[0][0]).auto?.toLowerCase()) : -1;
-        r.c = cols;
-        r.v = at < 0 ? rows : rows.map((row) => row.with(at, moved.get(mine[0][0] + '\0' + row[at]) ?? row[at]));
-      }
       return r;
     });
-  }
-
-  /**
-   * SQLite hands out ids by counting, so removing one insert would renumber everything after it, and "order 57"
-   * in a customer's inbox would point at someone else's order. The k-th automatic id an action was given is its to keep.
-   */
-  pin(tops, inserted) {
-    const moves = [];
-    const next = new Map(tops);
-    for (const [name, img] of inserted) {
-      if (!tops.has(name)) continue;
-      const t = this.world.tables.get(name), raw = img[t.key[0]];
-      if (raw !== next.get(name) + 1) continue;
-      next.set(name, raw);
-      const list = (this.pins[name] ??= []);
-      let want = raw;
-      if (this.freshId) {
-        want = this.oldPins[name]?.[list.length];
-        const taken = want == null || (want !== raw && this.world.has(name, want) && !inserted.some(([n, i]) => n === name && i[t.key[0]] === want));
-        if (taken) want = this.freshId(name);
-      }
-      list.push(want);
-      if (want !== raw) moves.push([name, raw, want]);
-    }
-    // Through negative numbers first, so ids that trade places do not collide.
-    for (const [name, raw] of moves) this.world.move(name, raw, -raw - 1);
-    for (const [name, raw, want] of moves) this.world.move(name, -raw - 1, want);
-    return new Map(moves.map(([name, raw, want]) => [name + '\0' + raw, want]));
   }
 
   /** Something from outside: a model's answer, a price feed. Asked again only if the question changed. */
@@ -122,8 +79,12 @@ export class Recorder {
     const n = this.asked.get(key) ?? 0;
     this.asked.set(key, n + 1);
     // Answers from the first time round, then answers given during this repair, then ask for real.
+    // A repair on a shared server must not hold its locks while a model thinks: stop, ask, and start over with the answer.
     const known = this.memo?.get(key)?.[n] ?? this.memory?.get(`${this.action.id}/${n}/${key}`);
-    if (known) { op.r = known.r; op.e = known.e; } else {
+    if (known) { op.r = known.r; op.e = known.e; } else if (this.world.raw.locks) {
+      this.ask = { key: `${this.action.id}/${n}/${key}`, fn: async () => { try { return { r: load(dump(await fn(args))) }; } catch (e) { return { e: e.message }; } } };
+      throw new Error('retcon: waiting for an answer');
+    } else {
       try { op.r = load(dump(await fn(args))); } catch (e) { op.e = e.message; }
       this.memory?.set(`${this.action.id}/${n}/${key}`, op);
     }
@@ -141,13 +102,13 @@ export class Recorder {
   }
 
   /** Run recorded statements again. Stops at the first answer that differs and returns it, or returns null if all agree. */
-  recheck(ops, { compare = true } = {}) {
+  async recheck(ops, { compare = true } = {}) {
     for (const old of ops) {
       if (old.k === 'o') { this.ops.push(old); continue; }
       let e;
-      try { if (old.k === 'q') this.query(old.sql, old.p); else this.exec(old.sql, old.p); } catch (err) { e = err.message; }
+      try { if (old.k === 'q') await this.query(old.sql, old.p); else await this.exec(old.sql, old.p); } catch (err) { e = err.message; }
       const now = this.ops.at(-1);
-      if (compare && !(e === old.e && same(now.r, old.r))) return { sql: old.sql, params: old.p, tables: this.world.inspect(old.sql).tables, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
+      if (compare && !(e === old.e && this.world.sameAnswer(old.sql, now.r, old.r, same))) return { sql: old.sql, params: old.p, tables: (await this.world.inspect(old.sql)).tables, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
     }
     return null;
   }

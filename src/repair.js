@@ -1,6 +1,6 @@
 import { dump, load, objects, same } from './codec.js';
-import { World } from './world.js';
 import { Recorder, memoOf } from './recorder.js';
+import { pause } from './pause.js';
 
 /*
  * How a repair works
@@ -58,10 +58,10 @@ class Pending {
     m.set(key, [table, key, before ?? known?.[2] ?? known?.[3], after]);
   }
   has(tables) { return tables.some((t) => this.tables.has(t)); }
-  flush(tables = [...this.tables.keys()]) {
+  async flush(tables = [...this.tables.keys()]) {
     const all = [];
     for (const t of tables) { const m = this.tables.get(t); if (m) { for (const c of m.values()) all.push(c); this.tables.delete(t); } }
-    this.world.force(all);
+    await this.world.force(all);
   }
 }
 
@@ -78,69 +78,92 @@ function stillOpen(old, now) {
   return { ...now, because: now.because ?? old.because, brief: now.brief && { ...now.brief, seen } };
 }
 
-function resolve(rc, change) {
-  const { raw } = rc;
+async function resolve(db, change) {
   const jobs = new Map();
-  const put = (id, job) => {
-    if (!raw.all('SELECT 1 FROM _retcon_log WHERE id=? AND ended IS NULL', [id]).rows.length) throw new Error(`There is no action ${id}.`);
+  const put = async (id, job) => {
+    if (!(await db('SELECT 1 FROM _retcon_log WHERE id=? AND ended IS NULL', [id])).length) throw new Error(`There is no action ${id}.`);
     jobs.set(Number(id), job);
   };
-  for (const id of change.remove ?? []) put(id, { type: 'remove' });
-  for (const [id, input] of Object.entries(change.amend ?? {})) put(id, { type: 'amend', input });
-  for (const id of change.restore ?? []) put(id, { type: 'restore' });
+  for (const id of change.remove ?? []) await put(id, { type: 'remove' });
+  for (const [id, input] of Object.entries(change.amend ?? {})) await put(id, { type: 'amend', input });
+  for (const id of change.restore ?? []) await put(id, { type: 'restore' });
   if (change.distrust) {
     const { actor, session, since = 0 } = change.distrust;
     if (!actor && !session) throw new Error('distrust needs an actor or a session.');
-    const { rows } = raw.all(`SELECT id FROM _retcon_log WHERE ended IS NULL AND state != 'removed' AND ${actor ? 'actor' : 'session'}=? AND pos >= ?`, [actor ?? session, since]);
+    const rows = await db(`SELECT id FROM _retcon_log WHERE ended IS NULL AND state != 'removed' AND ${actor ? 'actor' : 'session'}=? AND pos >= ?`, [actor ?? session, since]);
     for (const [id] of rows) if (!jobs.has(id)) jobs.set(id, { type: 'remove' });
   }
   const patch = change.patch ?? {};
   for (const [name, fn] of Object.entries(patch)) {
     if (typeof fn !== 'function') throw new Error(`patch.${name} must be a function.`);
-    for (const [id] of raw.all(`SELECT id FROM _retcon_log WHERE ended IS NULL AND state != 'removed' AND name=? AND pos >= ?`, [name, change.since ?? 0]).rows) if (!jobs.has(id)) jobs.set(id, { type: 'patch' });
+    for (const [id] of await db(`SELECT id FROM _retcon_log WHERE ended IS NULL AND state != 'removed' AND name=? AND pos >= ?`, [name, change.since ?? 0])) if (!jobs.has(id)) jobs.set(id, { type: 'patch' });
   }
-  const inserts = (change.insert ?? []).map((a, i) => {
+  const inserts = [], top = Math.floor(Math.max(...(await db('SELECT coalesce(max(id),0), coalesce(max(pos),0) FROM _retcon_log'))[0])) + 1;
+  for (const [i, a] of (change.insert ?? []).entries()) {
     const [anchor, side] = a.before != null ? [a.before, 'before'] : [a.after, 'after'];
-    const row = raw.all('SELECT pos, ts FROM _retcon_log WHERE id=? AND ended IS NULL', [anchor]).rows[0];
+    const row = (await db('SELECT pos, ts FROM _retcon_log WHERE id=? AND ended IS NULL', [anchor]))[0];
     if (!row) throw new Error(`There is no action ${anchor} to insert next to.`);
-    const next = raw.all(`SELECT ${side === 'before' ? 'max' : 'min'}(pos) FROM _retcon_log WHERE ended IS NULL AND pos ${side === 'before' ? '<' : '>'} ?`, [row[0]]).rows[0][0] ?? row[0] + (side === 'before' ? -1 : 1);
+    const next = (await db(`SELECT ${side === 'before' ? 'max' : 'min'}(pos) FROM _retcon_log WHERE ended IS NULL AND pos ${side === 'before' ? '<' : '>'} ?`, [row[0]]))[0][0] ?? row[0] + (side === 'before' ? -1 : 1);
     const f = (i + 1) / (change.insert.length + 1);
     const pos = side === 'after' ? row[0] + (next - row[0]) * f : next + (row[0] - next) * f;
     if (pos === row[0] || pos === next) throw new Error('No room left at this point in history.');
-    return { id: rc.nextId() + i, rev: -1, pos, ts: a.ts ?? row[1], actor: a.actor ?? 'app', session: a.session ?? null, name: a.name, state: 'ok', tables: [], input: a.input ?? null, inserted: true };
-  });
+    inserts.push({ id: top + i, rev: -1, pos, ts: a.ts ?? row[1], actor: a.actor ?? 'app', session: a.session ?? null, name: a.name, state: 'ok', tables: [], input: a.input ?? null, inserted: true });
+  }
   return { jobs, inserts, patch };
 }
 
+const clockOf = (rec) => (rec.pins.$now ? { $now: rec.pins.$now } : {});
 const MOVED = new Error('History kept moving while the repair was being applied. Try again.');
-const headOf = (rc) => rc.raw.all('SELECT count(*), max(pos), (SELECT count(*) FROM _retcon_revisions) FROM _retcon_log').rows[0];
+const headOf = async (db) => (await db('SELECT count(*), max(pos), (SELECT count(*) FROM _retcon_revisions) FROM _retcon_log'))[0];
 
-export async function plan(rc, change, { rethink = null, brute = false, memory = new Map(), onStep = null } = {}) {
-  const started = performance.now();
-  const { raw } = rc;
-  const { jobs, inserts, patch } = resolve(rc, change);
+/** A frozen copy of the database in which every change is in the log. */
+async function freeze(rc, calm) {
+  await rc.settleIn();
+  const world = new rc.raw.World(await rc.raw.fork(calm));
+  try {
+    await world.loadSchema();
+    // Something can still slip in between those two steps. The copy then writes it down for itself, and the real log catches up later.
+    world.ahead = await Object.create(rc, { world: { value: world }, raw: { value: world.raw } }).claimOutside();
+    return world;
+  } catch (e) { await world.raw.close(); throw e; }
+}
+
+export async function plan(rc, change, opts = {}) {
+  const started = performance.now(), memory = opts.memory ?? new Map();
+  for (let tries = 0; ; tries++) {
+    try { return Object.assign(await attempt(rc, change, { ...opts, memory, calm: rc.world.calming(tries > 2 ? rc.world.tables.keys() : []) }), { ms: performance.now() - started }); } catch (e) {
+      if (opts.world) throw e;
+      if (e.question) { memory.set(e.question.key, await e.question.fn()); tries = 0; } else if (!e.again || tries > 40) throw e;
+      else await pause(tries);
+    }
+  }
+}
+
+async function attempt(rc, change, { rethink = null, brute = false, memory, onStep = null, calm, world = null }) {
+  world ??= await freeze(rc, calm);
+  try {
+  const db = async (sql, params) => (await world.raw.own(sql, params)).rows;
+  const { jobs, inserts, patch } = await resolve(db, change);
   if (!jobs.size && !inserts.length) throw new Error('Nothing in history matches this change.');
-  const first = Math.min(...inserts.map((i) => i.pos), ...[...jobs.keys()].map((id) => raw.all('SELECT pos FROM _retcon_log WHERE id=? AND ended IS NULL', [id]).rows[0][0]));
-  const floor = rc.meta('floor');
+  let first = Math.min(...inserts.map((i) => i.pos));
+  for (const id of jobs.keys()) first = Math.min(first, (await db('SELECT pos FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0][0]);
+  const floor = Number(await rc.meta('floor'));
   if (first <= floor) throw new Error('This action is older than the last schema change, so it can no longer be repaired.');
 
-  const head = headOf(rc);
-  const world = new World(await raw.fork());
-  try {
+  const head = await headOf(db);
+  if (world.ahead) head[0] = null; // never equal to the real log, so the repair is worked out again before it is applied
   const handlers = { ...rc.handlers, ...patch };
-  const line = raw.all(`SELECT ${LIGHT} FROM _retcon_log WHERE ended IS NULL AND pos >= ? ORDER BY pos`, [first]).rows
+  const line = (await db(`SELECT ${LIGHT} FROM _retcon_log WHERE ended IS NULL AND pos >= ? ORDER BY pos`, [first]))
     .map((r) => ({ id: r[0], rev: r[1], pos: r[2], ts: r[3], actor: r[4], session: r[5], name: r[6], state: r[7], tables: load(r[8]) }));
   for (const i of inserts) line.splice(line.findIndex((a) => a.pos > i.pos) < 0 ? line.length : line.findIndex((a) => a.pos > i.pos), 0, i);
-  const changesOf = (a) => (a.inserted ? [] : load(raw.all('SELECT changes FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev]).rows[0][0]));
-  const full = (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, ['error', 'code', 'note'].includes(c) ? rows[0][i] : load(rows[0][i])])))(
-    raw.all('SELECT input,ops,changes,pins,effects,result,error,code,note,held FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev])));
+  const changesOf = async (a) => (a.inserted ? [] : load((await db('SELECT changes FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev]))[0][0]));
+  const full = async (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, ['error', 'code', 'note'].includes(c) ? rows[0][i] : load(rows[0][i])])))(
+    await world.raw.own('SELECT input,ops,changes,pins,effects,result,error,code,note,held FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev])));
 
-  // Ids that never existed before start above everything SQLite has handed out.
-  const fresh = new Map([...world.tables.values()].filter((t) => t.auto).map((t) => [t.name, world.top(t.name)]));
-  const freshId = (t) => { fresh.set(t, fresh.get(t) + 1); return fresh.get(t); };
+  const ids = await world.ids();
 
   const pending = new Pending(world), drift = new Drift();
-  for (let i = line.length - 1; i >= 0; i--) for (const [t, k, before, after] of changesOf(line[i])) pending.add([t, k, after, before]);
+  for (let i = line.length - 1; i >= 0; i--) for (const [t, k, before, after] of await changesOf(line[i])) pending.add([t, k, after, before]);
 
   const entries = [], updates = [], count = { untouched: 0, rechecked: 0, rerun: 0, rethought: 0, held: 0 };
   const unsettled = new Map(); // sessions whose agent has now seen something different
@@ -150,16 +173,18 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
   const run = async (a, old, job, how) => {
     // First try with only the tables it used last time; if it reaches further, bring everything up to date and start over.
     for (const wide of [false, true]) {
-      if (wide) pending.flush(); else pending.flush(a.tables);
-      const rec = new Recorder(world, a, { pins: old.pins, freshId });
-      const saved = new Map(fresh);
+      if (wide) await pending.flush(); else await pending.flush(a.tables);
+      const rec = new Recorder(world, a, { pins: old.pins, freshId: ids.fresh });
+      const saved = ids.save();
       let reachedPast = false;
-      rec.guard = (tables) => { if (pending.has(tables)) { reachedPast = true; throw new Error('retcon: table not ready'); } };
-      world.raw.exec('BEGIN');
-      let out;
-      try { out = await how(rec); } catch (e) { world.raw.exec('ROLLBACK'); throw e; }
-      if (reachedPast) { world.raw.exec('ROLLBACK'); for (const [k, v] of saved) fresh.set(k, v); continue; }
-      if (out.keep) world.raw.exec('COMMIT'); else { world.raw.exec('ROLLBACK'); if (out.undoIds) for (const [k, v] of saved) fresh.set(k, v); }
+      rec.guard = ({ tables, opaque }) => { if (opaque ? pending.tables.size : pending.has(tables)) { reachedPast = true; throw new Error('retcon: table not ready'); } };
+      await world.step();
+      await world.prepare(rec, old.pins);
+      const out = await how(rec);
+      if (rec.again) throw rec.again;
+      if (reachedPast) { await world.undo(); ids.back(saved); continue; }
+      if (rec.ask) throw Object.assign(new Error('waiting for an answer'), { question: rec.ask });
+      if (out.keep) await world.keep(); else { await world.undo(); if (out.undoIds) ids.back(saved); }
       return { rec, ...out };
     }
   };
@@ -171,20 +196,20 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
     try {
       const result = load(dump((await fn(rec.ctx, input)) ?? null));
       return { keep: true, state: 'ok', result, error: null, changes: rec.changes, effects: rec.effects, pins: rec.pins };
-    } catch (e) { return { keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: {} }; }
+    } catch (e) { return { keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec) }; }
   });
 
   /** No code to run: repeat the same statements on the new facts, and flag it. */
   const repeat = (a, old, job) => run(a, old, job, async (rec) => {
-    rec.recheck(old.ops, { compare: false });
+    await rec.recheck(old.ops, { compare: false });
     const failed = rec.ops.find((o) => o.e && !old.ops.some((p) => p.sql === o.sql && p.e));
-    if (failed) return { keep: false, state: 'failed', result: null, error: failed.e, changes: [], effects: old.effects, pins: {} };
+    if (failed) return { keep: false, state: 'failed', result: null, error: failed.e, changes: [], effects: old.effects, pins: clockOf(rec) };
     return { keep: true, state: old.error ? 'failed' : 'ok', result: old.result, error: old.error, changes: rec.changes, effects: old.effects, pins: rec.pins };
   });
 
   /** A change made outside Retcon has no reasons on record, only values. Keep the columns that person set; leave the others as the new history has them. */
-  const merge = (a, old) => {
-    pending.flush(a.tables);
+  const merge = async (a, old) => {
+    await pending.flush(a.tables);
     let clash = null;
     const out = [];
     for (const [table, key, before, after] of old.changes) {
@@ -198,7 +223,7 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
       const merged = now.map((v, i) => { if (same(before[i], after[i])) return v; if (!same(now[i], before[i])) clash = `${table}.${cols[i]} was set by hand on top of a value that has since changed.`; return after[i]; });
       out.push([table, key, now, merged]);
     }
-    world.force(out);
+    await world.force(out);
     return { rec: { tables: new Set(old.changes.map((c) => c[0])), ops: [] }, state: 'ok', result: null, error: null, changes: out.filter(([, , b, c]) => !same(b, c)), effects: [], pins: {}, clash };
   };
 
@@ -211,10 +236,10 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
 
     if (!brute && !job && !shaken && !drift.touches(a.tables)) {
       count.untouched++;
-      for (const c of changesOf(a)) pending.add(c);
+      for (const c of await changesOf(a)) pending.add(c);
       continue;
     }
-    const old = full(a);
+    const old = await full(a);
     if (a.state === 'removed' && job?.type !== 'restore' && job?.type !== 'amend') { count.untouched++; continue; }
 
     let now, outcome, because = null, reason = null, input = old.input, brief = null, asked = !!job;
@@ -224,19 +249,21 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
       outcome = 'removed';
       if (a.session && a.name !== '@effect') unsettled.set(a.session, { action: a.id, because: null });
     } else if (a.name === '@outside') {
-      now = merge(a, old);
+      now = await merge(a, old);
       if (now.clash) { outcome = 'held'; reason = now.clash; count.held++; } else count.rechecked++;
     } else {
       if (job?.type === 'amend' || job?.type === 'insert') input = load(dump(job.input));
-      if (job?.type === 'restore') { const prev = raw.all(`SELECT input,ops,pins,effects,result,error FROM _retcon_log WHERE id=? AND state != 'removed' ORDER BY rev DESC LIMIT 1`, [a.id]).rows[0]; if (prev) { [old.input, old.ops, old.pins, old.effects, old.result] = prev.slice(0, 5).map(load); old.error = prev[5]; input = old.input; old.effectsWere = []; } }
+      if (job?.type === 'restore') { const prev = (await db(`SELECT input,ops,pins,effects,result,error FROM _retcon_log WHERE id=? AND state != 'removed' ORDER BY rev DESC LIMIT 1`, [a.id]))[0]; if (prev) { [old.input, old.ops, old.pins, old.effects, old.result] = prev.slice(0, 5).map(load); old.error = prev[5]; input = old.input; old.effectsWere = []; } }
 
       let verdict = null;
       if (step && shaken && !job && a.name !== '@look') {
-        brief = { actor: a.actor, session: a.session, task: rc.meta('task:' + a.session) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, step: a.name.slice(1), input } };
+        brief = { actor: a.actor, session: a.session, task: (await rc.meta('task:' + a.session)) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, step: a.name.slice(1), input } };
         because = shaken.because;
         if (rethink) {
           const key = 'rethink' + dump(brief);
-          if (!memory.has(key)) memory.set(key, await rethink(brief));
+          const ask = { key, fn: () => rethink(brief) };
+          if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });
+          if (!memory.has(key)) memory.set(key, await ask.fn());
           verdict = memory.get(key);
           asked = true;
           count.rethought++;
@@ -253,10 +280,10 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
         if (!job && !verdict && !brute) {
           let diff = null;
           now = await run(a, old, job, async (rec) => {
-            diff = rec.recheck(old.ops);
+            diff = await rec.recheck(old.ops);
             if (diff) return { keep: false, undoIds: true };
             const failed = a.state === 'failed';
-            return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? {} : rec.pins };
+            return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec) : rec.pins };
           });
           if (diff) { because = { sql: diff.sql, params: diff.params, before: diff.before, after: diff.after, from: drift.sources(diff) }; now = null; } else count.rechecked++;
         }
@@ -298,8 +325,12 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
     onStep?.(entry);
   }
 
-  return new Repair({ rc, change, world, head, line, reached, pending, changesOf, drift, entries, updates, count, memory, options: { rethink, brute, onStep }, first, ms: performance.now() - started });
-  } catch (e) { world.raw.close(); throw e; }
+  const sent = new Map();
+  for (const { row, wasEffects } of updates) for (const { id } of [...wasEffects, ...row.effects]) if (!sent.has(id)) sent.set(id, load((await db('SELECT sent FROM _retcon_effects WHERE id=?', [id]))[0]?.[0] ?? null));
+  // On a server the copy is a transaction holding locks, so let go of it now.
+  if (world.raw.locks) await world.raw.close();
+  return new Repair({ rc, change, world, head, line, reached, pending, changesOf, drift, entries, updates, count, memory, sent, options: { rethink, brute, onStep }, first });
+  } catch (e) { await world.raw.close(); throw e; }
 }
 
 /** A finished what-if. Look around in it, then apply it or throw it away. */
@@ -309,9 +340,8 @@ export class Repair {
   /** Rows that end up different today. */
   get rows() {
     return [...this.drift.rows.values()].map(({ table, key, old, now, by }) => {
-      const cols = this.world.tables.get(table).cols;
-      const named = (img) => img && Object.fromEntries(cols.map((c, i) => [c, img[i]]));
-      return { table, key, before: named(old), after: named(now), by, columns: old && now ? cols.filter((_, i) => !same(old[i], now[i])) : cols };
+      const { cols } = this.world.tables.get(table);
+      return { table, key, before: this.world.named(table, old), after: this.world.named(table, now), by, columns: old && now ? cols.filter((_, i) => !same(old[i], now[i])) : cols };
     });
   }
 
@@ -323,8 +353,7 @@ export class Repair {
       for (const id of new Set([...was.keys(), ...now.keys()])) {
         const o = was.get(id), n = now.get(id);
         if (o && n && same(o.payload, n.payload)) continue;
-        const rec = this.rc.raw.all('SELECT sent FROM _retcon_effects WHERE id=?', [id]).rows[0];
-        const sent = rec ? load(rec[0]) : null;
+        const sent = this.sent.get(id) ?? null;
         const type = n ? (sent == null ? 'send' : same(sent, n.payload) ? null : 'correct') : sent == null ? 'cancel' : 'retract';
         if (type) out.push({ id, action: a.id, actor: a.actor, kind: (n ?? o).kind, type, before: o?.payload ?? null, after: n?.payload ?? null });
       }
@@ -339,72 +368,115 @@ export class Repair {
   }
 
   /** Ask the repaired world a question before committing to it. */
-  query(sql, params = []) {
-    this.settleCopy();
-    if (this.world.inspect(sql).writes.length) throw new Error('This is a preview. It can only be read.');
-    return objects(this.world.raw.all(sql, params));
+  async query(sql, params = []) {
+    await this.settleCopy();
+    try {
+      const info = await this.world.inspect(sql);
+      if (info.writes.length) throw new Error('This is a preview. It can only be read.');
+      return objects(await this.world.read(sql, params, { info }));
+    } finally { if (this.world.raw.locks) await this.world.raw.close(); }
   }
 
-  settleCopy() {
-    for (let i = this.reached; i < this.line.length; i++) for (const c of this.changesOf(this.line[i])) this.pending.add(c);
+  /** Bring the copy all the way to today. */
+  async settleCopy() {
+    if (this.world.raw.locks) {
+      this.world = new this.rc.raw.World(await this.rc.raw.fork());
+      await this.world.loadSchema();
+      return this.world.force([...this.drift.rows.values()].map((d) => [d.table, d.key, d.old, d.now]));
+    }
+    for (let i = this.reached; i < this.line.length; i++) for (const c of await this.changesOf(this.line[i])) this.pending.add(c);
     this.reached = this.line.length;
-    this.pending.flush();
+    await this.pending.flush();
   }
 
   /** Make it real. If new actions arrived while you were looking, the repair is worked out again first; answers already given are reused. */
   async apply({ by = null, reason = null } = {}) {
     return this.rc.exclusive(async () => {
       for (let tries = 0; ; tries++) {
-        try { return await this.commit(by, reason); } catch (e) { if (e !== MOVED || tries > 9) throw e; }
+        try { return await (this.rc.raw.nest ? this.commitWithin(by, reason, tries) : this.commit(by, reason)); } catch (e) {
+          if (e.question) { this.memory.set(e.question.key, await e.question.fn()); tries = 0; } else if ((e !== MOVED && !e.again) || tries > 40) throw e;
+          else await pause(tries);
+        }
       }
     });
   }
 
   async commit(by, reason) {
-    const { rc } = this;
-    rc.settleIn();
-    if (!same(headOf(rc), this.head)) {
-      if (headOf(rc)[2] !== this.head[2]) throw Object.assign(new Error('Another repair was applied since this one was planned. Plan it again.'), { stale: true });
-      this.discard();
-      Object.assign(this, await plan(rc, this.change, { ...this.options, memory: this.memory }));
+    const { rc } = this, db = rc.db.bind(rc);
+    await rc.settleIn();
+    const head = await headOf(db);
+    if (!same(head, this.head)) {
+      if (head[2] !== this.head[2]) throw Object.assign(new Error('Another repair was applied since this one was planned. Plan it again.'), { stale: true });
+      await this.discard();
+      Object.assign(this, await plan(rc, this.change, { ...this.options, memory: this.memory }), { closed: false });
     }
-    this.settleCopy();
-    const broken = this.world.brokenLinks(), known = new Set(rc.world.brokenLinks().map(dump));
-    const bad = broken.filter((b) => !known.has(dump(b)));
-    if (bad.length) throw new Error(`This would leave ${bad.length} row(s) pointing at nothing, starting with ${bad[0].table} → ${bad[0].parent}.`);
-    const rev = (rc.raw.all('SELECT coalesce(max(rev),0) FROM _retcon_revisions').rows[0][0]) + 1;
-    const { summary } = this;
-    const changes = [...this.drift.rows.values()].map((d) => [d.table, d.key, d.old, d.now]);
-    rc.world.force(changes, { inTransaction: () => {
+    let done;
+    await rc.world.rewrite(async () => {
       // Another program may have got in between the check and the lock.
-      if (!same(headOf(rc), this.head) || rc.world.unclaimed().length) throw MOVED;
-      this.writeLog(rev, by, reason, summary);
-    } });
-    this.discard();
+      if (!same(await headOf(db), this.head) || (await rc.world.unclaimed()).length) throw MOVED;
+      done = await this.write(db, by, reason);
+    });
+    return this.finish(done);
+  }
+
+  /** On a server others never stop writing, so if something new came in, the repair is worked out again inside the very transaction that makes it real. */
+  async commitWithin(by, reason, tries) {
+    const { rc } = this, db = rc.db.bind(rc);
+    let done, parts = this;
+    await rc.world.rewrite(async () => {
+      await rc.claimOutside();
+      const head = await headOf(db);
+      if (head[2] !== this.head[2]) throw Object.assign(new Error('Another repair was applied since this one was planned. Plan it again.'), { stale: true });
+      if (!same(head, this.head)) {
+        const world = new rc.raw.World(await rc.raw.nest());
+        await world.loadSchema();
+        parts = await plan(rc, this.change, { ...this.options, memory: this.memory, world });
+      }
+      done = await parts.write(db, by, reason);
+    }, tries > 2 ? rc.world.tables.keys() : []);
+    Object.assign(this, parts);
+    return this.finish(done);
+  }
+
+  async write(db, by, reason) {
+    const { rc, summary } = this;
+    const changes = [...this.drift.rows.values()].map((d) => [d.table, d.key, d.old, d.now]), tables = new Set(changes.map((c) => c[0]));
+    const known = new Set((await rc.world.brokenLinks(tables)).map(dump));
+    await rc.world.force(changes, { open: true });
+    const bad = (await rc.world.brokenLinks(tables)).filter((b) => !known.has(dump(b)));
+    if (bad.length) throw new Error(`This would leave ${bad.length} row(s) pointing at nothing, starting with ${bad[0].table} → ${bad[0].parent}.`);
+    const rev = (await db('SELECT coalesce(max(rev),0) FROM _retcon_revisions'))[0][0] + 1;
+    await this.writeLog(rev, by, reason, summary);
     return { rev, ...summary };
   }
 
-  writeLog(rev, by, reason, summary) {
-    const { raw } = this.rc;
+  async finish(done) {
+    const { rc } = this;
+    // The repaired code is the code from now on.
+    for (const [name, fn] of Object.entries(this.change.patch ?? {})) rc.handlers[name] = fn;
+    await this.discard();
+    return done;
+  }
+
+  async writeLog(rev, by, reason, summary) {
+    const db = this.rc.db.bind(this.rc);
     for (const { a, row, held, wasEffects } of this.updates) {
-      if (!a.inserted) raw.all('UPDATE _retcon_log SET ended=? WHERE id=? AND rev=?', [rev, a.id, a.rev]);
-      raw.all(`INSERT INTO _retcon_log(id,rev,pos,ts,actor,session,name,input,code,state,error,result,tables,ops,changes,pins,effects,note,held)
+      if (!a.inserted) await db('UPDATE _retcon_log SET ended=? WHERE id=? AND rev=?', [rev, a.id, a.rev]);
+      await db(`INSERT INTO _retcon_log(id,rev,pos,ts,actor,session,name,input,code,state,error,result,tables,ops,changes,pins,effects,note,held)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [a.id, rev, a.pos, a.ts, a.actor, a.session, a.name, dump(row.input), row.code, row.state, row.error, dump(row.result), dump(row.tables), dump(row.ops), dump(row.changes), dump(row.pins), dump(row.effects), row.note, held && dump(held)]);
       const now = new Map(row.effects.map((e) => [e.id, e]));
-      for (const e of wasEffects) if (!now.has(e.id)) raw.all('UPDATE _retcon_effects SET want=NULL WHERE id=?', [e.id]);
+      for (const e of wasEffects) if (!now.has(e.id)) await db('UPDATE _retcon_effects SET want=NULL WHERE id=?', [e.id]);
       for (const e of row.effects) {
-        const known = raw.all('SELECT 1 FROM _retcon_effects WHERE id=?', [e.id]).rows.length;
-        if (known) raw.all('UPDATE _retcon_effects SET want=? WHERE id=?', [dump(e.payload), e.id]);
+        const known = (await db('SELECT 1 FROM _retcon_effects WHERE id=?', [e.id])).length;
+        if (known) await db('UPDATE _retcon_effects SET want=? WHERE id=?', [dump(e.payload), e.id]);
         // Never sent on its own: something decided late about the past should be looked at first.
-        else raw.all('INSERT INTO _retcon_effects(id,action,kind,want,held) VALUES(?,?,?,?,1)', [e.id, a.id, e.kind, dump(e.payload)]);
+        else await db('INSERT INTO _retcon_effects(id,action,kind,want,held) VALUES(?,?,?,?,1)', [e.id, a.id, e.kind, dump(e.payload)]);
       }
     }
     const change = { ...this.change, patch: this.change.patch && Object.fromEntries(Object.entries(this.change.patch).map(([k, f]) => [k, String(f)])) };
-    raw.all('INSERT INTO _retcon_revisions(rev,ts,by,reason,change,stats,entries) VALUES(?,?,?,?,?,?,?)', [rev, this.rc.clock(), by, reason, dump(change), dump(summary), dump(this.entries.map(({ id, outcome, reason: r }) => ({ id, outcome, reason: r })))]);
-    // The repaired code is the code from now on.
-    for (const [name, fn] of Object.entries(this.change.patch ?? {})) this.rc.handlers[name] = fn;
+    await db('INSERT INTO _retcon_revisions(rev,ts,by,reason,change,stats,entries) VALUES(?,?,?,?,?,?,?)', [rev, this.rc.clock(), by, reason, dump(change), dump(summary), dump(this.entries.map(({ id, outcome, reason: r }) => ({ id, outcome, reason: r })))]);
   }
 
-  discard() { if (!this.closed) { this.closed = true; this.world.raw.close(); } }
+  async discard() { if (!this.closed) { this.closed = true; if (!this.world.raw.locks) await this.world.raw.close(); } }
 }

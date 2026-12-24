@@ -1,0 +1,370 @@
+import { dump } from './codec.js';
+import { TOKEN, onlyOne } from './sql.js';
+
+const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
+const lit = (s) => "'" + String(s).replaceAll("'", "''") + "'";
+const CLOCKS = /^(clock_timestamp|statement_timestamp|timeofday|random|random_normal|gen_random_uuid|uuidv4|uuidv7|uuid_generate_v\w+|txid_current|pg_current_xact_id|localtime|localtimestamp|current_time)$/i;
+const SESSION = /^(set_config|nextval|setval|lastval|currval|pg_notify|dblink\w*|lo_\w+|pg_(try_)?advisory\w*|pg_terminate_backend|pg_cancel_backend|pg_sleep\w*|query_to_xml\w*)$/i;
+const NUMBERS = new Set(['smallint', 'integer', 'bigint', 'oid', 'real', 'double precision']);
+
+const LOG = `
+CREATE TABLE IF NOT EXISTS _retcon_meta(key text PRIMARY KEY, value text);
+CREATE TABLE IF NOT EXISTS _retcon_log(
+  id bigint NOT NULL, rev bigint NOT NULL DEFAULT 0, ended bigint,
+  pos double precision NOT NULL, ts bigint NOT NULL, actor text, session text, name text NOT NULL, input text, code text,
+  state text NOT NULL, error text, result text,
+  tables text NOT NULL, ops text NOT NULL, changes text NOT NULL, pins text NOT NULL, effects text NOT NULL, note text, held text,
+  PRIMARY KEY(id, rev));
+CREATE INDEX IF NOT EXISTS _retcon_log_now ON _retcon_log(pos) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS _retcon_log_session ON _retcon_log(session) WHERE session IS NOT NULL;
+CREATE TABLE IF NOT EXISTS _retcon_effects(
+  id text PRIMARY KEY, action bigint NOT NULL, kind text NOT NULL, want text, sent text, held int NOT NULL DEFAULT 0, note text, rowid bigint GENERATED ALWAYS AS IDENTITY);
+CREATE TABLE IF NOT EXISTS _retcon_revisions(
+  rev bigint PRIMARY KEY, ts bigint NOT NULL, by text, reason text, change text NOT NULL, stats text NOT NULL, entries text NOT NULL);
+CREATE TABLE IF NOT EXISTS _retcon_changes(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tbl text NOT NULL, op text NOT NULL, o text, n text);
+CREATE TABLE IF NOT EXISTS _retcon_pins(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, given boolean NOT NULL, tbl text NOT NULL, vals jsonb NOT NULL);`;
+
+/** The functions behind the triggers. Text forms are fixed here so that every program's changes are written the same way. */
+const functions = (home) => {
+  const plain = `SET datestyle TO 'ISO, YMD' SET intervalstyle TO 'postgres' SET bytea_output TO 'hex' SET extra_float_digits TO 1`;
+  return `
+CREATE OR REPLACE FUNCTION ${home}._retcon_now() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('retcon.now', true), '')::timestamptz, pg_catalog.now()) $$;
+CREATE OR REPLACE FUNCTION ${home}._retcon_capture() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO ${home}, pg_catalog, pg_temp SET timezone TO 'UTC' ${plain} AS $$
+BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    EXECUTE format('INSERT INTO ${home}._retcon_changes(tbl,op,o) SELECT %L, ''DELETE'', (t.*)::text FROM %I.%I t', TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME);
+  ELSE
+    INSERT INTO ${home}._retcon_changes(tbl,op,o,n) VALUES(TG_ARGV[0], TG_OP, CASE WHEN TG_OP <> 'INSERT' THEN OLD::text END, CASE WHEN TG_OP <> 'DELETE' THEN NEW::text END);
+  END IF;
+  RETURN NULL;
+END $$;
+-- Values the database makes up by itself (serial ids, random uuids). Written down the first time, handed back in the same order on a replay.
+CREATE OR REPLACE FUNCTION ${home}._retcon_auto() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO ${home}, pg_catalog, pg_temp ${plain} AS $$
+DECLARE mine jsonb := to_jsonb(NEW); made jsonb := '{}'; old jsonb; col text; auto boolean;
+BEGIN
+  FOR i IN 1 .. (TG_NARGS - 1) / 2 LOOP
+    col := TG_ARGV[i * 2 - 1];
+    IF TG_ARGV[i * 2] = '' THEN auto := position((mine->>col) IN current_setting('retcon.said', true)) = 0;
+    ELSE BEGIN auto := (mine->>col)::bigint = currval(TG_ARGV[i * 2]::regclass); EXCEPTION WHEN object_not_in_prerequisite_state THEN auto := false; END; END IF;
+    IF auto THEN made := made || jsonb_build_object(col, mine->>col); END IF;
+  END LOOP;
+  IF current_setting('retcon.mode', true) = 'replay' THEN
+    DELETE FROM _retcon_pins WHERE seq = (SELECT min(seq) FROM _retcon_pins WHERE given AND tbl = TG_ARGV[0]) RETURNING vals INTO old;
+    FOR col IN SELECT jsonb_object_keys(made) LOOP IF old ? col THEN made := made || jsonb_build_object(col, old->>col); END IF; END LOOP;
+    NEW := jsonb_populate_record(NEW, made);
+  END IF;
+  INSERT INTO _retcon_pins(given,tbl,vals) VALUES(false, TG_ARGV[0], made);
+  RETURN NEW;
+END $$;
+-- On a replay, "now" is the moment the action first ran, wherever it comes from: a default, a trigger, a statement.
+CREATE OR REPLACE FUNCTION ${home}._retcon_then() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE mine jsonb := to_jsonb(NEW); was jsonb := CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(OLD) ELSE '{}' END; at timestamptz := current_setting('retcon.now')::timestamptz; said text := current_setting('retcon.said', true); fix jsonb := '{}'; v text;
+BEGIN
+  FOR i IN 0 .. TG_NARGS / 2 - 1 LOOP
+    v := mine->>TG_ARGV[i * 2];
+    CONTINUE WHEN v IS NULL OR v IS NOT DISTINCT FROM was->>TG_ARGV[i * 2];
+    IF TG_ARGV[i * 2 + 1] = 'timestamp with time zone' AND v::timestamptz = now() THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at);
+    ELSIF TG_ARGV[i * 2 + 1] = 'timestamp without time zone' AND v::timestamp = now()::timestamp THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at::timestamp);
+    ELSIF TG_ARGV[i * 2 + 1] = 'timestamp without time zone' AND v::timestamp = now() AT TIME ZONE 'UTC' THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at AT TIME ZONE 'UTC');
+    ELSIF TG_ARGV[i * 2 + 1] = 'date' AND v::date = current_date AND position(v IN said) = 0 THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at::date);
+    END IF;
+  END LOOP;
+  IF fix <> '{}' THEN NEW := jsonb_populate_record(NEW, fix); END IF;
+  RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION ${home}._retcon_auto() FROM PUBLIC;`;
+};
+
+/** `(a,"b ""c""",,)`: how Postgres writes a whole row as text. Exact for every type, so it is what Retcon stores. */
+export function unrow(s) {
+  const out = [];
+  let v = '', any = false, quoted = false;
+  for (let i = 1; i < s.length; i++) {
+    const c = s[i];
+    if (quoted) {
+      if (c === '\\') v += s[++i];
+      else if (c !== '"') v += c;
+      else if (s[i + 1] === '"') { v += '"'; i++; } else quoted = false;
+    } else if (c === '"') quoted = any = true;
+    else if (c === ',' || i === s.length - 1) { out.push(any || v ? v : null); v = ''; any = false; }
+    else v += c === '\\' ? s[++i] : c;
+  }
+  return out;
+}
+const row = (img) => '(' + img.map((v) => (v == null ? '' : '"' + v.replaceAll('\\', '\\\\').replaceAll('"', '""') + '"')).join(',') + ')';
+
+/** Postgres, seen the same way as World sees SQLite. Rows are arrays of text in column order. */
+export class PgWorld {
+  constructor(raw) { this.raw = raw; this.tables = new Map(); this.touched = new Map(); this.triggers = []; }
+
+  async loadSchema() {
+    const { raw } = this;
+    this.touched.clear();
+    this.tables.clear();
+    this.home ??= q((await raw.all('SELECT current_schema()')).rows[0][0]);
+    this.number ??= (await raw.all("SELECT current_setting('server_version_num')::int")).rows[0][0];
+    if (this.number < 160000) throw new Error('Retcon needs PostgreSQL 16 or newer.');
+    const rels = (await raw.all(`SELECT c.oid::int, CASE WHEN n.nspname=current_schema() THEN c.relname ELSE n.nspname||'.'||c.relname END, n.nspname, c.relname, c.relkind,
+        (SELECT json_agg(json_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attgenerated, a.attidentity, pg_get_expr(d.adbin,d.adrelid), pg_get_serial_sequence(quote_ident(n.nspname)||'.'||quote_ident(c.relname), a.attname), format_type(a.atttypid,NULL)) ORDER BY a.attnum)
+           FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
+        (SELECT json_agg((SELECT a.attname FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum=k) ORDER BY o) FROM pg_index i, unnest(i.indkey) WITH ORDINALITY u(k,o) WHERE i.indrelid=c.oid AND i.indisprimary),
+        (SELECT json_agg(p.relid::oid::int) FROM pg_partition_tree(c.oid) p WHERE c.relkind='p' AND p.isleaf),
+        EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgname !~ '^~?_retcon_')
+      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND c.relname !~ '^_retcon_'
+        AND NOT EXISTS(SELECT 1 FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
+      ORDER BY 2`)).rows;
+    const byOid = new Map();
+    this.byName = new Map();
+    for (const [oid, name, schema, rel, kind, cols, pk, , busy] of rels) {
+      if (kind === 'p') continue;
+      const names = cols.map((c) => c[0]);
+      const t = {
+        name, schema, rel, oid, full: `${q(schema)}.${q(rel)}`, cols: names, types: cols.map((c) => c[1]), base: cols.map((c) => c[6]),
+        stored: names.filter((_, i) => !cols[i][2]), key: (pk ?? []).map((c) => names.indexOf(c)), busy,
+        // Columns the database fills in by itself: [column, sequence or '' for a random value].
+        made: cols.filter((c) => c[3] || /\bnextval\(|\b(gen_random_uuid|uuid\w*|random|clock_timestamp|statement_timestamp|timeofday)\(/.test(c[4] ?? '')).map((c) => [c[0], c[5] ?? /nextval\('(.+?)'::regclass\)/.exec(c[4] ?? '')?.[1]?.replaceAll("''", "'") ?? '']),
+      };
+      t.auto = t.key.length === 1 && t.made.some(([c, s]) => s && c === names[t.key[0]]) ? names[t.key[0]] : null;
+      t.stamps = names.flatMap((c, i) => (/^(timestamp|date)/.test(t.base[i]) && !cols[i][2] ? [c, t.base[i]] : []));
+      this.tables.set(name, t);
+      byOid.set(oid, name);
+      this.byName.set(schema + '\0' + rel, [name]);
+    }
+    for (const [, , schema, rel, kind, , , leaves] of rels) if (kind === 'p') this.byName.set(schema + '\0' + rel, (leaves ?? []).map((o) => byOid.get(o)).filter(Boolean));
+    this.links = (await raw.all("SELECT conrelid::int, confrelid::int, confdeltype, confupdtype, (SELECT json_agg(attname ORDER BY o) FROM unnest(conkey) WITH ORDINALITY u(k,o) JOIN pg_attribute ON attrelid=conrelid AND attnum=k), (SELECT json_agg(attname ORDER BY o) FROM unnest(confkey) WITH ORDINALITY u(k,o) JOIN pg_attribute ON attrelid=confrelid AND attnum=k) FROM pg_constraint WHERE contype='f'")).rows
+      .map(([c, p, del, upd, from, to]) => ({ child: byOid.get(c), parent: byOid.get(p), cascades: /[cnd]/.test(del + upd), from, to })).filter((l) => l.child && l.parent);
+    const own = (await raw.all("SELECT DISTINCT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.provolatile<>'i' AND p.prokind IN ('f','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.proname !~ '^_retcon_' AND p.prorettype<>'trigger'::regtype")).rows.map((r) => r[0].replace(/[^\w]/g, '.'));
+    this.own = own.length ? new RegExp(`\\b(${own.join('|')})"?\\s*\\(`, 'i') : null;
+  }
+
+  async fingerprint() {
+    return (await this.raw.all(`SELECT md5(string_agg(x, '|' ORDER BY x)) FROM (
+      SELECT concat_ws(' ',c.oid,c.relname,a.attnum,a.attname,a.atttypid,a.atttypmod,a.attidentity,a.atthasdef) AS x FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
+        WHERE c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND c.relname !~ '^_retcon_'
+      UNION ALL SELECT 'k'||oid::text FROM pg_constraint WHERE contype IN ('f','p') AND connamespace<>'pg_catalog'::regnamespace AND conrelid::regclass::text !~ '_retcon_'
+      UNION ALL SELECT 't'||oid::text FROM pg_trigger WHERE NOT tgisinternal AND tgname !~ '^~?_retcon_') y`)).rows[0][0] ?? 'empty';
+  }
+  version() { return this.fingerprint(); }
+
+  async installCapture() {
+    const { raw, home } = this;
+    const bare = [...this.tables.values()].filter((t) => !t.key.length).map((t) => t.name);
+    if (bare.length) throw new Error(`Every table needs a primary key so that its rows can be told apart. Missing on: ${bare.join(', ')}.`);
+    await raw.exec('BEGIN');
+    try {
+      try { await raw.exec('SET LOCAL session_replication_role = replica; SET LOCAL session_replication_role = origin'); } catch { throw new Error('This database user may not set session_replication_role, which a repair needs. As an administrator, run: GRANT SET ON PARAMETER session_replication_role TO ' + (await this.whoami()) + ';'); }
+      await raw.exec(functions(home));
+      await raw.exec('DELETE FROM _retcon_changes; DELETE FROM _retcon_pins');
+      for (const t of this.tables.values()) {
+        const on = `ON ${t.full}`, run = (f, args) => `EXECUTE FUNCTION ${home}.${f}(${args.map(lit).join(',')})`;
+        await raw.exec(`
+          DROP TRIGGER IF EXISTS _retcon_c ${on}; DROP TRIGGER IF EXISTS _retcon_t ${on}; DROP TRIGGER IF EXISTS "_retcon_auto" ${on}; DROP TRIGGER IF EXISTS "~_retcon_then" ${on};
+          CREATE TRIGGER _retcon_c AFTER INSERT OR UPDATE OR DELETE ${on} FOR EACH ROW ${run('_retcon_capture', [t.name])};
+          CREATE TRIGGER _retcon_t BEFORE TRUNCATE ${on} FOR EACH STATEMENT ${run('_retcon_capture', [t.name])};
+          ${t.made.length ? `CREATE TRIGGER "_retcon_auto" BEFORE INSERT ${on} FOR EACH ROW WHEN (current_setting('retcon.mode', true) IN ('live','replay')) ${run('_retcon_auto', [t.name, ...t.made.flat()])};` : ''}
+          ${t.stamps.length ? `CREATE TRIGGER "~_retcon_then" BEFORE INSERT OR UPDATE ${on} FOR EACH ROW WHEN (current_setting('retcon.mode', true) = 'replay') ${run('_retcon_then', t.stamps)};` : ''}`);
+      }
+      await raw.exec('COMMIT');
+    } catch (e) { await raw.exec('ROLLBACK'); throw e; }
+    this.touched.clear();
+  }
+  async whoami() { await this.raw.exec('ROLLBACK; BEGIN'); return (await this.raw.all('SELECT quote_ident(current_user)')).rows[0][0]; }
+  /** Triggers survive a schema change here, and look() renews them. */
+  async uninstall() {}
+
+  // Transactions. The lock comes first because the snapshot is taken by the first statement after it.
+  async begin(calm = []) {
+    await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
+  }
+  /**
+   * Normally nobody waits: if another program changes the same row at the same moment, Retcon starts over.
+   * After losing that race a few times it asks for a short quiet moment on the tables involved, and gives up before the server would suspect a deadlock.
+   */
+  calming(names) {
+    const list = [...names].filter((n) => this.tables.has(n)).sort().map((n) => this.tables.get(n).full);
+    return list.length ? `SET LOCAL lock_timeout = '700ms'; LOCK TABLE ${list.join(', ')} IN SHARE ROW EXCLUSIVE MODE; SET LOCAL lock_timeout = '5s';` : '';
+  }
+  commit() { return this.raw.exec('COMMIT'); }
+  rollback() { return this.raw.exec('ROLLBACK'); }
+  step() { return this.raw.exec('SAVEPOINT step'); }
+  keep() { return this.raw.exec('RELEASE step'); }
+  undo() { return this.raw.exec('ROLLBACK TO step; RELEASE step'); }
+  async rewrite(fn, calm) {
+    try { await this.begin(calm); await fn(); await this.commit(); } catch (e) { await this.rollback().catch(() => {}); throw e; }
+  }
+
+  /** What a statement says once its clock and everything in it is known. Also refuses what cannot be replayed. */
+  rewritten(sql) {
+    onlyOne(sql);
+    let last = '', out = '';
+    if (/'(now|today|tomorrow|yesterday)'\s*::|\b(date|timestamp|timestamptz)\s+'(now|today|tomorrow|yesterday)'/i.test(sql)) throw new Error("'now' as text gives a different answer on replay. Use now() instead.");
+    for (const m of sql.matchAll(TOKEN)) {
+      const t = m[0], call = /^\s*\(/.test(sql.slice(m.index + t.length, m.index + t.length + 20));
+      const word = /^[A-Za-z_]/.test(t) && !/^[eE]'/.test(t);
+      let put = t;
+      if (word) {
+        if (CLOCKS.test(t) && (call || /^(local|current)/i.test(t)) && last !== '.') throw new Error(`${t} gives a different answer on replay. Use now() for the time, or pass the value as a parameter.`);
+        if (SESSION.test(t) && call) throw new Error(`Not allowed inside an action: ${t}.`);
+        if (/^now$/i.test(t) && last === ':' && !out.endsWith('::')) { out = out.slice(0, -1); put = `${this.home}._retcon_now()`; }
+        else if (call && /^(now|transaction_timestamp)$/i.test(t)) put = `${this.home}._retcon_now`;
+        else if (/^current_timestamp$/i.test(t)) put = `${this.home}._retcon_now()`;
+        else if (/^current_date$/i.test(t)) put = `(${this.home}._retcon_now())::date`;
+      }
+      out += put;
+      if (/\S/.test(t) && !/^(--|\/\*)/.test(t)) last = t.at(-1) === ')' ? ')' : t;
+    }
+    return out;
+  }
+
+  /** Which tables a statement can read or write, from the planner. Foreign keys are followed; triggers and functions are measured when they run. */
+  async inspect(sql) {
+    let hit = this.touched.get(sql);
+    if (hit) return hit;
+    const text = this.rewritten(sql);
+    await this.raw.exec('SAVEPOINT look');
+    let plan;
+    try { plan = (await this.raw.all('EXPLAIN (VERBOSE, GENERIC_PLAN, FORMAT JSON) ' + text)).rows[0][0]; } catch (e) { await this.raw.exec('ROLLBACK TO look'); throw e; } finally { await this.raw.exec('RELEASE look'); }
+    const reads = new Set(), writes = new Set(), ops = new Set();
+    const tables = (schema, rel) => {
+      if (/^(pg_catalog|information_schema|pg_toast)$/.test(schema) || rel.startsWith('_retcon_')) return [];
+      const known = this.byName.get(schema + '\0' + rel);
+      if (!known) throw new Error(`Retcon is not watching ${schema}.${rel}, so it cannot tell what an action saw there.`);
+      return known;
+    };
+    const walk = (n) => {
+      if (Array.isArray(n)) return n.forEach(walk);
+      if (!n || typeof n !== 'object') return;
+      if (n['Node Type'] === 'Foreign Scan') throw new Error('Foreign tables cannot be watched.');
+      if (n['Relation Name']) for (const t of tables(n.Schema, n['Relation Name'])) (n.Operation ? writes : reads).add(t);
+      if (n.Operation) ops.add(n.Operation);
+      for (const v of Object.values(n)) if (v && typeof v === 'object') walk(v);
+    };
+    walk(plan);
+    const only = ops.size === 1 && ops.has('Insert') && !/\bon\s+conflict\b/i.test(sql);
+    const all = new Set([...reads, ...writes]);
+    for (const t of writes) for (const l of this.links) {
+      if (l.child === t) all.add(l.parent);
+      if (l.parent === t && !only) { all.add(l.child); if (l.cascades) writes.add(l.child); }
+    }
+    for (const t of writes) all.add(t);
+    const opaque = [...writes].some((t) => this.tables.get(t).busy) || !!this.own?.test(text + JSON.stringify(plan));
+    hit = { tables: [...all], writes: [...writes], opaque, text, said: [...writes].some((t) => this.tables.get(t).made.some(([, s]) => !s) || this.tables.get(t).stamps.length) || opaque };
+    if (this.touched.size > 5000) this.touched.clear();
+    this.touched.set(sql, hit);
+    return hit;
+  }
+
+  async scans() { return new Map((await this.raw.all('SELECT relid::int, coalesce(seq_scan,0)+coalesce(idx_scan,0)+n_tup_ins+n_tup_upd+n_tup_del FROM pg_stat_xact_user_tables')).rows.map((r) => [r[0], Number(r[1])])); }
+
+  /** Run one statement under a savepoint, so that a handler can catch its error and carry on. Reports tables that triggers or functions reached. */
+  async guarded(info, sql, params, reach, then = (r) => r) {
+    const { raw } = this;
+    if (info.said) await raw.all("SELECT set_config('retcon.said', $1, true)", [(sql + ' ' + dump(params)).replaceAll('\0', '')]);
+    const before = info.opaque ? await this.scans() : null;
+    await raw.exec('SAVEPOINT one');
+    try {
+      const r = await then(await raw.all(info.text, params));
+      await raw.exec('RELEASE one');
+      if (before) { const after = await this.scans(); for (const t of this.tables.values()) if ((after.get(t.oid) ?? 0) > (before.get(t.oid) ?? 0)) reach?.(t.name); }
+      return r;
+    } catch (e) {
+      if (e.again) throw e;
+      await raw.exec('ROLLBACK TO one; RELEASE one');
+      throw e;
+    }
+  }
+
+  read(sql, params, { info, reach }) { return this.guarded(info, sql, params, reach); }
+
+  async run(sql, params, rec, { info, reach }) {
+    return this.guarded(info, sql, params, reach, async ({ cols, rows, n }) => {
+      const inserted = [], net = await this.drain(null, new Map(), inserted);
+      const made = (await this.raw.all('WITH d AS (DELETE FROM _retcon_pins WHERE NOT given RETURNING *) SELECT tbl, vals FROM d ORDER BY seq')).rows;
+      for (const [t, v] of made) (rec.pins[t] ??= []).push(v);
+      const r = { n: n ?? 0 }, target = inserted.filter(([t]) => info.writes.includes(t) && this.tables.get(t).auto);
+      if (target.length && new Set(target.map(([t]) => t)).size === 1) r.id = Number(target.at(-1)[1][this.tables.get(target[0][0]).key[0]]);
+      if (cols.length) { r.c = cols; r.v = rows; }
+      return { r, net };
+    });
+  }
+
+  /** Called before an action is run, first time or again. */
+  async prepare(rec, old) {
+    const { raw } = this;
+    if (!raw.locks) { rec.pins.$now = (await raw.all("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")).rows[0][0]; return; }
+    rec.pins.$now = old?.$now ?? new Date(rec.action.ts).toISOString();
+    await raw.all("SELECT set_config('retcon.mode','replay',true), set_config('retcon.now',$1,true)", [rec.pins.$now]);
+    await raw.exec('DELETE FROM _retcon_pins');
+    for (const [t, list] of Object.entries(old ?? {})) if (Array.isArray(list) && list.length) await raw.all('INSERT INTO _retcon_pins(given,tbl,vals) SELECT true, $1, v FROM jsonb_array_elements($2::jsonb) v', [t, JSON.stringify(list)]);
+  }
+
+  keyOf(t, img) { return t.key.length === 1 ? String(img[t.key[0]]) : dump(t.key.map((i) => img[i])); }
+
+  async drain(_, net = new Map(), inserted = null) {
+    const { rows } = await this.raw.all('WITH d AS (DELETE FROM _retcon_changes RETURNING *) SELECT tbl, op, o, n FROM d ORDER BY seq');
+    const put = (name, img, before, after) => {
+      const key = this.keyOf(this.tables.get(name), img), id = name + '\0' + key, prev = net.get(id);
+      net.set(id, prev ? [name, key, prev[2], after] : [name, key, before, after]);
+    };
+    for (const [name, op, a, b] of rows) {
+      const t = this.tables.get(name), o = a && unrow(a), n = b && unrow(b);
+      if (!t) continue;
+      if (op === 'INSERT') { put(name, n, null, n); inserted?.push([name, n]); }
+      else if (op === 'DELETE') put(name, o, o, null);
+      else if (this.keyOf(t, o) === this.keyOf(t, n)) put(name, o, o, n);
+      else { put(name, o, o, null); put(name, n, null, n); }
+    }
+    return net;
+  }
+
+  async unclaimed() { return (await this.raw.all('SELECT DISTINCT tbl FROM _retcon_changes')).rows.map((r) => r[0]); }
+
+  /** New ids come from the real sequences, so they are new to everyone. */
+  async ids() { return { fresh: null, save: () => null, back() {} }; }
+
+  /** Force each changed row to its "after" image. Triggers and foreign keys stay quiet, because the images already include what they did. */
+  async force(changes) {
+    if (!changes.length) return;
+    const by = Map.groupBy(changes, (c) => c[0]);
+    await this.raw.exec('SET LOCAL session_replication_role = replica');
+    const each = async (name, rows, sql) => { for (let i = 0; i < rows.length; i += 5000) await this.raw.all(sql(this.tables.get(name)), [rows.slice(i, i + 5000).map(row)]); };
+    // Delete first, then insert, so rows that swap unique values never collide.
+    for (const [name, list] of by) await each(name, list.map(([, , before, after]) => after ?? before), (t) => `DELETE FROM ${t.full} x USING (SELECT r::${t.full} r FROM unnest($1::text[]) r) s WHERE ${t.key.map((i) => `x.${q(t.cols[i])} = (s.r).${q(t.cols[i])}`).join(' AND ')}`);
+    for (const [name, list] of by) await each(name, list.filter((c) => c[3]).map((c) => c[3]), (t) => { const cols = t.stored.map(q); return `INSERT INTO ${t.full}(${cols.join(',')}) OVERRIDING SYSTEM VALUE SELECT ${cols.map((c) => `(s.r).${c}`).join(',')} FROM (SELECT r::${t.full} r FROM unnest($1::text[]) r) s`; });
+    await this.raw.exec('SET LOCAL session_replication_role = origin');
+  }
+
+  async brokenLinks(tables) {
+    const out = [];
+    for (const l of this.links) {
+      if (!tables.has(l.child) && !tables.has(l.parent)) continue;
+      const c = this.tables.get(l.child), p = this.tables.get(l.parent);
+      const { rows } = await this.raw.all(`SELECT (c.*)::text FROM ${c.full} c WHERE ${l.from.map((x) => `c.${q(x)} IS NOT NULL`).join(' AND ')} AND NOT EXISTS (SELECT 1 FROM ${p.full} p WHERE ${l.from.map((x, i) => `p.${q(l.to[i])} = c.${q(x)}`).join(' AND ')}) LIMIT 20`);
+      for (const [r] of rows) out.push({ table: l.child, rowid: this.keyOf(c, unrow(r)), parent: l.parent });
+    }
+    return out;
+  }
+
+  async snapshot() {
+    const out = {};
+    for (const t of this.tables.values()) out[t.name] = (await this.raw.all(`SELECT (x.*)::text FROM ${t.full} x ORDER BY 1`)).rows.map((r) => r[0]);
+    return out;
+  }
+
+  /** A row as people read it. */
+  named(name, img) {
+    const t = this.tables.get(name);
+    return img && Object.fromEntries(t.cols.map((c, i) => [c, img[i] == null ? null : NUMBERS.has(t.base[i]) && Number.isSafeInteger(Number(img[i]) | 0) && String(Number(img[i])) === img[i] ? Number(img[i]) : t.base[i] === 'boolean' ? img[i] === 't' : img[i]]));
+  }
+
+  /** Without ORDER BY, Postgres may give the same rows in any order it likes. */
+  sameAnswer(sql, a, b, same) {
+    if (same(a, b)) return true;
+    if (!a?.v || !b?.v || /\border\s+by\b/i.test(sql) || a.v.length !== b.v.length || !same(a.c, b.c)) return false;
+    const bag = (r) => r.v.map(dump).sort().join('\n');
+    return bag(a) === bag(b);
+  }
+}
+PgWorld.WHY = "SELECT l.id, c.value::text FROM _retcon_log l, json_array_elements(l.changes::json) c WHERE l.ended IS NULL AND c.value->>0 = ? AND c.value->>1 = ? ORDER BY l.pos";
+PgWorld.LOG = LOG;

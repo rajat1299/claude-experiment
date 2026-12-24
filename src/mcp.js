@@ -4,35 +4,37 @@ import { dump } from './codec.js';
 
 const obj = (properties, required = []) => ({ type: 'object', properties, required });
 const str = (description) => ({ type: 'string', description });
-const params = { description: 'Values for ? placeholders as an array, or for :name placeholders as an object.', anyOf: [{ type: 'array' }, { type: 'object' }] };
+const PARAMS = { description: 'Values for ? placeholders as an array, or for :name placeholders as an object.', anyOf: [{ type: 'array' }, { type: 'object' }] };
 const MAX = 200;
 
 /** Model Context Protocol over stdio: newline-separated JSON-RPC. One process is one agent's session. */
 export async function serve(rc, { actor, task, allowRepair, input = process.stdin, output = process.stdout }) {
-  const me = rc.session({ actor, task });
+  const me = await rc.session({ actor, task }), pg = rc.raw.dialect === 'postgres';
+  const params = pg ? { type: 'array', description: 'Values for $1, $2 and so on.' } : PARAMS, now = pg ? '' : ' Write :now for the current time.';
+  const kind = pg ? 'PostgreSQL' : 'SQLite';
   const tools = {
-    look: ['Read the database with one SELECT statement. What you read is remembered as the reason for what you do next. Write :now for the current time.',
+    look: [`Read the ${kind} database with one SELECT statement. What you read is remembered as the reason for what you do next.${now}`,
       obj({ sql: str('A single SELECT statement'), params }, ['sql']),
       async ({ sql, params }) => { const rows = await me.look(sql, params); return dump(rows.slice(0, MAX)) + (rows.length > MAX ? `\n${rows.length - MAX} more rows not shown. Narrow the question if you need them.` : ''); }],
-    change: ['Change the database with one INSERT, UPDATE or DELETE statement. Write :now for the current time.',
+    change: [`Change the ${kind} database with one INSERT, UPDATE or DELETE statement.${now}`,
       obj({ sql: str('A single INSERT, UPDATE or DELETE statement'), params, why: str('In a few words, what you are doing and why. People read this in the history.') }, ['sql', 'why']),
       async ({ sql, params, why }) => dump(await me.do(sql, params, { note: why }))],
     send: ['Send something outside: an email, a refund, a purchase order. It is written down here and delivered by the application.',
       obj({ kind: str('For example "email" or "refund"'), payload: { type: 'object', description: 'Everything needed to deliver it, including who it is for' }, why: str('In a few words, why') }, ['kind', 'payload', 'why']),
       async ({ kind, payload, why }) => dump(await me.effect(kind, payload, { note: why }))],
     history: ['Recent actions by everyone, newest last.', obj({ limit: { type: 'integer', minimum: 1, maximum: 200 }, actor: str('Only this actor') }),
-      async ({ limit = 30, actor: who }) => rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who }).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${sentence(a)}`).join('\n') || 'Nothing yet.'],
+      async ({ limit = 30, actor: who }) => (await rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who })).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${sentence(a)}`).join('\n') || 'Nothing yet.'],
     what_if: ['See what would be different today if some past actions had never happened, or had been given something else. Changes nothing.',
       obj({ remove: { type: 'array', items: { type: 'integer' }, description: 'Action numbers to take out' }, amend: { type: 'object', description: 'Action number to its corrected input' } }),
-      async (change) => { const p = await rc.plan(pick(change)); try { return report(p); } finally { p.discard(); } }],
+      async (change) => { const p = await rc.plan(pick(change)); try { return report(p); } finally { await p.discard(); } }],
     open_questions: ['Decisions that have to be made again because what they relied on was corrected.', obj({}),
-      async () => rc.held().map((h) => `Action ${h.id}\n${question(h)}`).join('\n\n') || 'None.'],
+      async () => (await rc.held()).map((h) => `Action ${h.id}\n${question(h)}`).join('\n\n') || 'None.'],
     decide: ['Answer one open question.', obj({ action: { type: 'integer' }, verdict: { type: 'string', enum: ['keep', 'drop', 'replace'] }, input: { type: 'object', description: 'For replace: the new input, in the same shape as the original' }, reason: str('Why') }, ['action', 'verdict', 'reason']),
       async ({ action, ...answer }) => { await rc.decide(action, { ...answer, by: actor }); return 'Decided.'; }],
   };
   if (allowRepair) tools.repair = ['Make a what_if real. Later actions that relied on the change are redone or put up as open questions.',
     obj({ remove: { type: 'array', items: { type: 'integer' } }, amend: { type: 'object' }, reason: str('Why history is being corrected') }, ['reason']),
-    async ({ reason, ...change }) => { const p = await rc.plan(pick(change)); const text = report(p), done = await p.apply({ by: actor, reason }); const out = rc.amends(); return `${text}\n\nApplied as repair ${done.rev}.${out.length ? `\n\nTo put right:\n${letters(out).join('\n')}` : ''}`; }];
+    async ({ reason, ...change }) => { const p = await rc.plan(pick(change)); const text = report(p), done = await p.apply({ by: actor, reason }); const out = await rc.amends(); return `${text}\n\nApplied as repair ${done.rev}.${out.length ? `\n\nTo put right:\n${letters(out).join('\n')}` : ''}`; }];
 
   const methods = {
     initialize: ({ protocolVersion }) => ({ protocolVersion: protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'retcon', version: '0.1.0' },
@@ -54,7 +56,7 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
     if (!method) { send({ id: m.id, error: { code: -32601, message: `Unknown method: ${m.method}` } }); continue; }
     try { send({ id: m.id, result: await method(m.params ?? {}) }); } catch (e) { send({ id: m.id, error: { code: e.code ?? -32603, message: e.message } }); }
   }
-  rc.close();
+  await rc.close();
 }
 
 const pick = ({ remove, amend }) => ({ remove, amend });
