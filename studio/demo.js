@@ -48,6 +48,7 @@ async function run(next, { title, callout, at } = {}) {
   for (const b of $('pick').children) b.setAttribute('aria-pressed', String(b.change === next));
 }
 
+const usd = (n) => n.toLocaleString('en', { style: 'currency', currency: 'USD', minimumFractionDigits: Number.isInteger(n) ? 0 : 2 });
 const who = (o) => (o.after ?? o.before).to ?? (o.after ?? o.before).item;
 const day = (id) => { const a = plan.line.find((x) => x.id === id); return when(a.ts); };
 const line = (name, text) => el('li', {}, el('b', {}, name), el('span', {}, text));
@@ -57,7 +58,7 @@ const group = (n, text, items, open) => n > 0 && el('details', { open }, el('sum
 function outside(list) {
   const kinds = { email: ['email', 'emails'], refund: ['refund', 'refunds'], charge: ['card charge', 'card charges'], parcel: ['parcel', 'parcels'], 'supplier order': ['supplier order', 'supplier orders'] };
   const text = { retract: (k) => `${k} went out and should not have`, correct: (k) => `${k} went out with something wrong in it`, send: (k) => `${k} should have gone out and never did` };
-  const about = (o) => { const p = o.after ?? o.before; const d = (x) => x.subject ?? (x.amount != null ? `$${x.amount} for the ${x.item}` : `${x.qty ? x.qty + ' × ' : ''}${x.item}`); return o.type === 'correct' ? `Said “${o.before.text ?? d(o.before)}” It should be “${o.after.text ?? d(o.after)}”` : `${d(p)}, ${day(o.action)}`; };
+  const about = (o) => { const p = o.after ?? o.before; const d = (x) => x.subject ?? (x.amount != null ? `${usd(x.amount)} for the ${x.item}` : `${x.qty ? x.qty + ' × ' : ''}${x.item}`); return o.type === 'correct' ? `Said “${o.before.text ?? d(o.before)}” It should be “${o.after.text ?? d(o.after)}”` : `${d(p)}, ${day(o.action)}`; };
   const out = [];
   for (const type of ['retract', 'correct', 'send']) for (const kind of Object.keys(kinds)) {
     const xs = list.filter((o) => o.type === type && o.kind === kind);
@@ -70,7 +71,7 @@ async function result(title) {
   const out = plan.outside, box = $('result');
   const story = change.amend?.[wrong]?.product === 'alta';
   const rows = plan.rows, cash = rows.find((r) => r.table === 'cash');
-  const money = cash && el('p', {}, `The shop's balance on Friday night should be $${cash.after.balance.toLocaleString('en')}, not $${cash.before.balance.toLocaleString('en')}.`);
+  const money = cash && el('p', {}, `The shop's balance on Friday night should be ${usd(cash.after.balance)}, not ${usd(cash.before.balance)}.`);
   if (story) {
     const owners = rc.raw.all("SELECT cu.name, o.placed FROM orders o JOIN customer cu ON cu.id=o.customer WHERE o.product='alta' AND o.status='shipped' ORDER BY o.placed").rows;
     const people = [...new Set(owners.map((o) => o[0]))], late = owners.filter((o) => Date.parse(o[1]) > mistake.ts).length;
@@ -88,7 +89,7 @@ async function result(title) {
         group(cancelled.length, cancelled.length === 1 ? 'good order was cancelled' : 'good orders were cancelled', cancelled.map((o) => line(who(o), day(o.action)))),
         group(turned.length, 'times a customer was turned away from the safe kettle', turned.map((e) => line(names[e.input.customer.slice(1)], when(e.ts)))),
         group(ads.length, 'regulars got an email recommending the dangerous one', ads.map((o) => line(who(o), day(o.action)))),
-        group(bought.length, bought.length === 1 ? 'supplier order that should never have been placed' : 'supplier orders that should never have been placed', bought.map((o) => line(o.before.item, `${o.before.qty} for $${o.before.cost.toLocaleString('en')}, ${day(o.action)}`)))),
+        group(bought.length, bought.length === 1 ? 'supplier order that should never have been placed' : 'supplier orders that should never have been placed', bought.map((o) => line(o.before.item, `${o.before.qty} for ${usd(o.before.cost)}, ${day(o.action)}`)))),
       money)),
     await threeWays(people.length),
     el('details', { class: 'sub' }, el('summary', {}, `See all ${out.length} messages, payments and parcels that no longer match`), el('div', { class: 'groups', style: 'margin-top:16px' }, outside(out))));

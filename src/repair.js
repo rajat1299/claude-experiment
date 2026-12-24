@@ -256,7 +256,9 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
     const oldRows = byRow(old.changes), newRows = byRow(now.changes);
     const rowsSame = oldRows.size === newRows.size && [...newRows].every(([k, v]) => same(v, oldRows.get(k)));
     const effectsSame = same(wasEffects, now.effects);
-    const askedSame = same(old.ops.map((o) => [o.sql, o.p]), now.rec.ops.map((o) => [o.sql, o.p]));
+    // The same statements with the same values: the same decision, even if the sums inside them come out differently.
+    const wrote = (ops) => ops.filter((o) => o.k === 'x').map((o) => [o.sql, o.p]);
+    const askedSame = same(wrote(old.ops), wrote(now.rec.ops));
     outcome ??= a.inserted ? 'inserted' : rowsSame && effectsSame && now.state === a.state && same(old.result, now.result) ? 'stands'
       : now.state === a.state && effectsSame && (step ? same(input, old.input) : askedSame) ? 'adjusted' : 'changed';
 
