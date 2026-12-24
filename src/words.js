@@ -71,9 +71,8 @@ export function question(h) {
   const steps = b.seen.map((s, i) => `${i + 1}. ${clip(s.did.sql ?? `${s.did.kind} ${JSON.stringify(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${JSON.stringify(s.saw ?? null)}${'sawBefore' in s ? `\n   what is different from what you saw then: ${contrast(s.sawBefore, s.saw, 12).join('; ')}` : ''}`}`);
   const d = b.decision;
   return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the corrected answers:', ...steps, '',
-    `At this point you decided to: ${d.kind === 'effect' ? `send ${d.kind === 'effect' ? JSON.stringify(d.payload) : ''}` : d.sql}${d.params ? `  with ${JSON.stringify(d.params)}` : ''}`, '',
+    `At this point you decided to: ${d.step === 'effect' ? `send this ${d.input.kind}: ${JSON.stringify(d.input.payload)}` : d.input.sql}${d.input.params?.length || Object.keys(d.input.params ?? {}).length ? `  with ${JSON.stringify(d.input.params)}` : ''}`, '',
     'Knowing what you know now, would you still do exactly that?',
     'Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…same shape as the original…},"reason":"…"}.',
-    `The original input was: ${JSON.stringify(original(d))}`].join('\n');
+    `The original input was: ${JSON.stringify(d.input)}`].join('\n');
 }
-const original = ({ action, kind, ...input }) => (void action, 'payload' in input ? { ...input } : (void kind, input));

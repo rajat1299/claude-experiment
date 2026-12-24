@@ -65,6 +65,19 @@ class Pending {
   }
 }
 
+/** A question that was already open keeps what the agent saw when it decided, not what an earlier repair made of it. */
+function stillOpen(old, now) {
+  if (!old) return now;
+  const then = new Map((old.brief?.seen ?? []).map((s) => [dump(s.did), s]));
+  const seen = now.brief?.seen.map((s) => {
+    const o = then.get(dump(s.did)), first = o && 'sawBefore' in o ? o.sawBefore : 'sawBefore' in s ? s.sawBefore : o?.saw;
+    const { sawBefore, ...rest } = s;
+    void sawBefore;
+    return first === undefined || same(first, s.saw) ? rest : { ...rest, sawBefore: first };
+  });
+  return { ...now, because: now.because ?? old.because, brief: now.brief && { ...now.brief, seen } };
+}
+
 function resolve(rc, change) {
   const { raw } = rc;
   const jobs = new Map();
@@ -119,8 +132,8 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
     .map((r) => ({ id: r[0], rev: r[1], pos: r[2], ts: r[3], actor: r[4], session: r[5], name: r[6], state: r[7], tables: load(r[8]) }));
   for (const i of inserts) line.splice(line.findIndex((a) => a.pos > i.pos) < 0 ? line.length : line.findIndex((a) => a.pos > i.pos), 0, i);
   const changesOf = (a) => (a.inserted ? [] : load(raw.all('SELECT changes FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev]).rows[0][0]));
-  const full = (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, c === 'error' || c === 'code' || c === 'note' ? rows[0][i] : load(rows[0][i])])))(
-    raw.all('SELECT input,ops,changes,pins,effects,result,error,code,note FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev])));
+  const full = (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, ['error', 'code', 'note'].includes(c) ? rows[0][i] : load(rows[0][i])])))(
+    raw.all('SELECT input,ops,changes,pins,effects,result,error,code,note,held FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev])));
 
   // Ids that never existed before start above everything SQLite has handed out.
   const fresh = new Map([...world.tables.values()].filter((t) => t.auto).map((t) => [t.name, world.top(t.name)]));
@@ -204,7 +217,7 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
     const old = full(a);
     if (a.state === 'removed' && job?.type !== 'restore' && job?.type !== 'amend') { count.untouched++; continue; }
 
-    let now, outcome, because = null, reason = null, input = old.input, brief = null;
+    let now, outcome, because = null, reason = null, input = old.input, brief = null, asked = !!job;
 
     if (job?.type === 'remove') {
       now = { rec: { tables: new Set(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
@@ -219,12 +232,13 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
 
       let verdict = null;
       if (step && shaken && !job && a.name !== '@look') {
-        brief = { actor: a.actor, session: a.session, task: rc.meta('task:' + a.session) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, kind: a.name.slice(1), ...input } };
+        brief = { actor: a.actor, session: a.session, task: rc.meta('task:' + a.session) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, step: a.name.slice(1), input } };
         because = shaken.because;
         if (rethink) {
           const key = 'rethink' + dump(brief);
           if (!memory.has(key)) memory.set(key, await rethink(brief));
           verdict = memory.get(key);
+          asked = true;
           count.rethought++;
           reason = verdict.reason ?? null;
           if (verdict.verdict === 'replace') input = load(dump(verdict.input));
@@ -247,6 +261,7 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
           if (diff) { because = { sql: diff.sql, params: diff.params, before: diff.before, after: diff.after, from: drift.sources(diff) }; now = null; } else count.rechecked++;
         }
         if (!now) {
+          if (!step) asked = true;
           if (handlers[a.name]) { now = await execute(a, old, job, input); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
           else if (job?.type === 'insert' || job?.type === 'amend') throw new Error(`No handler named "${a.name}", so this action cannot be run.`);
           else { now = await repeat(a, old, job); outcome = 'held'; count.held++; reason = 'No code is registered for this action, so it was repeated as it was.'; }
@@ -276,7 +291,7 @@ export async function plan(rc, change, { rethink = null, brute = false, memory =
 
     const row = { input, state: now.state, error: now.error, result: now.result, tables: [...now.rec.tables], ops: now.rec.ops, changes: now.changes, pins: now.pins, effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held';
-    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? { reason, brief, because } : null, wasEffects });
+    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? stillOpen(old.held, { reason, brief, because }) : asked ? null : old.held ?? null, wasEffects });
     const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
       rows: { before: old.changes.length, after: now.changes.length }, effects: { before: wasEffects, after: now.effects } };
     entries.push(entry);
@@ -349,7 +364,7 @@ export class Repair {
     const { rc } = this;
     rc.settleIn();
     if (!same(headOf(rc), this.head)) {
-      if (headOf(rc)[2] !== this.head[2]) throw new Error('Another repair was applied since this one was planned. Plan it again.');
+      if (headOf(rc)[2] !== this.head[2]) throw Object.assign(new Error('Another repair was applied since this one was planned. Plan it again.'), { stale: true });
       this.discard();
       Object.assign(this, await plan(rc, this.change, { ...this.options, memory: this.memory }));
     }

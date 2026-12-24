@@ -67,6 +67,8 @@ test('agents over MCP: a wrong price, a refund decided from it, and the question
   assert.match(q.text, /Handle price complaints[\s\S]*389[\s\S]*38\.9/);
   const ids = [...q.text.matchAll(/^Action (\d+)$/gm)].map((m) => Number(m[1]));
   assert.equal(ids.length, 2);
+  assert.match(q.text, /send this email: \{"to":"Dana"/);
+  assert.match((await support.use('decide', { action: ids[1], verdict: 'replace', input: { payload: 'x' }, reason: 'x' })).text, /needs an input like/);
   await support.use('decide', { action: ids[0], verdict: 'drop', reason: 'The price never fell' });
   assert.equal(db.prepare('SELECT count(*) n FROM refund').get().n, 0);
   assert.equal((await support.use('decide', { action: ids[1], verdict: 'drop', reason: 'No refund, no email' })).bad, false);
@@ -147,7 +149,7 @@ test('a schema change starts a new stretch of history', async () => {
 
 test('rows keep their place, so an unordered SELECT still gives the same answer', async () => {
   const rc = await open(':memory:', { schema: "CREATE TABLE s(id TEXT PRIMARY KEY, n INT); INSERT INTO s VALUES('c',1),('a',1),('b',1)", handlers: {
-    set: (c, { id, n }) => c.exec('UPDATE s SET n=? WHERE id=?', [n, id]).then(() => null), add: (c, { id }) => c.exec('INSERT INTO s VALUES(?,1)', [id]).then(() => null), read: (c) => c.query('SELECT * FROM s') } });
+    set: (c, { id, n }) => c.exec('UPDATE s SET n=? WHERE id=?', [n, id]).then(() => null), add: (c, { id }) => c.exec('INSERT INTO s VALUES(?,1)', [id]).then(() => null), read: (c) => c.query('SELECT id, length(n) l FROM s') } });
   await rc.act('set', { id: 'a', n: 5 }); await rc.act('read');
   for (const id of ['z', 'd', 'y']) await rc.act('add', { id });
   await rc.act('set', { id: 'c', n: 2 }); await rc.act('read');
@@ -155,5 +157,24 @@ test('rows keep their place, so an unordered SELECT still gives the same answer'
   assert.deepEqual(p.entries.map((e) => e.outcome), ['removed', 'stands', 'stands', 'stands', 'stands', 'stands', 'stands']);
   await p.apply();
   assert.deepEqual(rc.raw.all('SELECT * FROM s').rows.map((r) => r[0]), ['c', 'a', 'b', 'z', 'd', 'y']);
+  rc.close();
+});
+
+test('an open question stays open, and keeps what the agent first saw, when another repair passes over it', async () => {
+  const rc = await open(':memory:', { schema: "CREATE TABLE fact(id TEXT PRIMARY KEY, says TEXT, n INT); INSERT INTO fact VALUES('a','old',0),('b','old',0); CREATE TABLE note(id INTEGER PRIMARY KEY, text TEXT)" });
+  const one = rc.session({ actor: 'One' }), two = rc.session({ actor: 'Two' });
+  await one.do("UPDATE fact SET says='wrong' WHERE id='a'");
+  await one.do("UPDATE fact SET n=n+1 WHERE id='b'");
+  await two.look('SELECT says FROM fact WHERE id=?', ['a']);
+  await two.do("UPDATE fact SET n=n+10 WHERE id='b'");
+  await (await rc.plan({ amend: { 1: { sql: "UPDATE fact SET says='right' WHERE id='a'", params: [] } } })).apply();
+  assert.deepEqual(rc.held().map((h) => h.id), [4]);
+  assert.deepEqual(rc.held()[0].brief.seen[0].sawBefore, [{ says: 'wrong' }]);
+  await (await rc.plan({ amend: { 2: { sql: "UPDATE fact SET n=n+2 WHERE id='b'", params: [] } } })).apply();
+  assert.deepEqual(rc.held().map((h) => h.id), [4], 'only the sums under it moved, so it is still open');
+  await (await rc.plan({ amend: { 1: { sql: "UPDATE fact SET says='truly right' WHERE id='a'", params: [] } } })).apply();
+  assert.deepEqual([rc.held()[0].brief.seen[0].saw, rc.held()[0].brief.seen[0].sawBefore], [[{ says: 'truly right' }], [{ says: 'wrong' }]]);
+  await rc.decide(4, { verdict: 'keep' });
+  assert.deepEqual(rc.held(), []);
   rc.close();
 });

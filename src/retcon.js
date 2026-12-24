@@ -18,11 +18,14 @@ CREATE TABLE IF NOT EXISTS _retcon_effects(
 CREATE TABLE IF NOT EXISTS _retcon_revisions(
   rev INTEGER PRIMARY KEY, ts INTEGER NOT NULL, by TEXT, reason TEXT, change TEXT NOT NULL, stats TEXT NOT NULL, entries TEXT NOT NULL);`;
 
+const needSql = (i) => { if (typeof i?.sql !== 'string' || !i.sql.trim()) throw new Error('This needs an input like {"sql": "…", "params": []}.'); return i; };
+const needMessage = (i) => { if (typeof i?.kind !== 'string' || i.payload === undefined) throw new Error('This needs an input like {"kind": "email", "payload": {…}}.'); return i; };
+
 /** An agent's single steps are ordinary actions whose input is the statement the agent chose. */
 const STEPS = {
-  '@look': async (ctx, { sql, params }) => ctx.query(sql, params),
-  '@do': async (ctx, { sql, params }) => { const r = await ctx.exec(sql, params); return r.rows.length ? r : { changes: r.changes, id: r.id }; },
-  '@effect': async (ctx, { kind, payload, key }) => { ctx.effect(kind, payload, { key }); return { queued: kind }; },
+  '@look': async (ctx, input) => { const { sql, params } = needSql(input); return ctx.query(sql, params); },
+  '@do': async (ctx, input) => { const { sql, params } = needSql(input); const r = await ctx.exec(sql, params); return r.rows.length ? r : { changes: r.changes, id: r.id }; },
+  '@effect': async (ctx, input) => { const { kind, payload, key } = needMessage(input); ctx.effect(kind, payload, { key }); return { queued: kind }; },
 };
 
 export class Retcon {
@@ -200,8 +203,15 @@ export class Retcon {
     if (!this.held().some((h) => h.id === Number(id))) throw new Error(`Action ${id} is not waiting for a decision.`);
     if (verdict === 'keep') { this.raw.all('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]); return null; }
     if (verdict !== 'drop' && verdict !== 'replace') throw new Error('Answer keep, drop or replace.');
-    if (verdict === 'replace' && input == null) throw new Error('A replacement needs an input.');
-    return (await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } })).apply({ by, reason });
+    if (verdict === 'replace') {
+      const { name } = this.action(id);
+      if (name === '@effect') needMessage(input); else if (name.startsWith('@')) needSql(input); else if (input == null) throw new Error('A replacement needs an input.');
+    }
+    for (let tries = 0; ; tries++) {
+      const plan = await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } });
+      // Several agents may be answering at once.
+      try { return await plan.apply({ by, reason }); } catch (e) { plan.discard(); if (!e.stale || tries > 20) throw e; }
+    }
   }
 
   revisions() {
