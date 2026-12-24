@@ -16,6 +16,25 @@ export const outcomes = { removed: 'taken out', dropped: 'no longer done', chang
 
 const seen = (r) => (r == null ? 'nothing' : r.error ? `error: ${r.error}` : r.v ? (r.v.length ? values(r.v.length === 1 ? Object.fromEntries(r.c.map((c, i) => [c, r.v[0][i]])) : r.v) : 'no rows') : Array.isArray(r) ? (r.length ? values(r.length === 1 ? r[0] : r) : 'no rows') : values(r));
 
+const table = (r) => (r?.v ? r.v.map((v) => Object.fromEntries(r.c.map((c, i) => [c, v[i]]))) : Array.isArray(r) ? r : r?.rows ? r.rows : null);
+
+/** Only what is different between two answers. Rows are matched by their first column, or by position when that repeats. */
+export function contrast(before, after, max = 4) {
+  const a = table(before), b = table(after);
+  if (!a || !b) return [`it saw ${seen(before)}`, `it would have seen ${seen(after)}`];
+  const first = (r) => JSON.stringify(Object.values(r)[0]), unique = (t) => new Set(t.map(first)).size === t.length;
+  const keyed = unique(a) && unique(b) && a.length + b.length > 2, id = (r, i) => (keyed ? first(r) : i);
+  const was = new Map(a.map((r, i) => [id(r, i), r])), now = new Map(b.map((r, i) => [id(r, i), r])), out = [];
+  for (const [k, r] of was) {
+    const n = now.get(k);
+    if (!n) out.push(`no longer there: ${values(r)}`);
+    else for (const c of Object.keys(r)) if (JSON.stringify(r[c]) !== JSON.stringify(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}, ` : ''}${c}: ${values(r[c] ?? 'nothing')} → ${values(n[c] ?? 'nothing')}`);
+  }
+  for (const [k, r] of now) if (!was.has(k)) out.push(`now also there: ${values(r)}`);
+  if (!out.length) out.push('the same rows in another order');
+  return out.length > max ? [...out.slice(0, max), `and ${out.length - max} more differences`] : out;
+}
+
 /** A repair, as a short report. */
 export function report(plan, { rows = 20 } = {}) {
   const s = plan.summary, out = [];
@@ -27,7 +46,7 @@ export function report(plan, { rows = 20 } = {}) {
   for (const e of moved.slice(0, rows)) {
     out.push(`  #${e.id} ${e.actor ?? ''}: ${sentence({ ...e, note: e.note.before })}`);
     if (e.note.after && e.note.after !== e.note.before) out.push(`      now: ${clip(e.note.after)}`);
-    if (e.because) out.push(`      it saw ${seen(e.because.before)}`, `      it would have seen ${seen(e.because.after)}`);
+    if (e.because) out.push(...contrast(e.because.before, e.because.after).map((l) => '      ' + l));
     if (e.reason) out.push(`      ${e.reason}`);
   }
   if (moved.length > rows) out.push(`  and ${moved.length - rows} more`);
@@ -48,8 +67,8 @@ export const letters = (list) => list.map((o) => {
 /** What to ask an agent whose view of the world has changed. Works as a prompt for any model. */
 export function question(h) {
   const b = h.brief;
-  if (!b) return `Action ${h.id} was repeated as it was, but what it relied on has changed.\n${h.reason ?? ''}\nBefore: ${seen(h.because?.before)}\nNow: ${seen(h.because?.after)}`;
-  const steps = b.seen.map((s, i) => `${i + 1}. ${clip(s.did.sql ?? `${s.did.kind} ${JSON.stringify(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${JSON.stringify(s.saw ?? null)}${'sawBefore' in s ? `\n   answer you were given at the time: ${JSON.stringify(s.sawBefore)}` : ''}`}`);
+  if (!b) return `Action ${h.id} was repeated as it was, but what it relied on has changed.\n${h.reason ?? ''}\n${contrast(h.because?.before, h.because?.after, 12).join('\n')}`;
+  const steps = b.seen.map((s, i) => `${i + 1}. ${clip(s.did.sql ?? `${s.did.kind} ${JSON.stringify(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${JSON.stringify(s.saw ?? null)}${'sawBefore' in s ? `\n   what is different from what you saw then: ${contrast(s.sawBefore, s.saw, 12).join('; ')}` : ''}`}`);
   const d = b.decision;
   return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the corrected answers:', ...steps, '',
     `At this point you decided to: ${d.kind === 'effect' ? `send ${d.kind === 'effect' ? JSON.stringify(d.payload) : ''}` : d.sql}${d.params ? `  with ${JSON.stringify(d.params)}` : ''}`, '',

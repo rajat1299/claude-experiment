@@ -56,7 +56,7 @@ test('agents over MCP: a wrong price, a refund decided from it, and the question
 
   const what = await run('undo', f, '1');
   assert.match(what.out, /2 need a decision/);
-  assert.match(what.out, /it would have seen \{"price":389\}/);
+  assert.match(what.out, /price: 38\.9 → 389/);
   assert.equal(new DatabaseSync(f).prepare("SELECT price FROM product WHERE id='grinder'").get().price, 38.9, 'a preview changes nothing');
   assert.match((await run('undo', f, '1', '--apply', '--reason', 'misread price list')).out, /This is repair 1/);
 
@@ -142,5 +142,18 @@ test('a schema change starts a new stretch of history', async () => {
   new DatabaseSync(f).exec('CREATE TABLE extra(id INTEGER PRIMARY KEY, x)'); // behind our back
   await rc.act('set', { price: 5 });
   await assert.rejects(rc.plan({ remove: [2] }), /schema change/);
+  rc.close();
+});
+
+test('rows keep their place, so an unordered SELECT still gives the same answer', async () => {
+  const rc = await open(':memory:', { schema: "CREATE TABLE s(id TEXT PRIMARY KEY, n INT); INSERT INTO s VALUES('c',1),('a',1),('b',1)", handlers: {
+    set: (c, { id, n }) => c.exec('UPDATE s SET n=? WHERE id=?', [n, id]).then(() => null), add: (c, { id }) => c.exec('INSERT INTO s VALUES(?,1)', [id]).then(() => null), read: (c) => c.query('SELECT * FROM s') } });
+  await rc.act('set', { id: 'a', n: 5 }); await rc.act('read');
+  for (const id of ['z', 'd', 'y']) await rc.act('add', { id });
+  await rc.act('set', { id: 'c', n: 2 }); await rc.act('read');
+  const p = await rc.plan({ remove: [1] });
+  assert.deepEqual(p.entries.map((e) => e.outcome), ['removed', 'stands', 'stands', 'stands', 'stands', 'stands', 'stands']);
+  await p.apply();
+  assert.deepEqual(rc.raw.all('SELECT * FROM s').rows.map((r) => r[0]), ['c', 'a', 'b', 'z', 'd', 'y']);
   rc.close();
 });

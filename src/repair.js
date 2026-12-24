@@ -52,7 +52,10 @@ class Pending {
   add([table, key, before, after]) {
     let m = this.tables.get(table);
     if (!m) this.tables.set(table, m = new Map());
-    m.set(key, [table, key, before ?? m.get(key)?.[2] ?? m.get(key)?.[3], after]);
+    const known = m.get(key);
+    // Going forward, new rows arrive in the order they were first added.
+    if (!before) m.delete(key);
+    m.set(key, [table, key, before ?? known?.[2] ?? known?.[3], after]);
   }
   has(tables) { return tables.some((t) => this.tables.has(t)); }
   flush(tables = [...this.tables.keys()]) {

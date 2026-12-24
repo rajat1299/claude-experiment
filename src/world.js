@@ -2,7 +2,8 @@ import { dump } from './codec.js';
 
 const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
 const FORBIDDEN = /^\s*(create|drop|alter|pragma|vacuum|attach|detach|begin|commit|end|rollback|savepoint|release|reindex|analyze)\b/i;
-const CLOCK = /\bcurrent_(timestamp|date|time)\b|'now'|\brandom(blob)?\s*\(|\bunixepoch\s*\(\s*\)|\b(datetime|date|time|julianday)\s*\(\s*\)/i;
+const DATES = 'datetime|date|time|julianday|unixepoch|strftime|timediff';
+const CLOCK = new RegExp(`\\bcurrent_(timestamp|date|time)\\b|\\b(${DATES})\\s*\\([^)]*'now'|\\brandom(blob)?\\s*\\(|\\b(${DATES})\\s*\\(\\s*\\)|\\bstrftime\\s*\\(\\s*'[^']*'\\s*\\)`, 'i');
 
 /**
  * A SQLite database that knows, for every statement, which tables it touches and which rows it changed.
@@ -38,6 +39,8 @@ export class World {
         name, cols: images, sql,
         key: pk.length ? pk.map((c) => cols.indexOf(c[1])) : [0],
         auto: alias ?? (pk.length ? null : 'rowid'),
+        // Rows have an unseen place in the table, and a SELECT without ORDER BY gives them back in that order.
+        placed: pk.length > 0 && !alias && !withoutRowid,
         sequence: /\bautoincrement\b/i.test(sql),
       });
     }
@@ -147,14 +150,21 @@ export class World {
       // Rows another program changed a moment ago are not ours to clear.
       const marks = new Map([...names].map((n) => [n, raw.all(`SELECT coalesce(max(seq),0) FROM ${q('_retcon_c_' + n)}`).rows[0][0]]));
       // Delete first, then insert, so rows that swap unique values never collide.
-      for (const [name, , before, after] of changes) {
-        const t = this.tables.get(name), img = after ?? before;
+      const place = new Map();
+      for (const c of changes) {
+        const [name, , before, after] = c, t = this.tables.get(name), img = after ?? before;
+        if (t.placed && after) {
+          const at = raw.all(t.at ??= `SELECT _rowid_ FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i])).rows[0];
+          if (at) place.set(c, at[0]);
+        }
         raw.all(t.del ??= `DELETE FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i]));
       }
-      for (const [name, , , img] of changes) {
+      for (const c of [...changes].sort((a, b) => place.has(b) - place.has(a))) {
+        const [name, , , img] = c;
         if (!img) continue;
-        const t = this.tables.get(name);
-        raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${t.cols.map(() => '?').join(',')})`, img);
+        const t = this.tables.get(name), marks = t.cols.map(() => '?').join(',');
+        if (place.has(c)) raw.all(t.put ??= `INSERT INTO ${q(name)}(_rowid_,${t.cols.map(q).join(',')}) VALUES(?,${marks})`, [place.get(c), ...img]);
+        else raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${marks})`, img);
       }
       for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)} WHERE seq > ?`, [marks.get(n)]);
       for (const t of this.triggers) raw.exec(t.sql);

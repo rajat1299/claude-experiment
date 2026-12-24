@@ -29,7 +29,7 @@ Change the past (shows what would happen; add --apply to make it real)
 Afterwards
   retcon letters app.db                  messages and payments that no longer match what should have happened
   retcon settle app.db <id> [--note …]   mark one as dealt with
-  retcon questions app.db                decisions an agent has to make again
+  retcon questions app.db [--actor A]    decisions an agent has to make again
   retcon decide app.db 42 keep|drop|'{"sql": …}'
 
 Agents
@@ -112,7 +112,7 @@ const commands = {
   distrust: (rc) => change(rc, { distrust: { actor: o.actor, session: o.session, since: o.since ? id(o.since) : 0 } }),
   async letters(rc) { const l = rc.amends(); print(l, l.length ? letters(l).join('\n') : 'Everything that went out matches.'); },
   async settle(rc) { if (!rc.amends().some((e) => e.id === rest[0])) throw new Error(`Nothing open has the id ${rest[0]}.`); rc.settle(rest[0], o.note); print({ settled: rest[0] }, 'Marked as dealt with.'); },
-  async questions(rc) { const h = rc.held(); print(h, h.map((x) => `#${x.id}\n${question(x)}`).join('\n\n') || 'No decisions are waiting.'); },
+  async questions(rc) { const h = rc.held().filter((x) => !o.actor || rc.action(x.id).actor === o.actor); print(h, h.map((x) => `#${x.id}\n${question(x)}`).join('\n\n') || 'No decisions are waiting.'); },
   async decide(rc) {
     const [n, answer] = rest, verdict = ['keep', 'drop'].includes(answer) ? { verdict: answer } : { verdict: 'replace', input: json(answer, 'The new input') };
     const r = await rc.decide(id(n), { ...verdict, by: o.by ?? null, reason: o.reason ?? null });
