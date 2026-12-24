@@ -73,8 +73,10 @@ test(`${RUNS} random histories: every repair equals replaying everything from sc
 test('automatic ids: a shortcut repair equals running everything, and surviving rows keep their ids', async () => {
   for (let s = SEED + 50000; s < SEED + 50000 + RUNS; s++) {
     const { rc, line, r } = await build(s, true);
+    const gone = new Map();
     for (let k = 0; k < 3; k++) {
-      const change = randomChange(r, line, new Map(), true, {});
+      if (line.every((a) => gone.has(a.id))) break;
+      const change = randomChange(r, line, gone, true, {});
       const quick = await rc.plan(change), slow = await rc.plan(change, { brute: true });
       const why = `seed ${s}, repair ${k}: ${JSON.stringify(change)}`;
       quick.settleCopy(); slow.settleCopy();
