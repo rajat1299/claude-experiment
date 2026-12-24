@@ -1,0 +1,42 @@
+import { DatabaseSync, backup } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+/** Raw access to SQLite through Node's built-in module. */
+export function openNode(path = ':memory:') {
+  const db = new DatabaseSync(path);
+  if (path !== ':memory:') db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000');
+  const cache = new Map();
+  const stmt = (sql) => {
+    let s = cache.get(sql);
+    if (!s) {
+      s = db.prepare(sql);
+      s.setReturnArrays(true);
+      if (cache.size > 2000) cache.clear();
+      cache.set(sql, s);
+    }
+    return s;
+  };
+  return {
+    path,
+    all(sql, params = []) {
+      const s = stmt(sql);
+      const rows = Array.isArray(params) ? s.all(...params) : s.all(params);
+      return { cols: s.columns().map((c) => c.name), rows };
+    },
+    exec: (sql) => db.exec(sql),
+    /** A private copy that keeps rowids. Copies pages, so it is quick even for large files. */
+    async fork() {
+      const dir = mkdtempSync(join(tmpdir(), 'retcon-'));
+      const file = join(dir, 'fork.db');
+      await backup(db, file, { rate: 100000 });
+      const f = openNode(file);
+      f.exec('PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF');
+      const close = f.close;
+      f.close = () => { close(); rmSync(dir, { recursive: true, force: true }); };
+      return f;
+    },
+    close() { cache.clear(); db.close(); },
+  };
+}

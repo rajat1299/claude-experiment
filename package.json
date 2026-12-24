@@ -1,0 +1,11 @@
+{
+  "name": "retcon",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Take one action out of history. Keep everything that did not depend on it.",
+  "type": "module",
+  "bin": { "retcon": "src/cli.js" },
+  "exports": { ".": "./src/index.js", "./sqljs": "./src/drivers/sqljs.js" },
+  "engines": { "node": ">=22.16" },
+  "scripts": { "test": "node --no-warnings --test test/*.test.js", "bench": "node --no-warnings bench/bench.js" }
+}
