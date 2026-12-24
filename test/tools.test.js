@@ -1,0 +1,146 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
+import { open } from '../src/index.js';
+import { studio } from '../src/studio.js';
+
+const CLI = new URL('../src/cli.js', import.meta.url).pathname;
+const file = () => join(mkdtempSync(join(tmpdir(), 'retcon-test-')), 'app.db');
+const run = (...args) => new Promise((ok) => execFile(process.execPath, [CLI, ...args], (e, out, err) => ok({ code: e?.code ?? 0, out, err })));
+const APP = `CREATE TABLE product(id TEXT PRIMARY KEY, price REAL, stock INTEGER); INSERT INTO product VALUES('grinder',389,10),('mug',14,50);
+  CREATE TABLE refund(id INTEGER PRIMARY KEY, who TEXT, amount REAL, at TEXT);`;
+function existing() { const f = file(), db = new DatabaseSync(f); db.exec(APP); db.close(); return f; }
+
+/** A tiny MCP client. */
+function agent(f, name, ...more) {
+  const p = spawn(process.execPath, [CLI, 'mcp', f, '--as', name, ...more], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const waiting = new Map();
+  let n = 0;
+  createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
+  const rpc = (method, params) => new Promise((ok) => { const id = ++n; waiting.set(id, ok); p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
+  return { rpc, use: async (tool, args) => { const { result } = await rpc('tools/call', { name: tool, arguments: args }); return { text: result.content[0].text, bad: !!result.isError }; }, stop: () => new Promise((ok) => { p.on('close', ok); p.stdin.end(); }) };
+}
+
+test('refuses to watch a database by accident', async () => {
+  const f = existing();
+  const r = await run('log', f);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not watching/);
+  assert.equal((await run('undo', f + 'x', '1')).code, 1);
+  assert.match((await run('init', f)).out, /Watching 2 table/);
+});
+
+test('agents over MCP: a wrong price, a refund decided from it, and the question that follows', async () => {
+  const f = existing();
+  await run('init', f);
+  const pricing = agent(f, 'Pricing agent'), support = agent(f, 'Support agent', '--task', 'Handle price complaints'), stock = agent(f, 'Stock agent');
+  assert.equal((await pricing.rpc('initialize', { protocolVersion: '2025-06-18' })).result.serverInfo.name, 'retcon');
+  assert.equal((await pricing.rpc('tools/list')).result.tools.some((t) => t.name === 'repair'), false, 'agents cannot rewrite history unless allowed');
+  assert.equal((await pricing.rpc('nope')).error.code, -32601);
+  await pricing.use('change', { sql: "UPDATE product SET price=38.9 WHERE id='grinder'", why: 'New supplier list' });
+  await support.use('look', { sql: "SELECT price FROM product WHERE id='grinder'" });
+  const w = await support.use('change', { sql: "INSERT INTO refund(who,amount,at) VALUES('Dana', 350.10, :now)", why: 'Price match for Dana' });
+  assert.deepEqual([w.bad, JSON.parse(w.text)], [false, { changes: 1, id: 1 }]);
+  await support.use('send', { kind: 'email', payload: { to: 'Dana', text: 'You get $350.10 back' }, why: 'Tell Dana' });
+  await stock.use('look', { sql: "SELECT stock FROM product WHERE id='mug'" });
+  await stock.use('change', { sql: "UPDATE product SET stock=stock+5 WHERE id='mug'", why: 'Delivery' });
+  assert.match((await stock.use('change', { sql: "UPDATE product SET stock=1 WHERE id=datetime('now')", why: 'x' })).text, /write :now/);
+  assert.match((await stock.use('change', { sql: 'DROP TABLE product', why: 'x' })).text, /Not allowed/);
+  assert.match((await stock.use('look', { sql: 'DELETE FROM product' })).text, /for reading/);
+  await Promise.all([pricing.stop(), stock.stop()]);
+
+  const what = await run('undo', f, '1');
+  assert.match(what.out, /2 need a decision/);
+  assert.match(what.out, /it would have seen \{"price":389\}/);
+  assert.equal(new DatabaseSync(f).prepare("SELECT price FROM product WHERE id='grinder'").get().price, 38.9, 'a preview changes nothing');
+  assert.match((await run('undo', f, '1', '--apply', '--reason', 'misread price list')).out, /This is repair 1/);
+
+  const db = new DatabaseSync(f);
+  assert.deepEqual({ ...db.prepare("SELECT price, stock FROM product WHERE id='grinder'").get() }, { price: 389, stock: 10 });
+  assert.equal(db.prepare("SELECT stock FROM product WHERE id='mug'").get().stock, 55, 'the stock agent keeps its work');
+  const q = await support.use('open_questions', {});
+  assert.match(q.text, /Handle price complaints[\s\S]*389[\s\S]*38\.9/);
+  const ids = [...q.text.matchAll(/^Action (\d+)$/gm)].map((m) => Number(m[1]));
+  assert.equal(ids.length, 2);
+  await support.use('decide', { action: ids[0], verdict: 'drop', reason: 'The price never fell' });
+  assert.equal(db.prepare('SELECT count(*) n FROM refund').get().n, 0);
+  assert.equal((await support.use('decide', { action: ids[1], verdict: 'drop', reason: 'No refund, no email' })).bad, false);
+  assert.equal((await support.use('open_questions', {})).text, 'None.');
+  await support.stop();
+});
+
+test('the --ask command answers for the agent', async () => {
+  const f = existing();
+  await run('init', f);
+  const a = agent(f, 'A'), b = agent(f, 'B');
+  await a.use('change', { sql: "UPDATE product SET price=1 WHERE id='mug'", why: 'oops' });
+  await b.use('look', { sql: "SELECT price FROM product WHERE id='mug'" });
+  await b.use('change', { sql: "INSERT INTO refund(who,amount) VALUES('Ed', 13)", why: 'Price match' });
+  await Promise.all([a.stop(), b.stop()]);
+  const brain = `${process.execPath} -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log('Sure! '+JSON.stringify(s.includes('14')?{verdict:'replace',input:{sql:'INSERT INTO refund(who,amount) VALUES(?,?)',params:['Ed',0]},reason:'price is 14'}:{verdict:'keep'})))"`;
+  assert.match((await run('undo', f, '1', '--ask', brain, '--apply')).out, /price is 14/);
+  assert.deepEqual({ ...new DatabaseSync(f).prepare('SELECT who, amount FROM refund').get() }, { who: 'Ed', amount: 0 });
+});
+
+test('changes made by programs that never heard of Retcon are recorded and kept', async () => {
+  const f = existing(), rc = await open(f, { handlers: { reprice: (c, { id, price }) => c.exec('UPDATE product SET price=? WHERE id=?', [price, id]).then(() => null) } });
+  await rc.act('reprice', { id: 'grinder', price: 38.9 });
+  const other = new DatabaseSync(f);
+  other.exec("PRAGMA busy_timeout=2000; UPDATE product SET stock=7 WHERE id='grinder'; INSERT INTO product VALUES('pot',50,1)");
+  await rc.act('reprice', { id: 'mug', price: 15 });
+  assert.deepEqual(rc.history().map((a) => a.name), ['reprice', '@outside', 'reprice']);
+  const p = await rc.plan({ remove: [1] });
+  assert.equal(p.summary.held ?? 0, 0);
+  other.exec("UPDATE product SET stock=8 WHERE id='mug'"); // arrives while the preview is open
+  await p.apply();
+  assert.deepEqual(rc.raw.all('SELECT * FROM product ORDER BY id').rows, [['grinder', 389, 7], ['mug', 15, 8], ['pot', 50, 1]]);
+  rc.close();
+});
+
+test('a hand edit on top of a value that changes is flagged, not lost', async () => {
+  const f = existing(), rc = await open(f, { handlers: { set: (c, { price }) => c.exec("UPDATE product SET price=? WHERE id='mug'", [price]).then(() => null) } });
+  await rc.act('set', { price: 1 });
+  new DatabaseSync(f).exec("UPDATE product SET price=2 WHERE id='mug'");
+  const p = await rc.plan({ remove: [1] });
+  assert.equal(p.summary.held, 1);
+  await p.apply();
+  assert.equal(rc.raw.all("SELECT price FROM product WHERE id='mug'").rows[0][0], 2);
+  assert.match(rc.held()[0].reason, /set by hand/);
+  rc.close();
+});
+
+test('studio: works with the key, and only from this computer', async () => {
+  const f = existing(), rc = await open(f, { handlers: { set: (c, { price }) => c.exec("UPDATE product SET price=? WHERE id='mug'", [price]).then(() => null) } });
+  await rc.act('set', { price: 1 });
+  const { url, server } = await studio(rc, { file: f, quiet: true }), at = new URL(url), key = at.hash.slice(1);
+  const post = (name, body, headers = { 'x-retcon-key': key }) => fetch(`${at.origin}/api/${name}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  assert.equal((await post('overview', {}, {})).status, 403);
+  assert.equal((await fetch(`${at.origin}/../package.json`)).status, 404);
+  assert.equal((await fetch(at.origin)).status, 200);
+  assert.equal((await (await post('overview', {})).json()).size, 1);
+  assert.equal((await (await post('plan', { change: { remove: [1] } })).json()).rows[0].after.price, 14);
+  assert.equal((await post('plan', { change: { remove: [99] } })).status, 400);
+  await post('plan', { change: { remove: [1] } });
+  assert.equal((await (await post('apply', { reason: 'test' })).json()).rev, 1);
+  server.close(); rc.close();
+});
+
+test('a schema change starts a new stretch of history', async () => {
+  const f = existing(), rc = await open(f, { handlers: { set: (c, { price }) => c.exec("UPDATE product SET price=? WHERE id='mug'", [price]).then(() => null) } });
+  await rc.act('set', { price: 1 });
+  await rc.migrate('ALTER TABLE product ADD COLUMN colour TEXT');
+  await rc.act('set', { price: 3 });
+  await assert.rejects(rc.plan({ remove: [1] }), /schema change/);
+  const p = await rc.plan({ remove: [2] });
+  await p.apply();
+  assert.equal(rc.raw.all("SELECT price FROM product WHERE id='mug'").rows[0][0], 1);
+  new DatabaseSync(f).exec('CREATE TABLE extra(id INTEGER PRIMARY KEY, x)'); // behind our back
+  await rc.act('set', { price: 5 });
+  await assert.rejects(rc.plan({ remove: [2] }), /schema change/);
+  rc.close();
+});

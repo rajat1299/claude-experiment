@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS _retcon_log(
   id INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 0, ended INTEGER,
   pos REAL NOT NULL, ts INTEGER NOT NULL, actor TEXT, session TEXT, name TEXT NOT NULL, input TEXT, code TEXT,
   state TEXT NOT NULL, error TEXT, result TEXT,
-  tables TEXT NOT NULL, ops TEXT NOT NULL, changes TEXT NOT NULL, pins TEXT NOT NULL, effects TEXT NOT NULL, note TEXT,
+  tables TEXT NOT NULL, ops TEXT NOT NULL, changes TEXT NOT NULL, pins TEXT NOT NULL, effects TEXT NOT NULL, note TEXT, held TEXT,
   PRIMARY KEY(id, rev));
 CREATE INDEX IF NOT EXISTS _retcon_log_now ON _retcon_log(pos) WHERE ended IS NULL;
 CREATE INDEX IF NOT EXISTS _retcon_log_session ON _retcon_log(session) WHERE session IS NOT NULL;
@@ -31,9 +31,7 @@ export class Retcon {
     Object.assign(rc, { raw, handlers: { ...STEPS }, queue: Promise.resolve(), clock: opts.clock ?? Date.now });
     raw.exec(LOG);
     if (opts.schema && !rc.meta('installed')) raw.exec(opts.schema);
-    rc.world = new World(raw);
-    if (rc.world.clockInSchema) throw new Error(rc.world.clockInSchema);
-    if (rc.meta('installed') !== rc.fingerprint()) rc.install();
+    rc.look();
     for (const [name, fn] of Object.entries(opts.handlers ?? {})) rc.handler(name, fn);
     return rc;
   }
@@ -41,6 +39,14 @@ export class Retcon {
   meta(key, value) {
     if (value === undefined) return this.raw.all('SELECT value FROM _retcon_meta WHERE key=?', [key]).rows[0]?.[0];
     this.raw.all('INSERT OR REPLACE INTO _retcon_meta VALUES(?,?)', [key, value]);
+  }
+
+  /** Read the schema. If someone changed it since last time, start a new stretch of history. */
+  look() {
+    this.world = new World(this.raw);
+    if (this.world.clockInSchema) throw new Error(this.world.clockInSchema);
+    if (this.meta('installed') !== this.fingerprint()) this.install();
+    this.schemaVersion = this.raw.all('PRAGMA schema_version').rows[0][0];
   }
 
   fingerprint() { return String(hash(dump([...this.world.tables.values()].map((t) => t.sql)))); }
@@ -60,9 +66,7 @@ export class Retcon {
       this.claimOutside();
       for (const t of this.world.tables.keys()) for (const ev of 'iud') this.raw.exec(`DROP TRIGGER IF EXISTS "_retcon_${ev}_${t.replaceAll('"', '""')}"`);
       this.raw.exec(sql);
-      this.world = new World(this.raw);
-      if (this.world.clockInSchema) throw new Error(this.world.clockInSchema);
-      this.install();
+      this.look();
     });
   }
 
@@ -85,7 +89,9 @@ export class Retcon {
   async perform(name, input, { actor = 'app', session = null, ts = this.clock(), note = null } = {}) {
     const fn = this.handlers[name];
     if (!fn) throw new Error(`No handler named "${name}".`);
-    const { raw, world } = this;
+    const { raw } = this;
+    if (raw.all('PRAGMA schema_version').rows[0][0] !== this.schemaVersion) this.look();
+    const { world } = this;
     raw.exec('BEGIN IMMEDIATE');
     try {
       this.claimOutside();
@@ -135,8 +141,13 @@ export class Retcon {
   /**
    * A conversation with an AI agent (or a person). Everything it has looked at so far counts as what its next decision was based on.
    */
-  session({ actor, id = `s${this.nextId()}`, task = null }) {
-    const step = (name) => (input, opts) => this.act(name, input, { actor, session: id, ...opts });
+  session({ actor, id = crypto.randomUUID().slice(0, 8), task = null }) {
+    const step = (name) => (input, opts) => {
+      const ts = opts?.ts ?? this.clock();
+      // A statement may say :now. The moment is written down with it, so it means the same thing on replay.
+      if (/:now\b/.test(input.sql ?? '')) input = { ...input, params: { ...(Array.isArray(input.params) ? {} : input.params), now: new Date(ts).toISOString() } };
+      return this.act(name, input, { actor, session: id, ...opts, ts });
+    };
     if (task != null) this.meta('task:' + id, task);
     return {
       id,
@@ -172,7 +183,26 @@ export class Retcon {
   }
 
   /** Work out what the world would be if history were different. Changes nothing. See README for the shape of `change`. */
-  plan(change, opts) { return this.exclusive(() => { this.claimOutside(); return plan(this, change, opts); }); }
+  plan(change, opts) { return this.exclusive(() => { this.settleIn(); return plan(this, change, opts); }); }
+
+  settleIn() {
+    this.raw.exec('BEGIN IMMEDIATE');
+    try { this.claimOutside(); this.raw.exec('COMMIT'); } catch (e) { this.raw.exec('ROLLBACK'); throw e; }
+  }
+
+  /** Decisions a repair could not make by itself. Each says what the agent knew then and what it would know now. */
+  held() {
+    return this.raw.all('SELECT id, held FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL ORDER BY pos').rows.map(([id, held]) => ({ id, ...load(held) }));
+  }
+
+  /** Answer a held decision: `{ verdict: 'keep' }`, `{ verdict: 'drop' }` or `{ verdict: 'replace', input }`. */
+  async decide(id, { verdict, input, reason = null, by = null }) {
+    if (!this.held().some((h) => h.id === Number(id))) throw new Error(`Action ${id} is not waiting for a decision.`);
+    if (verdict === 'keep') { this.raw.all('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]); return null; }
+    if (verdict !== 'drop' && verdict !== 'replace') throw new Error('Answer keep, drop or replace.');
+    if (verdict === 'replace' && input == null) throw new Error('A replacement needs an input.');
+    return (await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } })).apply({ by, reason });
+  }
 
   revisions() {
     return this.raw.all('SELECT rev,ts,by,reason,change,stats,entries FROM _retcon_revisions ORDER BY rev').rows
@@ -207,6 +237,9 @@ export class Retcon {
 
   /** Mark an effect as matching the outside world again: delivered, refunded, apologised for. */
   settle(id, note = null) { this.raw.all('UPDATE _retcon_effects SET sent=want, held=0, note=coalesce(?,note) WHERE id=?', [note, id]); }
+
+  /** Settled history can be long. This is how much of it there is. */
+  size() { return this.raw.all("SELECT count(*) FROM _retcon_log WHERE ended IS NULL").rows[0][0]; }
 
   codeOf(fn) { return codeOf(fn); }
 

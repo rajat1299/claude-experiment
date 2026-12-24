@@ -1,0 +1,60 @@
+import { createInterface } from 'node:readline';
+import { letters, question, report, sentence } from './words.js';
+import { dump } from './codec.js';
+
+const obj = (properties, required = []) => ({ type: 'object', properties, required });
+const str = (description) => ({ type: 'string', description });
+const params = { description: 'Values for ? placeholders as an array, or for :name placeholders as an object.', anyOf: [{ type: 'array' }, { type: 'object' }] };
+const MAX = 200;
+
+/** Model Context Protocol over stdio: newline-separated JSON-RPC. One process is one agent's session. */
+export async function serve(rc, { actor, task, allowRepair, input = process.stdin, output = process.stdout }) {
+  const me = rc.session({ actor, task });
+  const tools = {
+    look: ['Read the database with one SELECT statement. What you read is remembered as the reason for what you do next. Write :now for the current time.',
+      obj({ sql: str('A single SELECT statement'), params }, ['sql']),
+      async ({ sql, params }) => { const rows = await me.look(sql, params); return dump(rows.slice(0, MAX)) + (rows.length > MAX ? `\n${rows.length - MAX} more rows not shown. Narrow the question if you need them.` : ''); }],
+    change: ['Change the database with one INSERT, UPDATE or DELETE statement. Write :now for the current time.',
+      obj({ sql: str('A single INSERT, UPDATE or DELETE statement'), params, why: str('In a few words, what you are doing and why. People read this in the history.') }, ['sql', 'why']),
+      async ({ sql, params, why }) => dump(await me.do(sql, params, { note: why }))],
+    send: ['Send something outside: an email, a refund, a purchase order. It is written down here and delivered by the application.',
+      obj({ kind: str('For example "email" or "refund"'), payload: { type: 'object', description: 'Everything needed to deliver it, including who it is for' }, why: str('In a few words, why') }, ['kind', 'payload', 'why']),
+      async ({ kind, payload, why }) => dump(await me.effect(kind, payload, { note: why }))],
+    history: ['Recent actions by everyone, newest last.', obj({ limit: { type: 'integer', minimum: 1, maximum: 200 }, actor: str('Only this actor') }),
+      async ({ limit = 30, actor: who }) => rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who }).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${sentence(a)}`).join('\n') || 'Nothing yet.'],
+    what_if: ['See what would be different today if some past actions had never happened, or had been given something else. Changes nothing.',
+      obj({ remove: { type: 'array', items: { type: 'integer' }, description: 'Action numbers to take out' }, amend: { type: 'object', description: 'Action number to its corrected input' } }),
+      async (change) => { const p = await rc.plan(pick(change)); try { return report(p); } finally { p.discard(); } }],
+    open_questions: ['Decisions that have to be made again because what they relied on was corrected.', obj({}),
+      async () => rc.held().map((h) => `Action ${h.id}\n${question(h)}`).join('\n\n') || 'None.'],
+    decide: ['Answer one open question.', obj({ action: { type: 'integer' }, verdict: { type: 'string', enum: ['keep', 'drop', 'replace'] }, input: { type: 'object', description: 'For replace: the new input, in the same shape as the original' }, reason: str('Why') }, ['action', 'verdict', 'reason']),
+      async ({ action, ...answer }) => { await rc.decide(action, { ...answer, by: actor }); return 'Decided.'; }],
+  };
+  if (allowRepair) tools.repair = ['Make a what_if real. Later actions that relied on the change are redone or put up as open questions.',
+    obj({ remove: { type: 'array', items: { type: 'integer' } }, amend: { type: 'object' }, reason: str('Why history is being corrected') }, ['reason']),
+    async ({ reason, ...change }) => { const p = await rc.plan(pick(change)); const text = report(p), done = await p.apply({ by: actor, reason }); const out = rc.amends(); return `${text}\n\nApplied as repair ${done.rev}.${out.length ? `\n\nTo put right:\n${letters(out).join('\n')}` : ''}`; }];
+
+  const methods = {
+    initialize: ({ protocolVersion }) => ({ protocolVersion: protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'retcon', version: '0.1.0' },
+      instructions: `This is a shared database. You are "${actor}". Read with look before you change anything, and always look things up here rather than relying on memory: if something you read turns out to be wrong later, only the decisions based on it have to be made again.` }),
+    ping: () => ({}),
+    'tools/list': () => ({ tools: Object.entries(tools).map(([name, [description, inputSchema]]) => ({ name, description, inputSchema })) }),
+    'tools/call': async ({ name, arguments: args = {} }) => {
+      if (!Object.hasOwn(tools, name)) throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });
+      try { return { content: [{ type: 'text', text: await tools[name][2](args) }] }; } catch (e) { return { isError: true, content: [{ type: 'text', text: e.message.replace('Pass ctx.now() or ctx.random() as a parameter instead.', 'For the current time, write :now instead.') }] }; }
+    },
+  };
+  const send = (m) => output.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+  for await (const line of createInterface({ input })) {
+    if (!line.trim()) continue;
+    let m;
+    try { m = JSON.parse(line); } catch { send({ id: null, error: { code: -32700, message: 'Not valid JSON' } }); continue; }
+    if (m.id === undefined) continue; // a notification
+    const method = Object.hasOwn(methods, m.method) ? methods[m.method] : null;
+    if (!method) { send({ id: m.id, error: { code: -32601, message: `Unknown method: ${m.method}` } }); continue; }
+    try { send({ id: m.id, result: await method(m.params ?? {}) }); } catch (e) { send({ id: m.id, error: { code: e.code ?? -32603, message: e.message } }); }
+  }
+  rc.close();
+}
+
+const pick = ({ remove, amend }) => ({ remove, amend });

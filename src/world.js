@@ -143,11 +143,12 @@ export class World {
     raw.exec('BEGIN IMMEDIATE');
     try {
       for (const t of this.triggers) raw.exec(`DROP TRIGGER ${q(t.name)}`);
-      const names = new Set();
+      const names = new Set(changes.map(([name]) => name));
+      // Rows another program changed a moment ago are not ours to clear.
+      const marks = new Map([...names].map((n) => [n, raw.all(`SELECT coalesce(max(seq),0) FROM ${q('_retcon_c_' + n)}`).rows[0][0]]));
       // Delete first, then insert, so rows that swap unique values never collide.
       for (const [name, , before, after] of changes) {
         const t = this.tables.get(name), img = after ?? before;
-        names.add(name);
         raw.all(t.del ??= `DELETE FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i]));
       }
       for (const [name, , , img] of changes) {
@@ -155,7 +156,7 @@ export class World {
         const t = this.tables.get(name);
         raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${t.cols.map(() => '?').join(',')})`, img);
       }
-      for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)}`);
+      for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)} WHERE seq > ?`, [marks.get(n)]);
       for (const t of this.triggers) raw.exec(t.sql);
       inTransaction?.();
       raw.exec('COMMIT');

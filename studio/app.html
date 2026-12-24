@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Retcon Studio</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;800&display=swap">
+<link rel="stylesheet" href="/studio/style.css">
+</head>
+<body>
+<section class="hero">
+  <header><b>Retcon</b><span id="file"></span></header>
+  <div class="open"><h1 id="title">History</h1><div class="acts"><button id="older" type="button" hidden>Show older actions</button></div></div>
+  <div id="line" class="line"></div>
+  <p class="key" id="key">Every stop is one action. Pick one to see what it saw and what it did, or to take it out.</p>
+  <div id="inspect" class="inspect" hidden></div>
+</section>
+<section class="white"><div class="in" id="result" aria-live="polite"></div></section>
+<section class="white" id="open" style="padding-top:0"><div class="in"></div></section>
+<script type="module" src="/studio/app.js"></script>
+</body>
+</html>
