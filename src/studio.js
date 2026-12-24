@@ -4,7 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { extname } from 'node:path';
 import { sentence } from './words.js';
 
-const FILES = { '/': 'studio/app.html', '/studio/app.js': 'studio/app.js', '/studio/dom.js': 'studio/dom.js', '/studio/timeline.js': 'studio/timeline.js', '/studio/inspect.js': 'studio/inspect.js', '/studio/style.css': 'studio/style.css' };
+const FILES = { '/': 'studio/app.html', '/studio/app.js': 'studio/app.js', '/studio/dom.js': 'studio/dom.js', '/studio/timeline.js': 'studio/timeline.js', '/studio/inspect.js': 'studio/inspect.js', '/studio/style.css': 'studio/style.css', '/src/words.js': 'src/words.js' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 
 /** The browser view of one database. Only this computer can reach it, and only with the key in the link. */
@@ -14,7 +14,7 @@ export async function studio(rc, { file, port = 0, quiet = false }) {
   const show = (p) => ({ summary: p.summary, entries: p.entries.map((e) => ({ ...e, note: { before: sentence({ ...e, note: e.note.before }), after: e.note.after } })), rows: p.rows, outside: p.outside.filter((o) => o.type !== 'cancel'), from: p.line[0].ts });
   const api = {
     overview: ({ before }) => ({ file, size: rc.size(), actions: rc.history({ limit: 1500, before: before ?? Infinity }).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: rc.amends(), held: rc.held(), revisions: rc.revisions().map(({ entries, ...r }) => ({ ...r, touched: entries.length })), code: Object.keys(rc.handlers).filter((n) => !n.startsWith('@')) }),
-    action: ({ id }) => { const a = rc.action(id); return a && { ...a, note: sentence(a) }; },
+    action: ({ id }) => { const a = rc.action(id); return a && { ...a, note: sentence(a), cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t)?.cols])) }; },
     why: ({ table, key: k }) => rc.why(table, k),
     async plan({ change: { remove, amend, restore, distrust } }) { plan?.discard(); plan = null; plan = await rc.plan({ remove, amend, restore, distrust }); return show(plan); },
     async apply({ reason }) { if (!plan) throw new Error('Nothing is planned.'); const p = plan; plan = null; return p.apply({ by: process.env.USER ?? null, reason: reason || null }); },

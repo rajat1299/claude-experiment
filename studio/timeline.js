@@ -23,20 +23,29 @@ export function timeline(box, { onPick }) {
     const lanes = [...new Set(data.lanes ?? actions.map((a) => a.actor))];
     const left = narrow ? 0 : 138, gap = narrow ? 42 : 36, top = 48;
     const t0 = actions[0].ts, t1 = actions.at(-1).ts, span = Math.max(1, t1 - t0);
-    const x = (t) => left + 14 + ((t - t0) / span) * (w - left - 28), y = (a) => top + lanes.indexOf(a) * gap + (narrow ? 14 : 0);
+    // Agents work in bursts. When stops would sit on top of each other, space them evenly in order instead of by the clock.
+    const room = w - left - 28, even = data.even && actions.length * 7 < room, order = new Map(actions.map((a, i) => [a.id, i]));
+    const x = (t) => left + 14 + ((t - t0) / span) * room, at = (a) => (even ? left + 14 + (order.get(a.id) / Math.max(1, actions.length - 1)) * room : x(a.ts)), y = (a) => top + lanes.indexOf(a) * gap + (narrow ? 14 : 0);
     const h = top + lanes.length * gap;
     root.setAttribute('viewBox', `0 0 ${w} ${h}`);
     root.setAttribute('height', h);
     root.replaceChildren();
+    let last = -1e3;
     const day = 864e5, first = Math.ceil(t0 / day) * day;
-    if (span < 60 * day) for (let d = first - day; d <= t1; d += day) {
-      const at = x(Math.max(d, t0));
-      if (d > t0) root.append(svg('line', { x1: at, x2: at, y1: 22, y2: h - gap / 2, stroke: 'currentColor', 'stroke-opacity': 0.25 }));
-      if (span < 15 * day) { const label = svg('text', { class: 'day', x: at + (d > t0 ? 6 : 0), y: 14 }); label.textContent = new Date(Math.max(d, t0)).toLocaleDateString('en', { weekday: narrow ? 'short' : 'long', timeZone: 'UTC' }); root.append(label); }
+    if (even) actions.forEach((a, i) => {
+      const stamp = new Date(a.ts).toLocaleString('en', { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false }), prev = i && new Date(actions[i - 1].ts).toLocaleString('en', { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
+      if (stamp === prev || at(a) - last < 96) return;
+      last = at(a);
+      const label = svg('text', { class: 'day', x: last, y: 14 }); label.textContent = stamp; root.append(label);
+    });
+    else if (span < 60 * day) for (let d = first - day; d <= t1; d += day) {
+      const dx = x(Math.max(d, t0));
+      if (d > t0) root.append(svg('line', { x1: dx, x2: dx, y1: 22, y2: h - gap / 2, stroke: 'currentColor', 'stroke-opacity': 0.25 }));
+      if (span < 15 * day) { const label = svg('text', { class: 'day', x: dx + (d > t0 ? 6 : 0), y: 14 }); label.textContent = new Date(Math.max(d, t0)).toLocaleDateString('en', { weekday: narrow ? 'short' : 'long', timeZone: 'UTC' }); root.append(label); }
     }
     for (const l of lanes) {
       const text = svg('text', { x: 0, y: narrow ? y(l) - 11 : y(l) + 4.5 });
-      text.textContent = l;
+      text.textContent = l ?? 'Outside Retcon';
       root.append(svg('line', { x1: x(t0), x2: x(t1), y1: y(l), y2: y(l), stroke: 'var(--track)', 'stroke-width': narrow ? 9 : 13, 'stroke-linecap': 'round' }), text);
     }
     stops = new Map();
@@ -44,7 +53,7 @@ export function timeline(box, { onPick }) {
     actions.forEach((a, i) => {
       const look = marks[a.id] ? LOOK[marks[a.id]] ?? 'same' : data.after && a.ts >= start ? 'same' : '';
       const big = look === 'changed' || look === 'held' || look === 'gone' || a.id === data.wrong;
-      const c = svg('circle', { class: `stop ${a.id === data.wrong ? 'wrong' : look}`, cx: x(a.ts), cy: y(a.actor), r: big ? (narrow ? 4.5 : 6) : narrow ? 3 : 4, tabindex: i === focus ? 0 : -1, role: 'button', 'aria-label': `${a.actor}, ${when(a.ts)}: ${a.note ?? a.name}${marks[a.id] ? ', ' + marks[a.id] : ''}` });
+      const c = svg('circle', { class: `stop ${a.id === data.wrong ? 'wrong' : look}`, cx: at(a), cy: y(a.actor), r: big ? (narrow ? 4.5 : 6) : narrow ? 3 : 4, tabindex: i === focus ? 0 : -1, role: 'button', 'aria-label': `${a.actor}, ${when(a.ts)}: ${a.note ?? a.name}${marks[a.id] ? ', ' + marks[a.id] : ''}` });
       c.style.transitionDelay = `${data.sweep && a.ts > start ? ((a.ts - start) / (t1 - start || 1)) * 900 : 0}ms`;
       c.append(svg('title')); c.lastChild.textContent = `${when(a.ts)}. ${a.note ?? a.name}`;
       const pick = () => { focus = i; onPick(a.id); };
@@ -64,7 +73,7 @@ export function timeline(box, { onPick }) {
     if (data.wrong != null && data.callout) {
       const a = actions.find((q) => q.id === data.wrong);
       if (a) {
-        const cx = x(a.ts), t = svg('text', { class: 'callout', x: Math.min(cx + 10, w - 190), y: 34 });
+        const cx = at(a), t = svg('text', { class: 'callout', x: Math.min(cx + 10, w - 190), y: 34 });
         t.textContent = data.callout;
         root.append(svg('line', { x1: cx, x2: cx, y1: 24, y2: y(a.actor) - 6, stroke: 'var(--red)', 'stroke-width': 3 }), t);
       }

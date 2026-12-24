@@ -24,7 +24,7 @@ map.set({ ...base, marks: {} });
 $('key').textContent = 'Every stop is one action. Pick any of them to see what it saw and what it did.';
 
 const inspect = inspector($('inspect'), {
-  read: (id) => rc.action(id),
+  read: (id) => { const a = rc.action(id); return a && { ...a, cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t).cols])) }; },
   entry: (id) => plan?.entries.find((e) => e.id === id),
   canChange: true,
   run,

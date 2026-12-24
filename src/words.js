@@ -18,6 +18,8 @@ const seen = (r) => (r == null ? 'nothing' : r.error ? `error: ${r.error}` : r.v
 
 const table = (r) => (r?.v ? r.v.map((v) => Object.fromEntries(r.c.map((c, i) => [c, v[i]]))) : Array.isArray(r) ? r : r?.rows ? r.rows : null);
 
+const row = (r) => clip(Object.entries(r).filter(([, v]) => v != null).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', '), 240);
+
 /** Only what is different between two answers. Rows are matched by their first column, or by position when that repeats. */
 export function contrast(before, after, max = 4) {
   const a = table(before), b = table(after);
@@ -27,10 +29,10 @@ export function contrast(before, after, max = 4) {
   const was = new Map(a.map((r, i) => [id(r, i), r])), now = new Map(b.map((r, i) => [id(r, i), r])), out = [];
   for (const [k, r] of was) {
     const n = now.get(k);
-    if (!n) out.push(`no longer there: ${values(r)}`);
+    if (!n) out.push(`no longer there: ${row(r)}`);
     else for (const c of Object.keys(r)) if (JSON.stringify(r[c]) !== JSON.stringify(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}, ` : ''}${c}: ${values(r[c] ?? 'nothing')} → ${values(n[c] ?? 'nothing')}`);
   }
-  for (const [k, r] of now) if (!was.has(k)) out.push(`now also there: ${values(r)}`);
+  for (const [k, r] of now) if (!was.has(k)) out.push(`now also there: ${row(r)}`);
   if (!out.length) out.push('the same rows in another order');
   return out.length > max ? [...out.slice(0, max), `and ${out.length - max} more differences`] : out;
 }

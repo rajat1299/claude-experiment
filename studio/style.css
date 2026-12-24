@@ -54,8 +54,8 @@ nav a:hover{text-decoration:underline}
 .key i.gone{background:var(--track);box-shadow:inset 0 0 0 2px var(--onsign)}
 .wait{padding:80px 0;font-weight:600}
 .inspect{background:var(--bg);color:var(--ink);border-radius:14px;padding:clamp(18px,2.5vw,30px);margin-top:16px!important}
-.inspect .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:24px;margin-top:20px}
-.inspect h4{margin:0 0 8px;font-size:15px;font-weight:600;color:var(--soft)}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:24px;margin-top:20px}
+:is(.inspect,.todo) h4{margin:0 0 8px;font-size:15px;font-weight:600;color:var(--soft)}
 .inspect .top{display:flex;justify-content:space-between;gap:16px;align-items:start}
 .inspect .x{border:0;min-height:44px;padding:8px 0;color:var(--soft)}
 .inspect .acts{margin-top:20px}
@@ -180,3 +180,6 @@ th{font-weight:600;color:var(--soft)}
 .use p{font-size:15px;margin:6px 0 0}
 pre{background:light-dark(#f1f1ee,#1d1f23);border-radius:10px;padding:14px 16px;margin:12px 0 0;overflow-x:auto;line-height:1.6}
 @media(max-width:820px){.use{grid-template-columns:minmax(0,1fr)}}
+.diff{margin:4px 0 8px;padding-left:18px;font-size:15px;overflow-wrap:anywhere}
+#file{overflow-wrap:anywhere;text-align:right}
+.todo .cols{margin-top:12px}.todo .sql{margin:0}.todo .diff{margin-top:0}
