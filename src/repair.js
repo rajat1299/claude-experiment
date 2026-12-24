@@ -1,5 +1,6 @@
 import { dump, load, objects, same } from './codec.js';
 import { Recorder, memoOf } from './recorder.js';
+import { Reads, matters } from './reads.js';
 import { pause } from './pause.js';
 
 /*
@@ -7,7 +8,7 @@ import { pause } from './pause.js';
  *
  * 1. Copy the database and roll the copy back to just before the first thing that changes.
  * 2. Walk forward again. Keep a list of every row that differs between the old world and the new one: the drift.
- * 3. An action whose tables hold no drift cannot have seen anything different. Its recorded rows are reused as they are.
+ * 3. An action that no drifting row could have mattered to cannot have seen anything different. Its recorded rows are reused as they are.
  * 4. Otherwise ask its recorded questions again. Same answers: same decisions, so only its arithmetic is redone.
  * 5. Different answers: run its code again, or ask the agent again, or hold it for a person.
  * 6. When the drift is empty and nothing else changes, the rest of history is untouched. Stop.
@@ -19,7 +20,9 @@ const LIGHT = 'id,rev,pos,ts,actor,session,name,state,tables';
 class Drift {
   rows = new Map();
   perTable = new Map();
-  touches(tables) { return tables.some((t) => this.perTable.get(t) > 0); }
+  touches(reads) {
+    return reads.some((r) => (typeof r === 'string' ? this.perTable.get(r)?.size > 0 : this.perTable.get(r.t)?.size > 0 && matters(this.perTable.get(r.t).values(), r.rows)));
+  }
   update(by, before, after) {
     const o = new Map(before.map((c) => [c[0] + '\0' + c[1], c]));
     const n = new Map(after.map((c) => [c[0] + '\0' + c[1], c]));
@@ -28,9 +31,11 @@ class Drift {
       const old = oc ? oc[3] : d ? d.old : nc[2];
       const now = nc ? nc[3] : d ? d.now : oc[2];
       const [table, key] = oc ?? nc;
-      if (same(old, now)) { if (d) { this.rows.delete(id); this.perTable.set(table, this.perTable.get(table) - 1); } continue; }
-      if (!d) this.perTable.set(table, (this.perTable.get(table) ?? 0) + 1);
-      this.rows.set(id, { table, key, old, now, by });
+      const mine = this.perTable.get(table) ?? this.perTable.set(table, new Map()).get(table);
+      if (same(old, now)) { this.rows.delete(id); mine.delete(id); continue; }
+      const row = { table, key, old, now, by };
+      this.rows.set(id, row);
+      mine.set(id, row);
     }
   }
   /** Which actions put the difference there that this answer picked up. Exact when the answer shows the row's key, a guess otherwise. */
@@ -107,7 +112,7 @@ async function resolve(db, change) {
     const f = (i + 1) / (change.insert.length + 1);
     const pos = side === 'after' ? row[0] + (next - row[0]) * f : next + (row[0] - next) * f;
     if (pos === row[0] || pos === next) throw new Error('No room left at this point in history.');
-    inserts.push({ id: top + i, rev: -1, pos, ts: a.ts ?? row[1], actor: a.actor ?? 'app', session: a.session ?? null, name: a.name, state: 'ok', tables: [], input: a.input ?? null, inserted: true });
+    inserts.push({ id: top + i, rev: -1, pos, ts: a.ts ?? row[1], actor: a.actor ?? 'app', session: a.session ?? null, name: a.name, state: 'ok', tables: [], reads: [], input: a.input ?? null, inserted: true });
   }
   return { jobs, inserts, patch };
 }
@@ -154,7 +159,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   if (world.ahead) head[0] = null; // never equal to the real log, so the repair is worked out again before it is applied
   const handlers = { ...rc.handlers, ...patch };
   const line = (await db(`SELECT ${LIGHT} FROM _retcon_log WHERE ended IS NULL AND pos >= ? ORDER BY pos`, [first]))
-    .map((r) => ({ id: r[0], rev: r[1], pos: r[2], ts: r[3], actor: r[4], session: r[5], name: r[6], state: r[7], tables: load(r[8]) }));
+    .map((r) => ({ id: r[0], rev: r[1], pos: r[2], ts: r[3], actor: r[4], session: r[5], name: r[6], state: r[7], reads: load(r[8]) })).map((a) => ({ ...a, tables: a.reads.map((r) => r.t ?? r) }));
   for (const i of inserts) line.splice(line.findIndex((a) => a.pos > i.pos) < 0 ? line.length : line.findIndex((a) => a.pos > i.pos), 0, i);
   const changesOf = async (a) => (a.inserted ? [] : load((await db('SELECT changes FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev]))[0][0]));
   const full = async (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, ['error', 'code', 'note'].includes(c) ? rows[0][i] : load(rows[0][i])])))(
@@ -224,7 +229,9 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       out.push([table, key, now, merged]);
     }
     await world.force(out);
-    return { rec: { tables: new Set(old.changes.map((c) => c[0])), ops: [] }, state: 'ok', result: null, error: null, changes: out.filter(([, , b, c]) => !same(b, c)), effects: [], pins: {}, clash };
+    const reads = new Reads();
+    reads.changes(world, out);
+    return { rec: { reads, ops: [] }, state: 'ok', result: null, error: null, changes: out.filter(([, , b, c]) => !same(b, c)), effects: [], pins: {}, clash };
   };
 
   for (let i = 0; i < line.length; i++) {
@@ -234,7 +241,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     if (job) left--;
     const step = a.name.startsWith('@') && a.name !== '@outside';
 
-    if (!brute && !job && !shaken && !drift.touches(a.tables)) {
+    if (!brute && !job && !shaken && !drift.touches(a.reads)) {
       count.untouched++;
       for (const c of await changesOf(a)) pending.add(c);
       continue;
@@ -245,7 +252,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     let now, outcome, because = null, reason = null, input = old.input, brief = null, asked = !!job;
 
     if (job?.type === 'remove') {
-      now = { rec: { tables: new Set(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
+      now = { rec: { reads: new Reads(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
       outcome = 'removed';
       if (a.session && a.name !== '@effect') unsettled.set(a.session, { action: a.id, because: null });
     } else if (a.name === '@outside') {
@@ -274,7 +281,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       }
 
       if (verdict?.verdict === 'drop') {
-        now = { rec: { tables: new Set(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
+        now = { rec: { reads: new Reads(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
         outcome = 'dropped';
       } else {
         if (!job && !verdict && !brute) {
@@ -316,7 +323,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       if (now.state !== 'removed' && !(same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.session)) unsettled.set(a.session, { action: a.id, because: because ?? { sql: input?.sql, params: input?.params, before: old.result, after: now.result, from: [a.id] } });
     }
 
-    const row = { input, state: now.state, error: now.error, result: now.result, tables: [...now.rec.tables], ops: now.rec.ops, changes: now.changes, pins: now.pins, effects: now.effects };
+    const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.ops, changes: now.changes, pins: now.pins, effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held';
     if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? stillOpen(old.held, { reason, brief, because }) : asked ? null : old.held ?? null, wasEffects });
     const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,

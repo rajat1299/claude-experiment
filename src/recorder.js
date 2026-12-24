@@ -1,4 +1,5 @@
 import { dump, hash, load, objects, rng, same } from './codec.js';
+import { Reads } from './reads.js';
 
 /**
  * Runs one action and writes down everything it saw and did.
@@ -11,7 +12,7 @@ export class Recorder {
     this.net = new Map();
     this.effects = [];
     this.pins = {};
-    this.tables = new Set();
+    this.reads = new Reads();
     this.ids = 0;
     this.said = null;
     this.asked = new Map();
@@ -46,9 +47,18 @@ export class Recorder {
       this.guard?.(info);
       if (op.k === 'q' && info.writes.length) throw new Error('query() is for reading. Use exec() to change data.');
       this.ops.push(op);
-      for (const t of info.tables) this.tables.add(t);
-      try { op.r = await run({ info, reach: (t) => this.tables.add(t) }); } catch (e) { op.e = e.message; if (e.again) this.again = e; throw e; }
-      return op.r;
+      const reach = (t) => this.reads.whole(t);
+      try {
+        const { r, net } = await run({ info, reach });
+        op.r = r;
+        this.reads.statement(this.world, info, op.sql, op.p, net);
+        return r;
+      } catch (e) {
+        op.e = e.message;
+        if (e.again) this.again = e;
+        this.reads.statement(this.world, info, op.sql, op.p, null);
+        throw e;
+      }
     };
     const turn = this.turn.then(go);
     this.turn = turn.catch(() => {});
@@ -56,7 +66,7 @@ export class Recorder {
   }
 
   async query(sql, params = []) {
-    const r = await this.attempt({ k: 'q', sql, p: params }, async (how) => { const { cols, rows } = await this.world.read(sql, params, how); return { c: cols, v: rows }; });
+    const r = await this.attempt({ k: 'q', sql, p: params }, async (how) => { const { cols, rows } = await this.world.read(sql, params, how); return { r: { c: cols, v: rows }, net: new Map() }; });
     return { cols: r.c, rows: r.v };
   }
 
@@ -67,7 +77,7 @@ export class Recorder {
         const prev = this.net.get(id);
         this.net.set(id, prev ? [c[0], c[1], prev[2], c[3]] : c);
       }
-      return r;
+      return { r, net };
     });
   }
 

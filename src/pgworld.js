@@ -5,6 +5,7 @@ const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
 const lit = (s) => "'" + String(s).replaceAll("'", "''") + "'";
 const CLOCKS = /^(clock_timestamp|statement_timestamp|timeofday|random|random_normal|gen_random_uuid|uuidv4|uuidv7|uuid_generate_v\w+|txid_current|pg_current_xact_id|localtime|localtimestamp|current_time)$/i;
 const SESSION = /^(set_config|nextval|setval|lastval|currval|pg_notify|dblink\w*|lo_\w+|pg_(try_)?advisory\w*|pg_terminate_backend|pg_cancel_backend|pg_sleep\w*|query_to_xml\w*)$/i;
+const PLAIN = new Set(['text', 'character varying', 'character', 'smallint', 'integer', 'bigint', 'numeric', 'double precision', 'uuid']);
 const NUMBERS = new Set(['smallint', 'integer', 'bigint', 'oid', 'real', 'double precision']);
 
 const LOG = `
@@ -109,14 +110,16 @@ export class PgWorld {
            FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
         (SELECT json_agg((SELECT a.attname FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum=k) ORDER BY o) FROM pg_index i, unnest(i.indkey) WITH ORDINALITY u(k,o) WHERE i.indrelid=c.oid AND i.indisprimary),
         (SELECT json_agg(p.relid::oid::int) FROM pg_partition_tree(c.oid) p WHERE c.relkind='p' AND p.isleaf),
-        EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgname !~ '^~?_retcon_')
+        EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal AND t.tgname !~ '^~?_retcon_'),
+        (SELECT json_agg(CASE WHEN NOT i.indnullsnotdistinct AND i.indpred IS NULL AND i.indexprs IS NULL AND NOT i.indisexclusion THEN (SELECT json_agg((SELECT a.attname FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum=k) ORDER BY o) FROM unnest(i.indkey) WITH ORDINALITY u(k,o) WHERE o<=i.indnkeyatts) END) FROM pg_index i WHERE i.indrelid=c.oid AND (i.indisunique OR i.indisexclusion)),
+        (SELECT json_agg(a.attname) FROM pg_attribute a JOIN pg_collation l ON l.oid=a.attcollation WHERE a.attrelid=c.oid AND NOT l.collisdeterministic)
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
       WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND c.relname !~ '^_retcon_'
         AND NOT EXISTS(SELECT 1 FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
       ORDER BY 2`)).rows;
     const byOid = new Map();
     this.byName = new Map();
-    for (const [oid, name, schema, rel, kind, cols, pk, , busy] of rels) {
+    for (const [oid, name, schema, rel, kind, cols, pk, , busy, unique, loose] of rels) {
       if (kind === 'p') continue;
       const names = cols.map((c) => c[0]);
       const t = {
@@ -125,6 +128,8 @@ export class PgWorld {
         // Columns the database fills in by itself: [column, sequence or '' for a random value].
         made: cols.filter((c) => c[3] || /\bnextval\(|\b(gen_random_uuid|uuid\w*|random|clock_timestamp|statement_timestamp|timeofday)\(/.test(c[4] ?? '')).map((c) => [c[0], c[5] ?? /nextval\('(.+?)'::regclass\)/.exec(c[4] ?? '')?.[1]?.replaceAll("''", "'") ?? '']),
       };
+      t.unique = (unique ?? []).map((u) => u && u.map((c) => names.indexOf(c)));
+      t.plain = (i) => PLAIN.has(t.base[i]) && !loose?.includes(names[i]);
       t.auto = t.key.length === 1 && t.made.some(([c, s]) => s && c === names[t.key[0]]) ? names[t.key[0]] : null;
       t.stamps = names.flatMap((c, i) => (/^(timestamp|date)/.test(t.base[i]) && !cols[i][2] ? [c, t.base[i]] : []));
       this.tables.set(name, t);
@@ -137,6 +142,8 @@ export class PgWorld {
     const own = (await raw.all("SELECT DISTINCT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.provolatile<>'i' AND p.prokind IN ('f','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.proname !~ '^_retcon_' AND p.prorettype<>'trigger'::regtype")).rows.map((r) => r[0].replace(/[^\w]/g, '.'));
     this.own = own.length ? new RegExp(`\\b(${own.join('|')})"?\\s*\\(`, 'i') : null;
   }
+
+  find(name) { const n = name.toLowerCase(), hits = [...this.tables.values()].filter((t) => t.name.toLowerCase() === n || `${t.schema}.${t.rel}`.toLowerCase() === n); return hits.length === 1 ? hits[0] : undefined; }
 
   async fingerprint() {
     return (await this.raw.all(`SELECT md5(string_agg(x, '|' ORDER BY x)) FROM (
@@ -241,6 +248,7 @@ export class PgWorld {
       for (const v of Object.values(n)) if (v && typeof v === 'object') walk(v);
     };
     walk(plan);
+    const planned = [...new Set([...reads, ...writes])];
     const only = ops.size === 1 && ops.has('Insert') && !/\bon\s+conflict\b/i.test(sql);
     const all = new Set([...reads, ...writes]);
     for (const t of writes) for (const l of this.links) {
@@ -249,7 +257,7 @@ export class PgWorld {
     }
     for (const t of writes) all.add(t);
     const opaque = [...writes].some((t) => this.tables.get(t).busy) || !!this.own?.test(text + JSON.stringify(plan));
-    hit = { tables: [...all], writes: [...writes], opaque, text, said: [...writes].some((t) => this.tables.get(t).made.some(([, s]) => !s) || this.tables.get(t).stamps.length) || opaque };
+    hit = { tables: [...all], writes: [...writes], planned, opaque, deep: opaque, text, said: [...writes].some((t) => this.tables.get(t).made.some(([, s]) => !s) || this.tables.get(t).stamps.length) || opaque };
     if (this.touched.size > 5000) this.touched.clear();
     this.touched.set(sql, hit);
     return hit;

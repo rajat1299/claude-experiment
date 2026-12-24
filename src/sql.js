@@ -1,5 +1,5 @@
 /** Strings, quoted names, comments, words, and everything else one character at a time. */
-export const TOKEN = /[eE]'(?:\\[^]|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|\$([A-Za-z_]\w*)?\$[^]*?\$\1\$|--[^\n]*|\/\*[^]*?\*\/|[A-Za-z_][\w$]*|[^]/g;
+export const TOKEN = /[eE]'(?:\\[^]|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|\$([A-Za-z_]\w*)?\$[^]*?\$\1\$|--[^\n]*|\/\*[^]*?\*\/|[A-Za-z_][\w$]*|\d+(?:\.\d+)?|[^]/g;
 
 /** An action is made of single statements that read or change rows. Anything else is refused, however it is dressed up. */
 export function onlyOne(sql) {

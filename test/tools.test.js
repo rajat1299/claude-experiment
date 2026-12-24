@@ -154,7 +154,7 @@ test('rows keep their place, so an unordered SELECT still gives the same answer'
   for (const id of ['z', 'd', 'y']) await rc.act('add', { id });
   await rc.act('set', { id: 'c', n: 2 }); await rc.act('read');
   const p = await rc.plan({ remove: [1] });
-  assert.deepEqual(p.entries.map((e) => e.outcome), ['removed', 'stands', 'stands', 'stands', 'stands', 'stands', 'stands']);
+  assert.deepEqual(p.entries.map((e) => e.outcome), ['removed', 'stands', 'stands'], 'the two reads; nothing else could tell');
   await p.apply();
   assert.deepEqual(rc.raw.all('SELECT * FROM s').rows.map((r) => r[0]), ['c', 'a', 'b', 'z', 'd', 'y']);
   await rc.close();

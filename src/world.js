@@ -41,10 +41,20 @@ export class World {
         auto: alias ?? (pk.length ? null : 'rowid'),
         // Rows have an unseen place in the table, and a SELECT without ORDER BY gives them back in that order.
         placed: pk.length > 0 && !alias && !withoutRowid,
+        plain: () => true,
+        // What must be unique, as column places. null: a partial or computed index, which could depend on anything.
+        unique: [...(pk.length ? [pk.map((c) => images.indexOf(c[1]))] : []), ...raw.all(`PRAGMA index_list(${q(name)})`).rows.filter((i) => i[2] && i[3] !== 'pk').map((i) => {
+          const at = raw.all(`PRAGMA index_info(${q(i[1])})`).rows.map((c) => (c[2] == null ? -1 : images.indexOf(c[2])));
+          return i[4] || at.includes(-1) ? null : at;
+        })],
         sequence: /\bautoincrement\b/i.test(sql),
       });
     }
-    this.triggers = master.filter(([type, name]) => type === 'trigger' && !name.startsWith('_retcon_')).map(([, name, , , sql]) => ({ name, sql }));
+    this.links = [...this.tables.values()].flatMap((t) => {
+      const by = Map.groupBy(raw.all(`PRAGMA foreign_key_list(${q(t.name)})`).rows, (r) => r[0]);
+      return [...by.values()].map((rows) => { const p = this.find(rows[0][2]); return p && { child: t.name, parent: p.name, from: rows.map((r) => r[3]), to: rows.map((r, i) => r[4] ?? p.cols[p.key[i]]) }; }).filter(Boolean);
+    });
+    this.triggers = master.filter(([type, name]) => type === 'trigger' && !name.startsWith('_retcon_')).map(([, name, tbl, , sql]) => ({ name, sql, on: tbl.toLowerCase() }));
     for (const t of [...this.triggers, ...this.tables.values()]) {
       const m = CLOCK.exec(t.sql);
       if (m) throw new Error(`${t.name} uses ${m[0]}, which gives a different answer on replay. Set the value from ctx.now() instead.`);
@@ -72,6 +82,8 @@ export class World {
   /** Take the triggers off for a moment, because SQLite refuses some schema changes while they are there. */
   async uninstall() { for (const t of this.tables.keys()) for (const ev of 'iud') this.raw.exec(`DROP TRIGGER IF EXISTS ${q(`_retcon_${ev}_${t}`)}`); }
 
+  find(name) { const n = name.toLowerCase().replace(/^main\./, ''); return [...this.tables.values()].find((t) => t.name.toLowerCase() === n); }
+
   async fingerprint() { return String(hash(dump([...this.tables.values()].map((t) => t.sql)))); }
   async version() { return this.raw.all('PRAGMA schema_version').rows[0][0]; }
 
@@ -98,7 +110,8 @@ export class World {
       if (!t || t.startsWith('_retcon_') || t.startsWith('sqlite_')) continue;
       (op === 'OpenWrite' || op === 'Clear' ? writes : reads).add(t);
     }
-    hit = { tables: [...new Set([...reads, ...writes])], writes: [...writes] };
+    // A trigger can do anything, so a statement that fires one is taken to depend on all of every table it reaches.
+    hit = { tables: [...new Set([...reads, ...writes])], writes: [...writes], deep: this.triggers.some((t) => [...writes].some((w) => w.toLowerCase() === t.on)) };
     if (this.touched.size > 5000) this.touched.clear();
     this.touched.set(sql, hit);
     return hit;
