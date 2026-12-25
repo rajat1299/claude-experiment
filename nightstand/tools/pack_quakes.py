@@ -15,7 +15,7 @@ def finish(a,dt):
 recs=[]; blobs=[]
 def add(meta,a):
     v=np.cumsum(a[:2],1)*.02; t=np.linspace(0,1,v.shape[1]); v-= v[:,-1:]*t
-    q=np.clip(np.round(a*1000/ .5),-32767,32767).astype('<i2')
+    q=np.clip(np.round(a/ .0006),-32767,32767).astype('<i2')
     meta.update(n=a.shape[1],pga=round(float(np.hypot(*a[:2]).max()/9.80665),2),pgv=round(float(np.hypot(*v).max()),2)); recs.append(meta); blobs.append(q.tobytes()); print(meta)
 for ev,st,place in Q:
     f=glob.glob(f'v2/{ev[:8]}_*_{st}*.V2A' if ev[:4]=='2016' else f'v2/{ev}_{st}*.V2A')
@@ -27,4 +27,4 @@ t0=U('2019-07-06T03:19:53'); inv=obspy.read_inventory('raw/CLC.xml'); A=[]
 for c in ('HNN','HNE','HNZ'):
     s=obspy.read(f'raw/CLC_{c}.ms',starttime=t0-20,endtime=t0+100); s.merge(fill_value='interpolate'); tr=s[0]; tr.remove_sensitivity(inv); tr.detrend('demean'); tr.filter('highpass',freq=.1,corners=4,zerophase=True); A.append(resample_poly(tr.data,1,2))
 m=min(map(len,A)); add(dict(quake='ridgecrest',name='Ridgecrest',year=2019,mag=7.1,site='CLC',place='China Lake, California'),finish(np.array([x[:m] for x in A]),.02))
-json.dump(dict(rate=50,unit=.0005,records=recs,data=base64.b64encode(b''.join(blobs)).decode()),open(OUT+'/quakes.json','w'),ensure_ascii=False,indent=1)
+json.dump(dict(rate=50,unit=.0006,records=recs,data=base64.b64encode(b''.join(blobs)).decode()),open(OUT+'/quakes.json','w'),ensure_ascii=False,indent=1)

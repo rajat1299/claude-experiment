@@ -1,5 +1,5 @@
 // What can stand in the room. Sizes in metres (w along the wall, d out from it, h up), weights in kilos.
-// Weights are ordinary full ones: clothes in the wardrobe, books on the shelves.
+// Weights are ordinary full ones: clothes in the wardrobe, books on the shelves. A bigger one weighs more.
 export const KINDS = {
   double: { name: 'Double bed', w: 1.5, d: 2.05, h: 0.5, kg: 75, bed: 2 },
   single: { name: 'Single bed', w: 0.95, d: 2.0, h: 0.48, kg: 45, bed: 1 },
@@ -23,7 +23,7 @@ export const KINDS = {
 };
 
 /** Four walls, by which way "out from the wall" points: turn 0 stands against the back wall, 1 the left, 2 the front, 3 the right. */
-export const size = (t) => ({ ...KINDS[t.kind], ...(t.w && { w: t.w }), ...(t.d && { d: t.d }), ...(t.h && { h: t.h }), ...(t.kg && { kg: t.kg }) });
+export const size = (t) => { const k = KINDS[t.kind], w = t.w || k.w, d = t.d || k.d, h = t.h || k.h; return { ...k, w, d, h, kg: k.kg * w * d * h / (k.w * k.d * k.h), ...(k.shelves && { shelves: Math.max(1, Math.round((h - 0.06) / (k.h - 0.06) * k.shelves)) }) }; };
 export const footprint = (t) => { const s = size(t); return t.turn % 2 ? { w: s.d, d: s.w } : { w: s.w, d: s.d }; };
 export const angle = (turn) => turn * Math.PI / 2;
 /** A point given in a thing's own terms (right, out from the wall) to the room's. */

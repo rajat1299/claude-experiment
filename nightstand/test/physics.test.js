@@ -1,5 +1,5 @@
 import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs';
-import R from '../vendor/rapier.mjs'; import { run, hurt } from '../src/sim.js'; import { unpack, shake, peak, carry } from '../src/motion.js'; import { fits, KINDS } from '../src/things.js'; import { apply, moves, heat } from '../src/crowd.js';
+import R from '../vendor/rapier.mjs'; import { run, hurt } from '../src/sim.js'; import { unpack, shake, peak, carry } from '../src/motion.js'; import { fits, size, KINDS } from '../src/things.js'; import { apply, moves, heat, nearWall } from '../src/crowd.js';
 await R.init();
 const G = 9.80665, recs = unpack(JSON.parse(fs.readFileSync(new URL('../data/quakes.json', import.meta.url))));
 const T = (id, kind, x, z, turn, more) => ({ id, kind, x, z, turn, ...more });
@@ -30,4 +30,13 @@ test('upper floors move more, but not without limit', () => { for (const r of re
 test('places suggested for the bed are places it fits', () => {
   const n = 37 * 35, h = heat([{ nx: 37, nz: 35, swept: Uint8Array.from({ length: n }, (_, i) => +(i % 37 > 18)) }]), m = moves(room, room.things[0], h);
   assert.ok(m.length); for (const c of m) { const r = { ...room, things: c.things }; for (const t of r.things) assert.ok(fits(r, t), `${c.say}: ${t.kind}`); }
+});
+test('standing near a bed is not lying on it', () => {
+  const near = { ...room, things: [T('c', 'cot', 2.6, 1, 0), T('b', 'bookcase', 3.12, 1, 3, { strap: true })] };
+  for (const k of [0, 5]) { const o = run(R, near, shake(recs[k]), { seed: 1, STEP: 1 / 120, chunk: 0.4 }); assert.ok(!o.fell.includes('b')); assert.ok(o.people.every((p) => !p.pinned)); }
+});
+test('a child is hurt by less, bigger furniture weighs more, and a TV on drawers can be strapped', () => {
+  const p = { head: 10, body: 0, pinned: 0 }; assert.equal(hurt(p), false); assert.equal(hurt({ ...p, small: true }), true);
+  assert.ok(Math.abs(size({ kind: 'wardrobe', h: KINDS.wardrobe.h / 2 }).kg - KINDS.wardrobe.kg / 2) < 1e-9);
+  const tv = T('v', 'tv', 0.25, 2.5, 1); assert.ok(nearWall({ ...room, things: [T('d', 'drawers', 0.25, 2.5, 1), tv] }, tv));
 });

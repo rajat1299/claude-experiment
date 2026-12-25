@@ -23,7 +23,7 @@ export const isBad = (o) => o.people.some(hurt);
 /** Share of shakes in which something heavy came down on each patch of floor. */
 export function heat(outs) { if (!outs.length) return null; const { nx, nz } = outs[0], s = new Float32Array(nx * nz); for (const o of outs) for (let i = 0; i < s.length; i++) s[i] += o.swept[i]; for (let i = 0; i < s.length; i++) s[i] /= outs.length; return { share: s, nx, nz }; }
 
-export const nearWall = (room, t) => { const p = footprint(t); return [t.z - p.d / 2, t.x - p.w / 2, room.d - t.z - p.d / 2, room.w - t.x - p.w / 2][t.turn] < 0.12; };
+export const nearWall = (room, it) => { const t = (KINDS[it.kind].onTop && under(room, it)) || it, p = footprint(t); return [t.z - p.d / 2, t.x - p.w / 2, room.d - t.z - p.d / 2, room.w - t.x - p.w / 2][it.turn] < 0.12; };
 /** What can be done about one thing: a strap, or taking it away. */
 export function remedy(room, t) {
   const k = KINDS[t.kind], the = k.name.toLowerCase(); if (k.bed) return null;

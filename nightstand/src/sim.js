@@ -3,7 +3,7 @@ import { build } from './build.js';
 import { size, toRoom, doorway, KINDS } from './things.js';
 
 const G = 9.80665;
-/** Joules. American rules for drones over people (14 CFR 107.110) draw the line at the harm done by 11 foot-pounds from something rigid. */
+/** Joules. American rules for drones over people (14 CFR 107.120) draw the line at the harm done by 11 foot-pounds from something rigid. */
 export const HURT = 15;
 /** Newtons one strap or bracket holds before it tears out. Each tall piece gets two. */
 export const HOLDS = 1000;
@@ -39,7 +39,7 @@ export function run(R, room, quake, { seed = 1, film = false, vary = true, tail 
     }
     bodies.push(Object.assign({ i, p, body, kg }, { was: { l: { x: 0, y: 0, z: 0 }, a: { x: 0, y: 0, z: 0 } } }));
     for (const [k, who] of (p.people || []).entries()) {
-      const me = { bed: p.thing, k, head: 0, body: 0, by: null, when: 0, pinned: 0 }; people.push(me);
+      const me = { bed: p.thing, k, small: !!KINDS[p.kind].small, head: 0, body: 0, by: null, when: 0, pinned: 0 }; people.push(me);
       const mark = (c, part) => { owner.set(c.handle, i); sleeper.set(c.handle, { me, part }); };
       mark(world.createCollider(R.ColliderDesc.ball(who.r).setTranslation(...who.head).setMass(4).setFriction(0.6).setActiveEvents(R.ActiveEvents.COLLISION_EVENTS), body), 'head');
       const b = who.body; mark(world.createCollider(R.ColliderDesc.cuboid(b.w / 2, b.h / 2, b.d / 2).setTranslation(b.x, b.y, b.z).setMass(40).setFriction(0.6).setActiveEvents(R.ActiveEvents.COLLISION_EVENTS), body), 'body');
@@ -59,10 +59,12 @@ export function run(R, room, quake, { seed = 1, film = false, vary = true, tail 
 
   const nx = Math.ceil(room.w / CELL), nz = Math.ceil(room.d / CELL), swept = new Uint8Array(nx * nz);
   const probes = bodies.map((b) => { // points all over the piece, to see what floor it sweeps as it comes down
-    if (b.p.bed || b.p.fixed || b.kg < 3) return null; const out = [];
-    for (const q of b.p.parts) { const n = [q.w, q.h, q.d].map((v) => Math.max(1, Math.ceil(v / 0.12))); for (let i = 0; i <= n[0]; i++) for (let j = 0; j <= n[1]; j++) for (let k = 0; k <= n[2]; k++) if (i === 0 || j === 0 || k === 0 || i === n[0] || j === n[1] || k === n[2]) out.push([q.x + q.w * (i / n[0] - 0.5), q.y + q.h * (j / n[1] - 0.5), q.z + q.d * (k / n[2] - 0.5)]); }
-    return out;
+    return b.p.bed || b.p.fixed || b.kg < 3 ? null : surface(b.p.parts);
   });
+  function surface(parts) { const out = [];
+    for (const q of parts) { const n = [q.w, q.h, q.d].map((v) => Math.max(1, Math.ceil(v / 0.12))); for (let i = 0; i <= n[0]; i++) for (let j = 0; j <= n[1]; j++) for (let k = 0; k <= n[2]; k++) if (i === 0 || j === 0 || k === 0 || i === n[0] || j === n[1] || k === n[2]) out.push([q.x + q.w * (i / n[0] - 0.5), q.y + q.h * (j / n[1] - 0.5), q.z + q.d * (k / n[2] - 0.5)]); }
+    return out;
+  }
   /** Energy behind a moving piece at a point, allowing for it turning out of the way. */
   const punch = (b, l, a, rx, ry, rz) => {
     const vx = l.x + a.y * rz - a.z * ry, vy = l.y + a.z * rx - a.x * rz, vz = l.z + a.x * ry - a.y * rx, v = Math.hypot(vx, vy, vz); if (v < 0.2) return [0, vy];
@@ -105,18 +107,23 @@ export function run(R, room, quake, { seed = 1, film = false, vary = true, tail 
   }
 
   // afterwards: who has something heavy on them, what fell, and can the door be reached
-  for (const [handle, { me }] of sleeper) world.contactPairsWith(world.getCollider(handle), (c) => { const o = bodies[owner.get(c.handle)]; if (o && !o.p.people && o.kg >= 15) me.pinned = 1; });
+  const load = new Map(); // newtons pressing on each sleeper, by piece: real touches only
+  for (const [handle, { me }] of sleeper) { const mine = world.getCollider(handle); world.contactPairsWith(mine, (c) => { const o = bodies[owner.get(c.handle)]; if (!o || o.p.people || o.kg < 15) return; world.contactPair(mine, c, (m) => { let f = 0; for (let i = 0; i < m.numContacts(); i++) f += m.contactImpulse(i) / STEP; const k = o.i + ':' + people.indexOf(me); load.set(k, (load.get(k) || 0) + f); }); }); }
+  for (const [k, f] of load) { const [i, j] = k.split(':'), me = people[j]; if (f < (me.small ? 40 : 100)) continue; me.pinned = 1; if (Math.max(me.head, me.body) < HURT) { me.by = bodies[i].p.thing; me.with = bodies[i].p.kind; me.when = n * STEP - lead * STEP - tail; } }
   const fell = new Set(), [x0, z0, x1, z1] = doorway(room); let blocked = 0;
+  const side = room.door.wall % 2, shut = new Uint8Array(Math.round((side ? z1 - z0 : x1 - x0) / 0.05));
   for (const b of bodies) {
     if (b.p.fixed) continue;
     const o = b.body.translation(), q = b.body.rotation(), up = 1 - 2 * (q.x * q.x + q.z * q.z);
     if (b.p.hung ? hung.some((h) => h.b === b && h.off) : b.p.loose || KINDS[b.p.kind]?.onTop ? b.p.pos[1] - o.y > 0.2 || (KINDS[b.p.kind]?.onTop && (up < 0.7 || Math.hypot(b.p.pos[0] - o.x, b.p.pos[2] - o.z) > 0.6)) : up < (b.p.tilt ? 0.8 : 0.7)) fell.add(b.p.thing + (b.p.kind === 'books' ? ':books' : ''));
-    if (b.kg >= 12 && probes[b.i] && !blocked) for (const p of probes[b.i]) { const r = spin(q, ...p), x = o.x + r[0], z = o.z + r[2]; if (x > x0 + 0.05 && x < x1 - 0.05 && z > z0 && z < z1 && o.y + r[1] < 1.9) { blocked = 1; break; } }
+    if (b.kg >= 12) for (const p of probes[b.i] || surface(b.p.parts)) { const r = spin(q, ...p), x = o.x + r[0], z = o.z + r[2]; if (x > x0 && x < x1 && z > z0 && z < z1 && o.y + r[1] < 1.9) shut[Math.min(shut.length - 1, Math.floor((side ? z - z0 : x - x0) / 0.05))] = 1; }
   }
+  // a gap of half a metre is enough to get out through
+  { let gap = 0, best = 0; for (const s of shut) best = Math.max(best, (gap = s ? 0 : gap + 1)); blocked = +(best * 0.05 < 0.5); }
   const out = { people: people.map((p) => ({ ...p })), fell: [...fell], blocked, swept, nx, nz, straps: straps.map((s) => ({ thing: s.b.p.thing, pull: s.pull, broke: s.broke })), peak: 0 };
   if (film) Object.assign(out, { frames, fps: 60, lead: lead * STEP, bangs, plan });
   events.free(); world.free();
   return out;
 }
-/** Was anyone in this bed badly hit, or trapped? */
-export const hurt = (p) => p.head >= HURT || p.body >= HURT * 2 || p.pinned > 0;
+/** Was anyone in this bed badly hit, or trapped? A small child is taken to be hurt by half as much; that is a judgement, not a measurement. */
+export const hurt = (p) => { const k = p.small ? 0.5 : 1; return p.head >= HURT * k || p.body >= HURT * 2 * k || p.pinned > 0; };

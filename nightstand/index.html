@@ -26,9 +26,9 @@ header{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:baseline;margin-bott
 #stage{position:relative;user-select:none;-webkit-user-select:none;border-radius:14px;background:var(--deep);height:min(66vh,680px);min-height:360px;overflow:hidden;touch-action:pan-y}
 #stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}#room{cursor:grab}#room:focus-visible{outline-offset:-4px;border-radius:14px}
 #trace{pointer-events:none;top:auto!important;height:64px!important;bottom:0}
-#tell{position:absolute;left:16px;right:16px;top:14px;pointer-events:none;font-weight:600;text-shadow:0 1px 8px #04201c;max-width:46ch}
+#tell{position:absolute;left:14px;top:14px;z-index:1;pointer-events:none;font-weight:600;background:#0a2b27e0;border-radius:8px;padding:8px 12px;width:fit-content;max-width:min(46ch,calc(100% - 28px))}#tell:empty{display:none}
 #tool{background:var(--deep);margin-top:10px;border-radius:10px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
-#tool b{margin-right:auto}#tool label{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--soft)}#tool input{width:96px;accent-color:var(--calm);height:30px}#tool output{min-width:3.6em;color:var(--ink)}
+#tool b{margin-right:auto}
 .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 .under{display:flex;flex-wrap:wrap;gap:12px 16px;align-items:center;margin-top:14px}
 .side{display:grid;gap:18px}
@@ -46,11 +46,15 @@ header{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:baseline;margin-bott
 .bar{height:26px;border-radius:5px;background:#1d4c45;position:relative;overflow:hidden}.bar i{position:absolute;inset:0 auto 0 0;background:var(--hot);border-radius:5px}.fix:first-child .bar i{background:var(--calm)}.bar+div{margin-top:4px}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:36px clamp(24px,4vw,64px)}.two>div{display:grid;gap:10px;align-content:start}
 #add{gap:8px}#add button{min-height:42px;padding:8px 13px;font-weight:500;font-size:15px}
-.size{display:flex;flex-wrap:wrap;gap:10px 24px}.size label{display:grid;gap:2px;font-size:14px;color:var(--soft)}.size input{width:150px;accent-color:var(--calm);height:30px}
 a{color:inherit}
-@media(max-width:900px){.top,.two{grid-template-columns:minmax(0,1fr)}#stage{height:min(50vh,430px);min-height:300px}.fix{grid-template-columns:minmax(0,1fr) auto}.fix>div:nth-child(2){grid-column:1/-1;grid-row:2}}
+@media(max-width:900px){.top,.two{grid-template-columns:minmax(0,1fr)}#stage{height:min(46vh,400px);min-height:280px;position:sticky;top:6px;z-index:3;box-shadow:0 0 0 6px var(--bg)}.fix{grid-template-columns:minmax(0,1fr) auto}.fix>div:nth-child(2){grid-column:1/-1;grid-row:2}}
+@media(max-width:900px){.top>div:first-child{display:contents}#setup{order:3;margin-top:8px}.side{order:2}#tool:not([hidden]){position:sticky;top:calc(min(46vh,400px) + 12px);z-index:3}}
 @media(max-width:560px){#tool b{flex-basis:100%}#tool{gap:6px 8px;padding:8px 10px}#tool button{min-height:40px;padding:8px 11px;font-size:15px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+#setup{display:grid;gap:14px;margin-top:26px}#setup h2{margin-right:auto}#setup>.row{gap:8px}#list button{min-height:38px;padding:6px 11px;font-size:14px;border-style:dashed}
+span.size{display:inline-flex;align-items:center;gap:6px;font-size:15px;margin-right:12px}span.size output{min-width:3.6em}
+#beds{display:grid;gap:2px;margin-top:6px}#beds div{display:flex;gap:10px;font-weight:600}#beds b{min-width:2em;color:var(--hot)}#beds b.fine{color:#8fc3ae}
+#how ul{margin:0;padding-left:1.1em;display:grid;gap:8px;max-width:66ch}
 </style>
 </head>
 <body>
@@ -61,16 +65,21 @@ a{color:inherit}
     <div>
       <div id="stage"><canvas id="room" tabindex="0" role="application" aria-label="Your bedroom in 3D. Drag furniture to move it, or drag the background to look around. With the keyboard, press Tab for the list of furniture below."></canvas><canvas id="trace" aria-hidden="true"></canvas><div id="tell" role="status"></div>
       </div>
-      <div id="tool" hidden><b id="toolName"></b><label id="wBox">Width <input type="range" id="tw" step="0.05"><output id="twv"></output></label><label id="hBox">Height <input type="range" id="th" step="0.05"><output id="thv"></output></label><button id="turn">Turn</button><button id="strap"></button><button id="away">Remove</button></div>
+      <div id="tool" hidden><b id="toolName"></b><span class="size" id="wBox">Width <span class="step"><button id="twDown" aria-label="Width less">−</button><output id="twv"></output><button id="twUp" aria-label="Width more">+</button></span></span><span class="size" id="hBox">Height <span class="step"><button id="thDown" aria-label="Height less">−</button><output id="thv"></output><button id="thUp" aria-label="Height more">+</button></span></span><button id="turn">Turn</button><button id="strap"></button><button id="away">Remove</button></div>
       <div class="under"><button class="main" id="go" disabled>Shake it</button><button id="again" hidden>Watch again</button><button id="mute" aria-pressed="false">Sound on</button><button id="map" aria-pressed="false">Show where things land</button></div>
-      <h3 style="margin:20px 0 8px">Put your own things in</h3><div class="row" id="add"></div><p class="small" style="margin-top:8px">Drag anything to move it. Things turn to face the room when they reach a wall.</p>
+      <div id="setup"><div class="row"><h2>Make it your room</h2><button id="empty">Start with an empty room</button></div>
+        <div class="row"><span class="size">Back wall <span class="step"><button id="rwDown" aria-label="Back wall less">−</button><output id="rwv"></output><button id="rwUp" aria-label="Back wall more">+</button></span></span><span class="size">Side walls <span class="step"><button id="rdDown" aria-label="Side walls less">−</button><output id="rdv"></output><button id="rdUp" aria-label="Side walls more">+</button></span></span><button id="door">Move the door</button></div>
+        <div class="row" id="add"></div>
+        <p class="small">Drag things to move them. They turn to face the room when they reach a wall. Drag the background to look around.</p>
+        <div class="row" id="list" aria-label="In the room now"></div>
+        <div class="row"><button id="sample">Back to the example</button><button id="share">Copy a link to this room</button></div><p class="small" id="roomSay" role="status">Your room is kept in this browser and isn’t sent anywhere.</p></div>
     </div>
     <div class="side">
       <h1>What would land on you?</h1>
       <div class="row"><span>I sleep on floor</span><span class="step"><button id="fDown" aria-label="Lower floor">−</button><output id="fl"></output><button id="fUp" aria-label="Higher floor">+</button></span><span>of</span><span class="step"><button id="sDown" aria-label="Fewer floors">−</button><output id="st"></output><button id="sUp" aria-label="More floors">+</button></span></div>
-      <div id="score" role="status"></div>
+      <div><div id="score" role="status"></div><div id="beds"></div></div>
       <div id="grid"></div>
-      <div class="small key"><span><i style="background:var(--hot)"></i>someone in bed badly hit</span><span><i style="background:#5f8f7f"></i>not hit</span><span>Press a square to watch it.</span></div>
+      <div class="small key"><span><i style="background:var(--hot)"></i>someone badly hit</span><span><i style="background:#5f8f7f"></i>nobody</span><span>Press a square to watch it.</span></div>
     </div>
   </div>
 </div>
@@ -79,26 +88,21 @@ a{color:inherit}
   <h2 id="fixHead">What would help most</h2>
   <p class="small" id="fixSay" role="status" style="margin-top:10px"></p>
   <div id="fixes"></div>
-</div></section>
-
-<section class="wrap" id="setup" style="padding-block:clamp(28px,4vw,52px)">
-  <h2>Make it your room</h2>
-  <div class="two" style="margin-top:20px">
-    <div><h3>In it now</h3><div class="row" id="list"></div></div>
-    <div><h3>The room</h3><div class="size"><label>Wide<span><input type="range" id="rw" min="2" max="6" step="0.1" aria-label="Room width"> <output id="rwv"></output></span></label><label>Deep<span><input type="range" id="rd" min="2" max="6" step="0.1" aria-label="Room depth"> <output id="rdv"></output></span></label><label>Door<span><input type="range" id="rp" min="0" max="1" step="0.01" aria-label="Where the door is along the walls"></span></label></div>
-      <div class="row"><button id="empty">Clear the room</button><button id="sample">Back to the example</button><button id="share">Copy a link to this room</button></div><p class="small" id="roomSay" role="status">Your room is kept in this browser and isn’t sent anywhere.</p></div>
+  <div id="how" class="two" style="margin-top:36px">
+    <div><h3>How to hold furniture to a wall</h3><ul><li>Use two brackets or straps for each piece, near the top corners, screwed into the wooden studs or solid masonry. Plasterboard alone won’t hold.</li><li>New Zealand’s <a href="https://www.naturalhazards.govt.nz/be-prepared/tenants/secure-tall-and-heavy-furniture/">natural hazards agency</a> suggests 63 mm 12-gauge screws into the studs and 15 to 25 mm 8-gauge ones into the furniture.</li><li>Check for wires before you drill.</li></ul></div>
+    <div><h3>If you rent, or can’t drill</h3><ul><li>Ask first. Some places make landlords allow this.</li><li>In <a href="https://www.shouhiseikatu.metro.tokyo.lg.jp/anzen/test/documents/houkokusyo2.pdf">a Tokyo shake test</a>, sticky mats, wedges and ceiling poles all failed alone in very strong shaking. A wedge under the front edge with a pole to the ceiling at the top kept the cabinet standing.</li><li>Take loose, heavy things down from up high. Put beds, and cots above all, where nothing tall can reach them.</li></ul></div>
   </div>
-</section>
+</div></section>
 
 <section class="band"><div class="wrap" style="padding-block:clamp(28px,4vw,52px)">
   <h2>How far to trust this</h2>
   <div class="two" style="margin-top:20px">
     <div><h3>The shaking is real</h3><p>There are 13 recordings from four earthquakes, made by instruments bolted to the ground. Two of them struck at night: Darfield at 4:35 in the morning and Kaikōura just after midnight. Each is played from eight directions, because nobody knows which way the next one will come from. These are strong recordings from close by. Farther away, the same earthquakes did far less.</p>
       <h3>Upstairs is worked out</h3><p>Upper floors sway more than the ground. The page works out how much for an ordinary building that bends and gives way a little. Yours may move more or less.</p></div>
-    <div><h3>The falling is checked against physics</h3><p>Engineers have had an equation for when a standing block tips over since 1963. On twelve test blocks, furniture here tipped at the strength the equation gives, to within about 4%.</p><p>A Japanese team <a href="https://www.dpri.kyoto-u.ac.jp/nenpo/no50/ronbunB/a50b0p11.pdf">shook a loaded 180 cm shelf</a> standing against a wall. It fell at 0.77 g. The same shelf here falls at 0.6 to 0.7 g, so this page is a little pessimistic.</p>
+    <div><h3>The falling is checked against physics</h3><p>Engineers have had an equation for when a standing block tips over since 1963. On twelve test blocks, furniture here tipped at the strength the equation gives, to within about 4% for slow shaking. In quick shaking it needed up to 18% more, so small, sharp earthquakes may be a little worse than shown.</p><p>A Japanese team <a href="https://www.dpri.kyoto-u.ac.jp/nenpo/no50/ronbunB/a50b0p11.pdf">shook a loaded 180 cm shelf</a> standing against a wall. It fell at 0.77 g. The same shelf here falls at 0.6 to 0.7 g, so there it errs on the careful side.</p>
       <h3>What it leaves out</h3><p>It assumes the building stands, you stay in bed, and the furniture is as heavy as usual. It doesn’t know your walls, your screws, or how things break. Read the number as “this is likely to fall”, not as a forecast.</p></div>
-    <div><h3>What “badly hit” means</h3><p>A blow to the head at least as hard as a 2 kg weight dropped from 75 cm, twice that on the body, or something over 15 kg left lying on you. American rules for flying drones over people use the same limit, 15 joules.</p></div>
-    <div><h3>If it happens</h3><p>If you’re in bed, stay there and cover your head and neck with a pillow. That’s <a href="https://www.ready.gov/earthquakes">official advice</a>, and it only works if nothing heavy is standing over the bed.</p></div>
+    <div><h3>What “badly hit” means</h3><p>A blow to the head at least as hard as a 2 kg weight dropped from 75 cm, twice that on the body, or something over 15 kg left lying on you. For a small child it counts half as much as enough. That half is our judgement, not a measurement. American rules for flying drones over people use the same limit, 15 joules.</p></div>
+    <div><h3>If it happens</h3><p>If you’re in bed, stay there and cover your head and neck with a pillow. That’s <a href="https://www.ready.gov/earthquakes">official advice</a>, and it only works if nothing heavy is standing over the bed. You can’t get to a cot while the floor is moving, so what stands near it matters most of all.</p></div>
   </div>
   <p class="small" style="margin-top:28px">Recordings of Darfield, Christchurch and Kaikōura: GeoNet, New Zealand, CC BY 3.0 NZ. Recording of Ridgecrest: Southern California Earthquake Data Center, Caltech. Shortened and resampled here. Physics: Rapier, Apache 2.0. Drawing: three.js, MIT.</p>
 </div></section>

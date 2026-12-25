@@ -9,7 +9,8 @@ Most people never strap furniture to the wall, because nobody can picture it fal
 - A 3D room you furnish by dragging. It runs in the browser, and the room isn't sent anywhere.
 - **Shake it** plays one recording, with every piece of furniture simulated, and says what hit whom, when and how hard.
 - It then shakes the room 104 ways: 13 recordings from eight directions. Press any square to watch that one.
-- It tries straps, taking things down and moving the bed, shakes the room again with each, and ranks them.
+- It tries straps, taking things down and moving the bed, and shakes the room again with each. A change is only shown after all 104 shakes have been run with it, and only if it clearly helps.
+- Each bed is counted by itself, so a cot doesn't get lost in the total.
 - Upper floors move more. That part is worked out from a simple building model.
 
 ## Run it
@@ -24,7 +25,7 @@ python3 -m http.server   # then open the page
 
 | Check | Result |
 | --- | --- |
-| Twelve block and shaking combinations against Housner's 1963 rocking equation | tips within about 4% of the predicted strength |
+| Twelve block and shaking combinations against Housner's 1963 rocking equation | tips within about 4% of the predicted strength for slow shaking (0.75 to 1 Hz); at 2 Hz it needs 7 to 18% more |
 | A loaded 180 × 90 × 30 cm shelf against a wall, shaken at 1.5 Hz, [on a shake table in Kyoto](https://www.dpri.kyoto-u.ac.jp/nenpo/no50/ronbunB/a50b0p11.pdf) | fell at 0.77 g there, 0.6 to 0.7 g here |
 | Quick settings against ones twice as fine, 120 shakes each | same share of people hit, within a few in a hundred |
 
@@ -35,7 +36,7 @@ python3 -m http.server   # then open the page
 - A strap is taken to hold 1,000 newtons. Cheap ones, or screws in plasterboard, may not.
 - Books are simulated in rows but counted as landing one at a time.
 - These are strong recordings from close to each earthquake. The number is about those shakes, not about the odds of an earthquake.
-- "Badly hit" is a simple line, not a medical model: 15 joules to the head, 30 to the body, or something over 15 kg left on top of someone. The 15 joules comes from American rules for flying drones over people (14 CFR 107.110).
+- "Badly hit" is a simple line, not a medical model: 15 joules to the head, 30 to the body, or something over 15 kg left on top of someone. Half as much counts for a child's bed or a cot, which is a judgement, not a measurement. The 15 joules comes from American rules for flying drones over people (14 CFR 107.120).
 
 ## Files
 

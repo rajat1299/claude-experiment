@@ -21,7 +21,7 @@ function sound(r) {
 const pack = (r) => btoa(unescape(encodeURIComponent(JSON.stringify({ ...r, things: r.things.map(({ id, ...t }) => ({ ...t, x: +t.x.toFixed(3), z: +t.z.toFixed(3) })) })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unpack = (s) => { try { return sound(JSON.parse(decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/')))))); } catch { return null; } };
 const keep = { get: () => { try { return sound(JSON.parse(localStorage.getItem('nightstand'))); } catch { return null; } }, set: (r) => { try { localStorage.setItem('nightstand', JSON.stringify(r)); } catch { /* private window */ } } };
-let room = unpack((location.hash.match(/^#room=([\w-]+)/) || [])[1] || '') || keep.get() || structuredClone(EXAMPLE), nextId = 100, picked = null;
+let room = unpack((location.hash.match(/^#room=([\w-]+)/) || [])[1] || '') || keep.get() || structuredClone(EXAMPLE), nextId = 100, picked = null, cleared = null;
 
 const scene = makeScene($('room')), noise = makeSound();
 let quakes, team, outs = [], round = 0, film = null, playing = null, mapOn = false, lastK = 0;
@@ -47,7 +47,9 @@ function loop() {
 }
 
 // ---- playing a shake ----
-const BLOW = (e) => { const cm = Math.round(e / (2 * 9.8) * 10) * 10; return cm >= 300 ? `like a 10 kg weight dropped from ${(e / 98).toFixed(1)} m` : `like a 2 kg weight dropped from ${cm >= 100 ? (cm / 100).toFixed(1) + ' m' : cm + ' cm'}`; };
+const WHO = { double: 'someone in the double bed', single: 'whoever is in the single bed', child: 'the child in bed', cot: 'the baby in the cot' };
+const who = (p) => WHO[room.things.find((t) => t.id === p.bed)?.kind] || 'someone in bed';
+const BLOW = (e) => `as hard as a 2 kg weight dropped from ${e / 19.6 < 1 ? Math.round(e / 19.6 * 20) * 5 + ' cm' : (e / 19.6).toFixed(1) + ' m'}`;
 async function watch(k) {
   stop(); pick(null); lastK = k; const mine = ++round2; $('go').disabled = true; $('tell').textContent = 'Working out what falls…'; lit(k);
   const r = quakes.records[k >> 3];
@@ -70,14 +72,15 @@ function step(now) {
   paint(); if (p.t >= p.end) finish();
 }
 function verdict(f, w) {
-  const e = Math.max(w.head, w.body), where = w.head >= HURT ? 'on the head' : 'across the body', books = w.with === 'books';
-  return `${books ? 'A book from the ' + the(w.by) : cap('the ' + the(w.by))} hits the person in bed ${where} after ${w.when.toFixed(1)} seconds${e >= HURT ? ', ' + BLOW(e) : ''}.`;
+  const e = Math.max(w.head, w.body), k = w.small ? 0.5 : 1, t = room.things.find((o) => o.id === w.by), kg = t ? size(t).kg : 0, books = w.with === 'books';
+  if (e < HURT * k) return `${cap('the ' + the(w.by))} ends up lying on ${who(w)}.`;
+  return `${books ? 'A book from the ' + the(w.by) : cap('the ' + the(w.by))}${!books && kg >= 20 ? `, about ${Math.round(kg / 5) * 5} kg,` : ''} hits ${who(w)} ${w.head >= HURT * k ? 'on the head' : 'across the body'} after ${w.when.toFixed(1)} seconds${books || kg < 20 ? ', ' + BLOW(e) : ''}.`;
 }
 const cap = (s) => s[0].toUpperCase() + s.slice(1), list = (a) => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a.at(-1));
 function finish() {
-  const f = film, w = playing.worst, fell = [...new Set(f.fell.map((s) => (s.endsWith(':books') ? 'books' : 'the ' + the(s))))]; playing = null; noise.stop(); scene.still(); scene.night(0.25); drawTrace(); $('go').textContent = 'Shake it another way'; $('again').hidden = false;
-  const more = [f.people.some((p) => p.pinned) && 'Someone is left with something heavy on top of them.', f.blocked && 'The way to the door is blocked.', f.straps.some((s) => s.broke) && 'A strap tore out.'].filter(Boolean).join(' ');
-  $('tell').textContent = `${w ? verdict(f, w) : fell.length ? `Nobody is badly hit. ${cap(list(fell))} came down.` : 'Nothing falls. You sleep through the worst of it.'} ${more}`; paint();
+  const f = film, w = playing.worst, fell = [...new Set(f.fell.map((s) => (s.endsWith(':books') ? 'books' : 'the ' + the(s))))]; playing = null; noise.stop(); scene.still(); scene.night(0.25); drawTrace(); $('go').textContent = 'Next shake'; $('again').hidden = false;
+  const more = [f.people.some((p) => p.pinned && Math.max(p.head, p.body) >= HURT) && 'It stays on top of them.', f.blocked && 'The way out of the door is blocked.', f.straps.some((s) => s.broke) && 'A strap tore out.'].filter(Boolean).join(' ');
+  $('tell').textContent = `${w ? verdict(f, w) : fell.length ? `Nobody is badly hit. ${cap(list(fell))} came down.` : 'Nothing heavy falls.'} ${more}`; paint();
 }
 function stop() { if (playing) { playing = null; noise.stop(); scene.still(); drawTrace(); } round2++; $('go').textContent = 'Shake it'; }
 /** Back to how the room stands before anything happens. */
@@ -95,41 +98,43 @@ const ORDER = Array.from({ length: 104 }, (_, i) => (i % 13) * 8 + ((Math.floor(
 async function shakeAll() {
   const mine = ++round, group = 'g' + mine; team.drop('g' + (mine - 1)); outs = []; showMap(); keep.set(room); fixesWait();
   for (const b of $('grid').querySelectorAll('button')) b.className = b.classList.contains('on') ? 'on' : ''; tally();
-  const beds = room.things.some((t) => KINDS[t.kind].bed); if (!beds) { $('score').innerHTML = '<small>Put a bed in the room to see who gets hit.</small>'; return; }
+  const beds = room.things.some((t) => KINDS[t.kind].bed); if (!beds) { $('score').innerHTML = '<small>Put a bed in the room to see who gets hit.</small>'; $('beds').innerHTML = ''; return; }
   try {
     await Promise.all(ORDER.map((k) => team.ask(task(room, k), { group }).then((o) => { if (mine !== round) return; outs.push(o); $('grid').querySelector(`[data-k="${k}"]`).classList.add(isBad(o) ? 'bad' : 'ok'); tally(); if (mapOn && outs.length % 13 === 0 && !playing) showMap(); })));
     if (mine === round) { showMap(); await findFixes(mine, group); }
   } catch (e) { if (!(e instanceof Dropped) && mine === round) { console.error(e); $('score').innerHTML = '<small></small>'; $('score').firstChild.textContent = e.message; } }
 }
 function tally() {
-  const n = outs.filter(isBad).length, all = outs.length, doors = outs.filter((o) => o.blocked).length;
-  $('score').innerHTML = `${all < 8 ? '…' : all < 104 ? Math.round(n / all * 100) + '%' : `${n} in 104`}<small>${all < 104 ? `Shaking the room 104 ways: ${all} done.` : `shakes would leave someone in bed badly hit.${doors > 2 ? ` In ${doors}, the way to the door ends up blocked.` : ''}`}</small>`;
+  const n = outs.filter(isBad).length, all = outs.length, doors = outs.filter((o) => o.blocked).length, beds = room.things.filter((t) => KINDS[t.kind].bed);
+  $('score').innerHTML = `${all < 104 ? n : `${n} in 104`}<small>${all < 104 ? `bad shakes in the first ${all}. Working through 104…` : `shakes would badly hit someone.${doors > 2 ? ` In ${doors}, you couldn’t get out of the door.` : ''}`}</small>`;
+  $('beds').innerHTML = beds.length < 2 ? '' : beds.map((t) => { const m = outs.filter((o) => o.people.some((p) => p.bed === t.id && hurt(p))).length; return `<div><b class="${m ? '' : 'fine'}">${m}</b> ${KINDS[t.kind].name}</div>`; }).join('');
 }
 
 // ---- the change that helps ----
 const fixesWait = () => { $('fixes').innerHTML = ''; $('fixHead').textContent = 'What would help most'; $('fixSay').textContent = 'Once all 104 shakes are done, this tries changes one at a time and shakes the room again with each.'; };
+/** Loose things still standing up high. */
+const loose = () => { const l = [...new Set(room.things.filter((t) => ['suitcase', 'boxes'].includes(t.kind) && under(room, t) && size(under(room, t)).h > 1).map((t) => 'the ' + the(t.id)))]; return l.length ? ` It’s still worth taking ${list(l)} down.` : ''; };
 async function findFixes(mine, group) {
-  const bad = outs.filter(isBad).length; if (!bad) { $('fixHead').textContent = 'Leave it just like this'; $('fixSay').textContent = 'None of the 104 shakes badly hit anyone in bed.'; return; }
-  const s = sample(outs), tries = ideas(room, outs).map((c) => ({ c, room: apply(room, c), left: null }));
-  if (!tries.length) { $('fixSay').textContent = 'No strap or simple move would change this much. Try moving the heavy things away from the bed, or taking one out of the room.'; return; }
-  $('fixSay').textContent = `Trying ${tries.length} changes, one at a time…`; let done = 0;
+  const badK = outs.filter(isBad).map((o) => o.k), bad = badK.length; if (!bad) { $('fixHead').textContent = 'This room holds up well'; $('fixSay').textContent = `None of the 104 shakes badly hit anyone.${loose()}`; return; }
+  const s = sample(outs), tries = ideas(room, outs).map((c) => ({ c, room: apply(room, c) }));
+  if (!tries.length) { $('fixSay').textContent = `No strap or simple move would change this much. Try moving the heavy things away from the bed, or taking one out of the room.${loose()}`; return; }
+  let done = 0; const say = () => { $('fixSay').textContent = `Trying ${tries.length} changes, one at a time… ${done} done.`; }; say();
   const count = async (t, ks) => { let n = 0; await Promise.all(ks.map((k) => team.ask(task(t.room, k), { group }).then((o) => { n += isBad(o); }))); return n; };
-  await Promise.all(tries.map(async (t) => {
-    const [b, q] = await Promise.all([count(t, s.B), count(t, s.Q)]); if (mine !== round) return;
-    t.left = Math.round(s.nB * b / s.B.length + (s.Q.length ? s.nQ * q / s.Q.length : 0)); done++; $('fixSay').textContent = `Trying ${tries.length} changes, one at a time… ${done} done.`; drawFixes(tries.filter((x) => x.left !== null), bad);
-  }));
+  // a quick look at each, then all 104 shakes for the ones that seem to help: nothing is suggested on a sample
+  await Promise.all(tries.map(async (t) => { const [b, q] = await Promise.all([count(t, s.B), count(t, s.Q)]); t.seen = b + q; t.guess = s.nB * b / s.B.length + (s.Q.length ? s.nQ * q / s.Q.length : 0); done++; if (mine === round) say(); }));
   if (mine !== round) return;
-  const good = tries.filter((t) => t.left <= bad * 0.9 - 1); drawFixes(good, bad);
-  $('fixHead').textContent = good.length ? (good[0].left <= bad * 0.5 ? cap(best(good).c.say) : 'What would help most') : 'No single change helps much';
-  $('fixSay').textContent = good.length ? `Now it’s ${bad} bad shakes out of 104. Each line shows about how many would be left with only that change.` : 'Every strap and move tried here left it about the same. The room may need something heavy taken out.';
+  const used = new Set([...s.B, ...s.Q]), rest = ORDER.filter((k) => !used.has(k)), hope = tries.filter((t) => t.guess <= bad * 0.9).sort((a, b) => a.guess - b.guess).filter((t, i, all) => all.findIndex((o) => o.c.say === t.c.say) === i).slice(0, 5), good = [];
+  for (const t of hope) { $('fixSay').textContent = `Shaking the room all 104 ways with the best ${hope.length === 1 ? 'one' : hope.length}…`; t.left = t.seen + await count(t, rest); if (mine !== round) return; if (bad - t.left >= Math.max(bad * 0.1, Math.min(10, bad * 0.6))) { good.push(t); drawFixes(good, bad); } }
+  $('fixHead').textContent = good.length ? (best(good).left <= bad * 0.5 ? cap(best(good).c.say) : 'What would help most') : 'No single change helps much';
+  $('fixSay').textContent = good.length ? `Now ${bad} of the 104 shakes are bad. Each line shows how many would be left with only that change.${loose()}` : `Every strap and move tried here left it about the same. The room may need something heavy taken out.${loose()}`;
 }
 const best = (l) => [...l].sort((a, b) => a.left - b.left || !!a.c.ids - !!b.c.ids)[0];
 function drawFixes(l, bad) {
   const box = $('fixes'); box.textContent = '';
   for (const t of [...l].sort((a, b) => a.left - b.left)) {
     const d = document.createElement('div'); d.className = 'fix'; d.innerHTML = '<h3></h3><div><div class="bar"><i></i></div><div class="small"></div></div><button>Do it</button>';
-    d.querySelector('h3').textContent = t.c.say; d.querySelector('i').style.width = t.left / bad * 100 + '%'; d.querySelector('.small').textContent = `about ${t.left} left, from ${bad}`;
-    d.querySelector('button').addEventListener('click', () => { room = { ...t.room, things: t.room.things.map((o) => ({ ...o })) }; changed(); $('stage').scrollIntoView({ block: 'center' }); }); box.append(d);
+    d.querySelector('h3').textContent = t.c.say; d.querySelector('i').style.width = t.left / bad * 100 + '%'; d.querySelector('.small').textContent = `${t.left} bad ${t.left === 1 ? 'shake' : 'shakes'} left, from ${bad}`;
+    d.querySelector('button').addEventListener('click', () => { room = { ...t.room, things: t.room.things.map((o) => ({ ...o })) }; changed(); $('stage').scrollIntoView({ block: 'start' }); }); box.append(d);
   }
 }
 
@@ -140,10 +145,10 @@ function pick(id) { picked = id; if (!playing) $('tell').textContent = ''; scene
 function panel() {
   const t = room.things.find((o) => o.id === picked), box = $('tool'); box.hidden = !t || !!playing;
   $('list').innerHTML = ''; for (const o of room.things) { const b = document.createElement('button'); b.textContent = KINDS[o.kind].name + (o.strap ? ', strapped' : ''); b.style.fontWeight = 500; if (o.id === picked) b.style.borderColor = 'var(--ink)'; b.addEventListener('click', () => { reset(); pick(o.id); $('stage').scrollIntoView({ block: 'nearest' }); }); $('list').append(b); }
-  for (const [id, v] of [['fl', room.floor ? room.floor + 1 : 'ground'], ['st', room.storeys], ['rwv', room.w.toFixed(1) + ' m'], ['rdv', room.d.toFixed(1) + ' m']]) $(id).textContent = v; $('rw').value = room.w; $('rd').value = room.d;
+  for (const [id, v] of [['fl', room.floor ? room.floor + 1 : 'ground'], ['st', room.storeys], ['rwv', room.w.toFixed(1) + ' m'], ['rdv', room.d.toFixed(1) + ' m']]) $(id).textContent = v; $('empty').textContent = room.things.length || !cleared ? 'Start with an empty room' : 'Put it all back';
   if (!t) return; const k = KINDS[t.kind], s = size(t); $('toolName').textContent = k.name;
   const sized = !k.bed && !k.onTop && !k.leans; $('wBox').hidden = !sized; $('hBox').hidden = !sized || !!k.wall;
-  if (sized) { for (const [q, key] of [['tw', 'w'], ['th', 'h']]) { $(q).min = (k[key] * 0.5).toFixed(2); $(q).max = Math.min(key === 'w' ? 9 : 2.35, k[key] * (key === 'w' ? 1.8 : 1.3)).toFixed(2); $(q).value = s[key]; $(q + 'v').textContent = Math.round(s[key] * 100) + ' cm'; } }
+  if (sized) { for (const [q, key] of [['tw', 'w'], ['th', 'h']]) { $(q + 'v').textContent = Math.round(s[key] * 100) + ' cm'; } }
   $('turn').hidden = !!k.wall; const can = t.kind === 'picture' ? ['Closed hooks', 'Open hook'] : t.kind === 'shelf' ? ['Add a lip', 'Take off the lip'] : k.bed || k.loose || k.open || t.kind === 'bedside' ? null : ['Strap to the wall', 'Take off the strap'];
   $('strap').hidden = !can; if (can) { $('strap').textContent = can[t.strap ? 1 : 0]; const far = !k.wall && !nearWall(room, t) && !t.strap; $('strap').disabled = far; $('strap').title = far ? 'Push it back against a wall first' : ''; }
 }
@@ -188,7 +193,11 @@ cv.addEventListener('keydown', (e) => {
 $('turn').addEventListener('click', () => { const t = room.things.find((o) => o.id === picked), was = { ...t }, on = riders(t); for (let i = 1; i < 4; i++) { t.turn = (was.turn + i) % 4; t.x = was.x; t.z = was.z; hold(t); if (free(t)) { for (const o of on) Object.assign(o, { x: t.x, z: t.z, turn: t.turn }); if (!nearWall(room, t)) delete t.strap; return changed(); } } Object.assign(t, was); $('tell').textContent = 'There’s no room to turn it here.'; });
 $('strap').addEventListener('click', () => { const t = room.things.find((o) => o.id === picked); t.strap ? delete t.strap : (t.strap = true); changed(); });
 $('away').addEventListener('click', () => { const t = room.things.find((o) => o.id === picked), on = riders(t); room.things = room.things.filter((o) => o !== t && !on.includes(o)); changed(); });
-for (const [q, key] of [['tw', 'w'], ['th', 'h']]) $(q).addEventListener('input', (e) => { const t = room.things.find((o) => o.id === picked), was = { ...t }; t[key] = +e.target.value; hold(t); if (!free(t)) { Object.assign(t, was); if (was[key] === undefined) delete t[key]; e.target.value = size(t)[key]; return; } changed(); });
+const NEAT = (v, by) => Math.round(v / by) * by;
+for (const [q, key] of [['tw', 'w'], ['th', 'h']]) for (const e of [-1, 1]) $(q + (e < 0 ? 'Down' : 'Up')).addEventListener('click', () => {
+  const t = room.things.find((o) => o.id === picked), k = KINDS[t.kind], was = { ...t }, v = Math.max(k[key] * 0.5, Math.min(key === 'w' ? k.w * 1.8 : Math.min(2.35, k.h * 1.3), NEAT(size(t)[key] + e * 0.05, 0.05))); t[key] = v; hold(t);
+  if (!free(t)) { for (const o of Object.keys(t)) delete t[o]; Object.assign(t, was); $('tell').textContent = 'There’s something in the way.'; return; } changed();
+});
 
 /** Find somewhere for a new thing: on top of something suitable, along a wall, or anywhere. */
 function place(kind) {
@@ -198,17 +207,18 @@ function place(kind) {
   return null;
 }
 $('add').innerHTML = Object.entries(KINDS).map(([k, v]) => `<button data-kind="${k}">${v.name}</button>`).join('');
-$('add').addEventListener('click', (e) => { const kind = e.target.dataset?.kind; if (!kind) return; reset(); if (room.things.length >= 24) return void ($('tell').textContent = 'That’s as much as this room can hold.'); const t = place(kind); if (!t) { $('stage').scrollIntoView({ block: 'center' }); $('tell').textContent = KINDS[kind].onTop ? `There’s nothing free to stand the ${KINDS[kind].name.toLowerCase()} on.` : 'There’s no free stretch of wall long enough for that. Move something first.'; return; } room.things.push(t); changed(); pick(t.id); $('stage').scrollIntoView({ block: 'center' }); });
+$('add').addEventListener('click', (e) => { const kind = e.target.dataset?.kind; if (!kind) return; reset(); if (room.things.length >= 24) return void ($('tell').textContent = 'That’s as much as this room can hold.'); const t = place(kind); if (!t) { $('tell').textContent = KINDS[kind].onTop ? `There’s nothing free to stand the ${KINDS[kind].name.toLowerCase()} on.` : 'There’s no free stretch of wall long enough for that. Move something first.'; return; } room.things.push(t); const open = !!picked; changed(); if (open) pick(t.id); else { scene.mark(t.id); paint(); } });
 
-function resize(key, v) { const was = structuredClone(room); room[key] = v; const L = room.door.wall % 2 ? room.d : room.w; room.door.at = Math.max(0.05, Math.min(room.door.at, L - 0.87)); for (const t of room.things) { const o = was.things.find((q) => q.id === t.id), p = footprint(t); if (key === 'w' && (t.turn === 3 || was.w - o.x < p.w / 2 + 0.1)) t.x = room.w - (was.w - o.x); if (key === 'd' && (t.turn === 2 || was.d - o.z < p.d / 2 + 0.1)) t.z = room.d - (was.d - o.z); } if (room.things.every(free)) return changed(); room = was; $('roomSay').textContent = 'The furniture needs that much space.'; panel(); }
-$('rw').addEventListener('input', (e) => resize('w', +e.target.value)); $('rd').addEventListener('input', (e) => resize('d', +e.target.value));
-$('rp').addEventListener('input', (e) => { const was = room.door, v = Math.min(3.999, e.target.value * 4), wall = Math.floor(v), L = wall % 2 ? room.d : room.w; room.door = { wall, at: 0.05 + (v - wall) * (L - 0.92) }; if (!room.things.every(free)) { room.door = was; return; } changed(); });
+function resize(key, v) { const was = structuredClone(room); room[key] = v; const L = room.door.wall % 2 ? room.d : room.w; room.door.at = Math.max(0.05, Math.min(room.door.at, L - 0.87)); for (const t of room.things) { const o = was.things.find((q) => q.id === t.id), p = footprint(t); if (key === 'w' && (t.turn === 3 || was.w - o.x < p.w / 2 + 0.1)) t.x = room.w - (was.w - o.x); if (key === 'd' && (t.turn === 2 || was.d - o.z < p.d / 2 + 0.1)) t.z = room.d - (was.d - o.z); } if (room.things.every(free)) return changed(); room = was; $('tell').textContent = 'The furniture needs that much space.'; panel(); }
+for (const [q, key] of [['rw', 'w'], ['rd', 'd']]) for (const e of [-1, 1]) $(q + (e < 0 ? 'Down' : 'Up')).addEventListener('click', () => resize(key, Math.max(2, Math.min(6, NEAT(room[key] + e * 0.1, 0.1)))));
+/** Send the door round the walls, a step at a time, to the next place where nothing is in its way. */
+$('door').addEventListener('click', () => { const was = room.door; for (let i = 1; i <= 60; i++) { const room2 = (w) => (w % 2 ? room.d : room.w) - 0.87; let at = was.at + i * 0.3, wall = was.wall; while (at > room2(wall)) { at -= Math.max(0.3, room2(wall)); wall = (wall + 1) % 4; } room.door = { wall, at: Math.max(0.05, at) }; if (room.things.every(free)) { changed(); scene.face(wall); $('tell').textContent = 'Press again to move it on.'; return; } } room.door = was; $('tell').textContent = 'There’s no other clear place for the door.'; });
 for (const [b, f] of [['fDown', () => room.floor--], ['fUp', () => room.floor++], ['sDown', () => room.storeys--], ['sUp', () => { room.storeys++; }]]) $(b).addEventListener('click', () => { f(); room.storeys = Math.max(1, Math.min(40, room.storeys)); room.floor = Math.max(0, Math.min(room.storeys - 1, room.floor)); changed(); });
-$('empty').addEventListener('click', () => { room.things = []; changed(); }); $('sample').addEventListener('click', () => { room = structuredClone(EXAMPLE); changed(); });
+$('empty').addEventListener('click', () => { if (!room.things.length && cleared) { room = cleared; cleared = null; } else { cleared = structuredClone(room); room.things = []; } changed(); }); $('sample').addEventListener('click', () => { room = structuredClone(EXAMPLE); changed(); });
 $('share').addEventListener('click', async () => { const url = location.href.replace(/#.*/, '') + '#room=' + pack(room); try { await navigator.clipboard.writeText(url); $('roomSay').textContent = 'Copied. Whoever opens it sees this room.'; } catch { $('roomSay').textContent = url; } });
 $('map').addEventListener('click', () => { mapOn = !mapOn; $('map').ariaPressed = mapOn; $('map').textContent = mapOn ? 'Hide where things land' : 'Show where things land'; if (mapOn) reset(); showMap(); });
 $('mute').addEventListener('click', () => { const on = noise.toggle(); $('mute').textContent = on ? 'Sound on' : 'Sound off'; $('mute').ariaPressed = !on; });
-let turnNext = 0; $('go').addEventListener('click', () => { if (playing) { reset(); return; } if ($('go').textContent.includes('another')) turnNext = (turnNext + 1) % 104; watch(ORDER[turnNext]); });
+let turnNext = 0; $('go').addEventListener('click', () => { if (playing) { reset(); return; } if ($('go').textContent.includes('Next')) turnNext = (turnNext + 1) % 104; watch(ORDER[turnNext]); });
 $('again').addEventListener('click', () => watch(lastK));
 
 (async () => {

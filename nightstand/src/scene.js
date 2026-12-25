@@ -62,7 +62,7 @@ export function makeScene(canvas) {
     const { w, d, h = 2.5 } = room, T = 0.1, add = (g) => { house.add(g); walls.push(g); return g; };
     const base = add(new THREE.Group()), f = boards.clone(); f.repeat.set(w / 1.1, d / 1.1); f.needsUpdate = true;
     const floor = mesh(base, w + 2 * T, 0.12, d + 2 * T, w / 2, -0.06, d / 2, new THREE.MeshStandardMaterial({ map: f, roughness: 0.7 }), 0); floor.castShadow = false;
-    heat = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshBasicMaterial({ map: heatTex, transparent: true, depthWrite: false, toneMapped: false })); heat.rotation.x = -Math.PI / 2; heat.position.set(w / 2, 0.006, d / 2); heat.visible = false; base.add(heat);
+    heat = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshBasicMaterial({ map: heatTex, transparent: true, depthWrite: false, depthTest: false, toneMapped: false, opacity: 0.8 })); heat.renderOrder = 5; heat.rotation.x = -Math.PI / 2; heat.position.set(w / 2, 0.006, d / 2); heat.visible = false; base.add(heat);
     const paint = mat('#e9c7b4', { roughness: 0.95 }), skirt = mat('#fbf3e4'), [x0, z0, x1, z1] = doorway(room), dw = room.door.wall;
     for (let i = 0; i < 4; i++) {
       const g = add(new THREE.Group()), L = i % 2 ? d : w; g.userData.wall = i;
@@ -115,10 +115,12 @@ export function makeScene(canvas) {
   /** Paint how often something heavy came down on each patch of floor. share: 0..1 for each cell. */
   function paintHeat(share, nx, nz) {
     if (!share) { if (heat) heat.visible = false; return; }
-    heatCanvas.width = nx; heatCanvas.height = nz; const g = heatCanvas.getContext('2d'), im = g.createImageData(nx, nz);
-    for (let i = 0; i < nx * nz; i++) { const v = Math.min(1, share[i]); im.data.set([255, Math.round(120 - 95 * v), Math.round(70 - 50 * v), v < 0.02 ? 0 : Math.round(70 + 180 * Math.min(1, v * 1.4))], i * 4); }
+    heatCanvas.width = nx; heatCanvas.height = nz; const g = heatCanvas.getContext('2d'), im = g.createImageData(nx, nz), top = Math.max(0.05, ...share);
+    for (let i = 0; i < nx * nz; i++) { const v = share[i] / top; im.data.set([255, Math.round(120 - 95 * v), Math.round(70 - 50 * v), v < 0.02 ? 0 : Math.round(70 + 180 * Math.min(1, v * 1.4))], i * 4); }
     g.putImageData(im, 0, 0); heatTex.dispose(); heatTex.needsUpdate = true; heat.visible = true;
   }
+  /** Turn to look at a wall from inside. */
+  const face = (i) => { view.yaw = [-0.62, 0.95, 2.52, -2.19][i] + (i === 3 ? 1.24 : 0); };
   /** Show frame f (may fall between two) of a film. */
   function frame(film, f, off) {
     const i = Math.max(0, Math.min(film.frames.length - 1, Math.floor(f))), j = Math.min(film.frames.length - 1, i + 1), u = Math.max(0, Math.min(1, f - i)), A = film.frames[i], B = film.frames[j], q = new THREE.Quaternion(), r = new THREE.Quaternion();
@@ -127,5 +129,5 @@ export function makeScene(canvas) {
   }
   const still = () => { house.position.set(0, 0, 0); };
   const night = (k) => { sky.intensity = 1.15 - 0.5 * k; moon.intensity = 2.2 - 0.9 * k; moon.color.set('#fff3e0').lerp(new THREE.Color('#a9c4ff'), k); sky.color.set('#dfe9ff').lerp(new THREE.Color('#8fa8e8'), k); };
-  return { furnish, draw, resize, view, pick, onLevel, onWall, mark, paintHeat, frame, still, night, project: (x, y, z) => { const p = new THREE.Vector3(x, y, z).project(cam); return [(p.x + 1) / 2 * canvas.clientWidth, (1 - p.y) / 2 * canvas.clientHeight]; } };
+  return { face, furnish, draw, resize, view, pick, onLevel, onWall, mark, paintHeat, frame, still, night, project: (x, y, z) => { const p = new THREE.Vector3(x, y, z).project(cam); return [(p.x + 1) / 2 * canvas.clientWidth, (1 - p.y) / 2 * canvas.clientHeight]; } };
 }
