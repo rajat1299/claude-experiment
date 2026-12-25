@@ -44,7 +44,7 @@ export function makeScene(canvas) {
     for (const [i, who] of p.people.entries()) {
       const [x, y, z] = who.head, pil = mesh(g, 0.5 * Math.max(k, 0.6), 0.11 * Math.max(k, 0.6), 0.34 * Math.max(k, 0.6), x, s.h + 0.045, z - 0.02, mat('#fffaf0'), 0.05), n = (Number(String(t.id).replace(/\D/g, '')) || 0) + i; pil.position.y = s.h + 0.05 * k;
       const head = new THREE.Mesh(shape('head' + who.r, () => new THREE.SphereGeometry(who.r, 28, 20)), mat(skins[n % 3])); head.scale.set(0.86, 0.9, 1.08); head.position.set(x, y + 0.035 * k, z); head.castShadow = true; head.userData.who = i; g.add(head);
-      const hair = new THREE.Mesh(shape('hair' + who.r, () => new THREE.SphereGeometry(who.r * 1.08, 28, 20, 0, 6.29, 0, 1.75)), mat(hairs[n % 3])); hair.scale.set(0.9, 0.86, 1.1); hair.rotation.x = -1.35; hair.position.set(x, y + 0.03 * k, z - 0.018 * k); g.add(hair);
+      const hair = new THREE.Mesh(shape('hair' + who.r, () => new THREE.SphereGeometry(who.r * 1.08, 28, 20, 0, 6.29, 0, 1.75)), mat(hairs[n % 3])); hair.scale.set(0.9, 0.86, 1.1); hair.rotation.x = -1.35; hair.position.set(x, y + 0.03 * k, z - 0.018 * k); hair.userData.who = i; g.add(hair);
       const b = who.body; mesh(g, b.w * 1.06, b.h * 0.95, b.d, x, s.h + b.h * 0.45, b.z, mat(QUILTS[(t.id.length + String(t.id).charCodeAt(String(t.id).length - 1)) % 3]), 0.09);
     }
     const first = p.people[0]?.body || { d: s.d * 0.68, z: s.d * 0.13 }; const q = mat(QUILTS[(t.id.length + String(t.id).charCodeAt(String(t.id).length - 1)) % 3]);
@@ -53,7 +53,8 @@ export function makeScene(canvas) {
     for (const e of [-1, 1]) mesh(g, 0.02, s.h * 0.55, len, e * (s.w / 2 + 0.012), s.h * 0.75, zz, q, 0.01);
   }
 
-  let room, shellKey, plan = [], groups = [], walls = [], heat, strapsG = new THREE.Group();
+  const FOV = 30, NEAR = 0.1;
+  let lid, room, shellKey, plan = [], groups = [], walls = [], heat, strapsG = new THREE.Group();
   const heatCanvas = document.createElement('canvas'), heatTex = new THREE.CanvasTexture(heatCanvas); heatTex.colorSpace = THREE.SRGBColorSpace; heatTex.magFilter = THREE.LinearFilter;
   const boards = (() => { const c = document.createElement('canvas'); c.width = c.height = 1024; const g = c.getContext('2d'); for (let i = 0; i < 8; i++) { let y = -((i * 397) % 700); while (y < 1024) { const L = 420 + ((i * 131 + y * 7) % 260 + 260) % 260; g.fillStyle = ['#c8925a', '#bf8850', '#d09c65', '#c38d57'][Math.abs(i * 3 + Math.round(y / 100)) % 4]; g.fillRect(i * 128, y, 127, L - 1); g.fillStyle = 'rgba(70,35,12,.10)'; for (let k = 0; k < 7; k++) g.fillRect(i * 128 + 8 + k * 17, y, 1 + (k % 2), L); y += L; } g.fillStyle = 'rgba(60,30,10,.55)'; g.fillRect(i * 128 + 126, 0, 2, 1024); } const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t; })();
 
@@ -63,6 +64,7 @@ export function makeScene(canvas) {
     const base = add(new THREE.Group()), f = boards.clone(); f.repeat.set(w / 1.1, d / 1.1); f.needsUpdate = true;
     const floor = mesh(base, w + 2 * T, 0.12, d + 2 * T, w / 2, -0.06, d / 2, new THREE.MeshStandardMaterial({ map: f, roughness: 0.7 }), 0); floor.castShadow = false;
     heat = new THREE.Mesh(new THREE.PlaneGeometry(w, d), new THREE.MeshBasicMaterial({ map: heatTex, transparent: true, depthWrite: false, depthTest: false, toneMapped: false, opacity: 0.8 })); heat.renderOrder = 5; heat.rotation.x = -Math.PI / 2; heat.position.set(w / 2, 0.006, d / 2); heat.visible = false; base.add(heat);
+    lid = mesh(base, w + 0.2, 0.05, d + 0.2, w / 2, h + 0.025, d / 2, mat('#efe3d3', { roughness: 1, emissive: '#8d8078', emissiveIntensity: 0.55 }), 0); lid.castShadow = false; lid.visible = false; // a ceiling, only seen from bed
     const paint = mat('#e9c7b4', { roughness: 0.95 }), skirt = mat('#fbf3e4'), [x0, z0, x1, z1] = doorway(room), dw = room.door.wall;
     for (let i = 0; i < 4; i++) {
       const g = add(new THREE.Group()), L = i % 2 ? d : w; g.userData.wall = i;
@@ -85,10 +87,26 @@ export function makeScene(canvas) {
   }
 
   // ---- looking ----
+  /** Lying in bed: which bed, which sleeper, and where they look. */
+  let bed = null; const eye = { yaw: 0, pitch: 0.35 };
+  function lie(id, who = 0, at = []) {
+    for (const g of groups) g.traverse((o) => { if (o.userData.who !== undefined) o.visible = true; });
+    bed = null; const i = plan.findIndex((q) => q.thing === id && q.people); if (i < 0) return;
+    bed = { g: groups[i], head: plan[i].people[who].head, r: plan[i].people[who].r }; bed.g.traverse((o) => { if (o.userData.who === who) o.visible = false; });
+    eye.yaw = plan[i].yaw; eye.pitch = 0.2;
+    // look at each candidate in turn, and take the first that isn't behind the pillow
+    bed.g.updateWorldMatrix(true, false); const p = bed.g.localToWorld(new THREE.Vector3(...bed.head)), ahead = (g) => (g.position.x - p.x) * Math.sin(eye.yaw) + (g.position.z - p.z) * Math.cos(eye.yaw) > 0;
+    const to = at.map((q) => groups[plan.findIndex((o) => o.thing === q)]).find((g) => g && ahead(g)); if (!to) return;
+    const t = new THREE.Box3().setFromObject(to), c = t.getCenter(new THREE.Vector3()); eye.yaw = Math.atan2(c.x - p.x, c.z - p.z); eye.pitch = Math.max(0.1, Math.min(1.1, Math.atan2((c.y + t.max.y) / 2 - p.y, Math.hypot(c.x - p.x, c.z - p.z))));
+  }
   const view = { yaw: -0.62, pitch: 0.72, zoom: 1, top: 0 };
   function aim() {
     const W = canvas.clientWidth || 1, H = canvas.clientHeight || 1; if (canvas.width !== Math.round(W * gl.getPixelRatio()) || canvas.height !== Math.round(H * gl.getPixelRatio())) gl.setSize(W, H, false);
-    if (!room) return; cam.aspect = W / H;
+    if (!room) return; cam.aspect = W / H; if (lid) lid.visible = !!bed; cam.fov = bed ? (W < H * 1.1 ? 88 : 72) : FOV; cam.near = bed ? 0.03 : NEAR;
+    if (bed) {
+      bed.g.updateWorldMatrix(true, false); cam.position.copy(bed.g.localToWorld(new THREE.Vector3(bed.head[0], bed.head[1] + bed.r + 0.1, bed.head[2] + 0.02))).addScaledVector(house.position, -0.35);
+      cam.lookAt(cam.position.x + Math.sin(eye.yaw) * Math.cos(eye.pitch), cam.position.y + Math.sin(eye.pitch), cam.position.z + Math.cos(eye.yaw) * Math.cos(eye.pitch)); cam.updateProjectionMatrix(); for (const g of walls) g.visible = true; return;
+    }
     const c = new THREE.Vector3(room.w / 2, 0.75, room.d / 2), dir = new THREE.Vector3(Math.sin(view.yaw) * Math.cos(view.pitch), Math.sin(view.pitch), Math.cos(view.yaw) * Math.cos(view.pitch));
     // back off until every corner of the room is in frame
     const right = new THREE.Vector3(Math.cos(view.yaw), 0, -Math.sin(view.yaw)), up = new THREE.Vector3().crossVectors(dir, right), tv = Math.tan(cam.fov * Math.PI / 360), th = tv * cam.aspect; let far = 0; const p = new THREE.Vector3();
@@ -129,5 +147,5 @@ export function makeScene(canvas) {
   }
   const still = () => { house.position.set(0, 0, 0); };
   const night = (k) => { sky.intensity = 1.15 - 0.5 * k; moon.intensity = 2.2 - 0.9 * k; moon.color.set('#fff3e0').lerp(new THREE.Color('#a9c4ff'), k); sky.color.set('#dfe9ff').lerp(new THREE.Color('#8fa8e8'), k); };
-  return { face, furnish, draw, resize, view, pick, onLevel, onWall, mark, paintHeat, frame, still, night, project: (x, y, z) => { const p = new THREE.Vector3(x, y, z).project(cam); return [(p.x + 1) / 2 * canvas.clientWidth, (1 - p.y) / 2 * canvas.clientHeight]; } };
+  return { face, lie, eye, furnish, draw, resize, view, pick, onLevel, onWall, mark, paintHeat, frame, still, night, project: (x, y, z) => { const p = new THREE.Vector3(x, y, z).project(cam); return [(p.x + 1) / 2 * canvas.clientWidth, (1 - p.y) / 2 * canvas.clientHeight]; } };
 }

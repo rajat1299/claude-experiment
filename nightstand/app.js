@@ -30,7 +30,10 @@ const the = (id) => { const t = room.things.find((o) => o.id === id); return t ?
 
 // ---- drawing ----
 let dirty = true; const paint = () => { dirty = true; };
-function redraw(plan) { scene.furnish(room, plan); scene.mark(picked); showMap(); paint(); }
+/** In bed or looking in from outside. Only grown-ups' beds: nobody needs the view from a cot. */
+let pillow = false; const bedOf = (w) => room.things.find((t) => KINDS[t.kind].bed && !KINDS[t.kind].small && (!w || t.id === w.bed));
+function lie(w) { const b = pillow && ((w && bedOf(w)) || bedOf()); b ? scene.lie(b.id, w?.bed === b.id ? w.k : 0, playing ? [w?.by, ...room.things.filter((t) => { const s = size(t); return !s.bed && !s.wall && !s.onTop && s.h > 1.2; }).sort((x, y) => Math.hypot(x.x - b.x, x.z - b.z) - Math.hypot(y.x - b.x, y.z - b.z)).map((t) => t.id)] : []) : scene.lie(null); $('pillow').hidden = !bedOf(); $('pillow').textContent = pillow ? 'Back to the whole room' : 'Lie in the bed'; }
+function redraw(plan) { scene.furnish(room, plan); lie(playing?.worst); scene.mark(picked); showMap(); paint(); }
 function showMap() { const h = mapOn && outs.length ? heat(outs.filter(Boolean)) : null; h ? scene.paintHeat(h.share, h.nx, h.nz) : scene.paintHeat(null); paint(); }
 new ResizeObserver(() => { scene.resize(); drawTrace(); paint(); }).observe($('stage'));
 
@@ -59,7 +62,7 @@ async function watch(k) {
   redraw(film.plan); mapOn && scene.paintHeat(null); noise.start(film); $('again').hidden = true; $('go').textContent = 'Stop';
   const worst = film.people.filter(hurt).sort((a, b) => a.when - b.when)[0] || film.people.filter(touched).sort((a, b) => a.when - b.when)[0], n = film.trace.length / film.rate;
   playing = { t: -film.lead * 0.9, last: performance.now(), next: 0, worst, end: film.frames.length / film.fps - film.lead, said: `${r.name} ${r.year}, magnitude ${r.mag}, as recorded at ${r.place}.` };
-  $('tell').textContent = playing.said; $('stage').scrollIntoView({ block: 'nearest' });
+  lie(worst); $('stage').classList.remove('hit'); $('tell').textContent = playing.said; $('stage').scrollIntoView({ block: 'nearest' });
 }
 let round2 = 0;
 function step(now) {
@@ -69,7 +72,8 @@ function step(now) {
   const i = p.t * film.rate, at = (a) => (i < 0 || i >= a.length - 1 ? 0 : a[Math.floor(i)] + (a[Math.floor(i) + 1] - a[Math.floor(i)]) * (i % 1)), off = calm.matches ? null : film.path.map(at);
   scene.frame(film, (p.t + film.lead) * film.fps, off); scene.night(Math.min(1, (p.t + film.lead) * 3)); drawTrace(i); noise.now(p.t, i, slow);
   while (p.next < film.bangs.length && film.bangs[p.next].t <= p.t) noise.bang(film.bangs[p.next++]);
-  if (p.worst && !p.told && p.t >= p.worst.when) { p.told = true; $('tell').textContent = verdict(film, p.worst); }
+  if (p.worst && !p.told && p.t >= p.worst.when) { p.told = true; if (pillow && hurt(p.worst) && bedOf(p.worst)) $('stage').classList.add('hit'); $('tell').textContent = verdict(film, p.worst); }
+  if (pillow && p.told && hurt(p.worst) && p.t > p.worst.when + 1) { pillow = false; lie(); $('stage').classList.remove('hit'); } // step out of bed to see what happened
   paint(); if (p.t >= p.end) finish();
 }
 function verdict(f, w) {
@@ -80,11 +84,12 @@ function verdict(f, w) {
 }
 const cap = (s) => s[0].toUpperCase() + s.slice(1), list = (a) => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a.at(-1));
 function finish() {
+  $('stage').classList.remove('hit');
   const f = film, w = playing.worst, fell = [...new Set(f.fell.map((s) => (s.endsWith(':books') ? 'books' : 'the ' + the(s))))]; playing = null; noise.stop(); scene.still(); scene.night(0.25); drawTrace(); $('go').textContent = 'Next shake'; $('again').hidden = false;
   const more = [f.people.some((p) => p.pinned && Math.max(p.head, p.body) >= HURT) && 'It stays on top of them.', f.blocked && 'The way out of the door is blocked.', f.straps.some((s) => s.broke) && 'A strap tore out.'].filter(Boolean).join(' ');
   $('tell').textContent = `${w ? verdict(f, w) : fell.length ? `Nothing lands on anyone. ${cap(list(fell))} came down.` : 'Nothing heavy falls.'} ${more}`; paint();
 }
-function stop() { if (playing) { playing = null; noise.stop(); scene.still(); drawTrace(); } round2++; $('go').textContent = 'Shake it'; }
+function stop() { $('stage').classList.remove('hit'); if (playing) { playing = null; noise.stop(); scene.still(); drawTrace(); } round2++; $('go').textContent = 'Shake it'; }
 /** Back to how the room stands before anything happens. */
 function reset() { if (film || playing) { stop(); film = null; scene.night(0); $('tell').textContent = ''; $('again').hidden = true; lit(-1); redraw(); } }
 
@@ -183,13 +188,15 @@ const riders = (t) => (KINDS[t.kind].onTop || KINDS[t.kind].bed || KINDS[t.kind]
 
 let drag = null; const cv = $('room');
 cv.addEventListener('pointerdown', (e) => {
+  if (pillow) { drag = { eye: true, x: e.clientX, y: e.clientY, yaw: scene.eye.yaw, pitch: scene.eye.pitch }; return cv.setPointerCapture(e.pointerId); }
   if (playing) return; reset(); const hit = scene.pick(e), t = hit && room.things.find((o) => o.id === hit.id);
   if (t) { pick(t.id); drag = { t, y: hit.y, dx: t.x - hit.x, dz: t.z - hit.z, was: { ...t }, on: riders(t).map((o) => [o, o.x - t.x, o.z - t.z, o.turn - t.turn]), moved: false }; cv.style.cursor = 'grabbing'; } else { pick(null); drag = { look: true, x: e.clientX, y: e.clientY, yaw: scene.view.yaw, pitch: scene.view.pitch }; }
   if (t || e.pointerType === 'mouse') cv.setPointerCapture(e.pointerId);
 });
-cv.addEventListener('touchmove', (e) => { if (drag?.t) e.preventDefault(); }, { passive: false });
+cv.addEventListener('touchmove', (e) => { if (drag?.t || drag?.eye) e.preventDefault(); }, { passive: false });
 cv.addEventListener('pointermove', (e) => {
   if (!drag) { if (e.pointerType === 'mouse' && !playing) cv.style.cursor = scene.pick(e) ? 'move' : 'grab'; return; }
+  if (drag.eye) { scene.eye.yaw = drag.yaw + (e.clientX - drag.x) * 0.005; scene.eye.pitch = Math.max(-0.5, Math.min(1.5, drag.pitch + (e.clientY - drag.y) * 0.005)); return paint(); }
   if (drag.look) { scene.view.yaw = drag.yaw - (e.clientX - drag.x) * 0.006; scene.view.pitch = Math.max(0.25, Math.min(1.5, drag.pitch + (e.clientY - drag.y) * 0.005)); return paint(); }
   const t = drag.t, k = KINDS[t.kind];
   if (k.wall) { const w = scene.onWall(e); if (!w) return; const s = size(t), b = s.d / 2 + 0.001; t.turn = w.turn; if (w.turn % 2) { t.x = w.turn === 1 ? b : room.w - b; t.z = w.along; } else { t.z = w.turn === 0 ? b : room.d - b; t.x = w.along; } hold(t); }
@@ -237,6 +244,7 @@ $('map').addEventListener('click', () => { mapOn = !mapOn; $('map').ariaPressed 
 $('mute').addEventListener('click', () => { const on = noise.toggle(); $('mute').textContent = on ? 'Turn sound off' : 'Turn sound on'; });
 let turnNext = 0; $('go').addEventListener('click', () => { if (playing) { reset(); return; } if ($('go').textContent.includes('Next')) turnNext = (turnNext + 1) % 104; watch(ORDER[turnNext]); });
 $('again').addEventListener('click', () => watch(lastK));
+$('pillow').addEventListener('click', () => { pillow = !pillow; pick(null); if (!playing) reset(); lie(playing?.worst); if (!playing) $('tell').textContent = pillow ? 'This is what you see from bed. Drag to look around, then shake it. It can be hard to watch if you’ve been through one.' : ''; paint(); });
 
 // inside another page the address belongs to that page, so a copied link would go nowhere
 $('share').hidden = window !== window.top;
