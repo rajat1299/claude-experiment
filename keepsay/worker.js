@@ -27,10 +27,9 @@ async function load(name) {
     let res = await shelf?.match(url).catch(() => null);
     const fresh = !res;
     if (fresh) { res = await fetch(url); if (!res.ok) throw new Error('could not fetch ' + f); }
-    const copy = fresh && shelf ? res.clone() : null;
-    const r = res.body.getReader();
+    const r = res.body.getReader(), from = at;
     for (;;) { const { done, value } = await r.read(); if (done) break; out.set(value, at); at += value.length; say({ kind: 'fetch', name, at, total }); }
-    if (copy) shelf.put(url, copy).catch(() => {});
+    if (fresh) shelf?.put(url, new Response(out.slice(from, at))).catch((e) => console.warn('not kept for next time:', e.message));
   }
   if (at !== total) throw new Error('the voice model arrived incomplete');
   return out.buffer;

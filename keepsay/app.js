@@ -434,6 +434,14 @@ let found;
       say.textContent = !r.part ? 'Fill the frame with the print. If it’s big, move slowly across it.' : `${pct(r.part.share)} of the picture seen. ${r.ok ? 'You can listen now, or keep moving to bring back more detail.' : 'Keep moving across it.'}`;
     }
   });
+  if (!window.claude && 'serviceWorker' in navigator && /^http/.test(location.protocol)) { // on its own web address: an app that works offline and takes shared pictures
+    document.head.insertAdjacentHTML('beforeend', '<link rel="manifest" href="app.webmanifest"><link rel="apple-touch-icon" href="icon-192.png"><meta name="theme-color" content="#ffd51e">');
+    navigator.serviceWorker.register('sw.js').catch(console.error);
+    if (new URLSearchParams(location.search).has('shared')) caches.open('keepsay-shared').then(async (c) => {
+      const files = await Promise.all((await c.keys()).map(async (k) => { const b = await (await c.match(k)).blob(); await c.delete(k); return b; }));
+      history.replaceState(null, '', './#read'); $('read').scrollIntoView(); open(files);
+    });
+  }
   speaker(btn, say, async (note) => { const before = say.textContent; found.pcm ||= (await ask('speak', { codes: found.codes, layers: found.layers }, note)).pcm; say.textContent = before; return found.pcm; });
 
   // a ready-made bad photo, so there is something to try without a printer
