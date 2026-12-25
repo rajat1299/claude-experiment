@@ -216,3 +216,14 @@ test('who wrote something wrong and then told others is asked about that, and it
   await repair(again, { back: 1 });
   assert.equal((await again.held()).length, 0);
 });
+
+test('rows of one INSERT are corrected by column and row, or all at once; two single rows with different ids are two things', async () => {
+  const rc = await make('CREATE TABLE stay(singer_id INT, night TEXT, PRIMARY KEY(singer_id, night))'), beds = await rc.session({ actor: 'Beds' });
+  await beds.do("INSERT INTO stay(singer_id,night) VALUES (1,'fri'),(2,lower('FRI')),(3,?)", ['fri']);
+  assert.deepEqual(await rc.named(1), [{ name: 'singer_id#1', value: 1, row: 1 }, { name: 'singer_id#2', value: 2, row: 2 }, { name: 'singer_id#3', value: 3, row: 3 }, { name: 'night#1', value: 'fri', row: 1 }, { name: 'night#3', value: 'fri', row: 3 }, { name: "'FRI'", value: 'FRI' }]);
+  await assert.rejects(rc.correct(1, { night: 'sat' }), /in 2 places.*"night#\*" is all of them/);
+  assert.deepEqual(await rc.correct(1, { 'night#*': 'sat', 'singer_id#2': 9 }), { sql: "INSERT INTO stay(singer_id,night) VALUES (1,'sat'),(9,lower('FRI')),(3,?)", params: ['sat'] });
+  assert.deepEqual((await rc.correct(1, { 'fri#*': 'sat' })).params, ['sat']);
+  assert.deepEqual(contrast([{ id: 1, seats: 20 }], [{ id: 2, seats: 8 }]), ['no longer there: id: 1, seats: 20', 'now also there: id: 2, seats: 8']);
+  assert.deepEqual(contrast([{ id: 1, name: 'Early', seats: 20 }], [{ id: 1, name: 'Early', seats: 8 }]), ['id 1 (Early), seats: 20 → 8']);
+});

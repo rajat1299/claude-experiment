@@ -140,14 +140,17 @@ test('a hand edit on top of a value that changes is flagged, not lost', async ()
 });
 
 test('studio: works with the key, and only from this computer', async () => {
-  const f = existing(), rc = await open(f, { handlers: { set: (c, { price }) => c.exec("UPDATE product SET price=? WHERE id='mug'", [price]).then(() => null) } });
+  const f = existing();
+  new DatabaseSync(f).exec("ALTER TABLE product ADD COLUMN name TEXT; UPDATE product SET name='Grinder' WHERE id='grinder'; CREATE TABLE part(id INTEGER PRIMARY KEY, product_id TEXT, maker_id INT)");
+  const rc = await open(f, { handlers: { set: (c, { price }) => c.exec("UPDATE product SET price=? WHERE id='mug'", [price]).then(() => null) } });
   await rc.act('set', { price: 1 });
   const { url, server } = await studio(rc, { file: f, quiet: true }), at = new URL(url), key = at.hash.slice(1);
   const post = (name, body, headers = { 'x-retcon-key': key }) => fetch(`${at.origin}/api/${name}`, { method: 'POST', headers, body: JSON.stringify(body) });
   assert.equal((await post('overview', {}, {})).status, 403);
   assert.equal((await fetch(`${at.origin}/../package.json`)).status, 404);
   assert.equal((await fetch(at.origin)).status, 200);
-  assert.equal((await (await post('overview', {})).json()).size, 1);
+  const home = await (await post('overview', {})).json();
+  assert.deepEqual([home.size, home.names.refs, home.names.rows.product[0]], [1, { product_id: 'product' }, { key: 'grinder', name: 'Grinder', text: 'Grinder, 389, 10' }]);
   assert.equal((await (await post('plan', { change: { remove: [1] } })).json()).rows[0].after.price, 14);
   assert.equal((await post('plan', { change: { remove: [99] } })).status, 400);
   await post('plan', { change: { remove: [1] } });

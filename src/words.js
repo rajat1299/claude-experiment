@@ -5,7 +5,7 @@ import { json } from './codec.js';
 export const clip = (s, n = 100) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const values = (v) => clip(typeof v === 'string' ? v : json(v), 90);
 /** One value and what became of it. Of two long texts, the part that differs. */
-const change = (a, b) => {
+export const change = (a, b) => {
   if (typeof a !== 'string' || typeof b !== 'string' || Math.max(a.length, b.length) <= 90) return `${values(a ?? 'empty')} → ${values(b ?? 'empty')}`;
   let i = 0, n = 0;
   while (i < a.length && a[i] === b[i]) i++;
@@ -38,9 +38,11 @@ export function spoken({ sql, params, steps } = {}) {
 export function sentence(a) {
   const i = a.input ?? {};
   // What somebody said about it then need not be true of what it was changed into.
-  if (a.note && !(a.amended && a.name[0] === '@')) return clip(a.note);
+  // "Tell host who is coming", five times, says little without the host.
+  const to = a.name === '@effect' && typeof i.payload?.to === 'string' && !a.note?.includes(i.payload.to) ? ` (to ${clip(i.payload.to, 40)})` : '';
+  if (a.note && !(a.amended && a.name[0] === '@')) return clip(a.note) + to;
   if (a.name === '@look' || a.name === '@do' || a.name === '@tx') return clip(spoken(i), 160);
-  if (a.name === '@effect') return clip(`${i.kind}: ${json(i.payload)}`);
+  if (a.name === '@effect') { const p = i.payload, about = p?.subject ?? p?.text ?? p?.body; return clip(typeof p?.to === 'string' && typeof about === 'string' ? `${i.kind} to ${p.to}: ${about}` : `${i.kind}: ${json(p)}`); }
   if (a.name === '@outside') return a.changes?.length ? clip(`Changed outside Retcon: ${a.changes.map(([t, k]) => `${t} ${k}`).join(', ')}`) : 'Changed outside Retcon';
   return clip(`${a.name}${a.input == null ? '' : ' ' + json(a.input)}`);
 }
@@ -64,7 +66,8 @@ export function contrast(before, after, max = 4) {
   const rest = (t) => t.at(-1)?.['…'];
   if (rest(a) || rest(b)) { const d = contrast({ rows: a.filter((r) => !r['…']) }, { rows: b.filter((r) => !r['…']) }, max); return /^the same rows/.test(d[0]) ? [`one of the rows after the first ${Math.min(a.length, b.length) - 1} is different, or in another place`] : d; }
   const first = (r) => json(Object.values(r)[0]), unique = (t) => new Set(t.map(first)).size === t.length;
-  const keyed = unique(a) && unique(b) && a.length + b.length > 2, id = (r, i) => (keyed ? first(r) : i);
+  // Two single rows with different ids are two things, not one that changed.
+  const keyed = unique(a) && unique(b) && (a.length + b.length > 2 || (a.length + b.length === 2 && [a, b].every((t) => t.length === 1 && /(^|_)id$/i.test(Object.keys(t[0])[0])))), id = (r, i) => (keyed ? first(r) : i);
   if (!keyed) { // what is in both answers is no news, wherever it stands
     const left = (x, y) => { const n = new Map(); for (const r of y) n.set(json(r), (n.get(json(r)) ?? 0) + 1); return x.filter((r) => { const k = json(r), c = n.get(k) ?? 0; n.set(k, c - 1); return c < 1; }); };
     [a, b] = [left(a, b), left(b, a)];

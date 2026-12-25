@@ -23,6 +23,7 @@ Start
 Look
   retcon log app.db [--actor A] [--find Merlin] [--since 2026-12-24] [--limit 30]
   retcon show app.db 42                  what one action was given, saw, changed and sent, and earlier versions of it
+  retcon tables app.db                   the tables and their columns
   retcon why app.db orders 17            every action that shaped one row (two-part key: orders 17 3)
   retcon status app.db                   what is left to do
 

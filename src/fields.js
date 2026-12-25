@@ -44,29 +44,30 @@ function slot(input, w) {
  */
 function inStatement(input, cols) {
   const found = new Map(), out = [];
-  const add = (name, w, kind) => {
+  const add = (name, w, kind, row) => {
     if (!name || !w.length || (kind === 'set' && w[0].low === 'excluded')) return;
     const s = slot(input, w), list = found.get(name) ?? found.set(name, []).get(name);
     // Comparing two columns gives nobody a value.
     if (!s && kind === 'where' && !w.some((x) => /^(e?'|[\d?$])/i.test(x.t))) return;
-    if (s?.no == null || !list.some((x) => x.no === s.no && x.kind === kind)) list.push({ kind, ...s });
+    if (s?.no == null || !list.some((x) => x.no === s.no && x.kind === kind)) list.push({ kind, row, ...s });
   };
   // A plain ? is the one after the highest so far.
   let top = -1;
   const w = words(input.sql).map((x, i, all) => (x.t !== '?' ? x : { ...x, q: top = all[i + 1]?.at === x.end && /^\d+$/.test(all[i + 1].t) ? Math.max(top, all[i + 1].t - 1) : top + 1, own: all[i + 1]?.at === x.end && /^\d+$/.test(all[i + 1].t) ? all[i + 1].t - 1 : undefined }));
   for (const x of w) if (x.own !== undefined) x.q = x.own;
   const one = insertParts(input.sql, input.params);
-  if (one?.kind === 'values' && one.count() === 1) {
+  if (one?.kind === 'values') {
     const names = one.cols ?? cols?.(one.table, true) ?? [], at = input.sql.length - one.tail.length;
     // The same words again, but with their places in the whole statement.
-    let depth = 0, i = 0, part = [];
+    const many = one.count() > 1;
+    let depth = 0, i = 0, row = 1, part = [];
     for (const x of w.filter((y) => y.at > one.at)) {
       if (x.at >= at) break;
       if (x.t === '(' && !depth++) continue;
-      if (x.t === ')' && !--depth) break;
-      if (x.t === ',' && depth === 1) { add(names[i++], part, 'set'); part = []; } else part.push(x);
+      const end = x.t === ')' && !--depth;
+      if (end || (x.t === ',' && depth === 1)) { add(names[i++], part, 'set', many ? row : undefined); part = []; } else if (depth) part.push(x);
+      if (end) { i = 0; row++; }
     }
-    add(names[i], part, 'set');
   }
   // col = value, in SET and in WHERE.
   let kind = 'where';
@@ -85,7 +86,7 @@ function inStatement(input, cols) {
   }
   for (const [name, all] of found) {
     const set = all.filter((x) => x.kind === 'set'), mine = set.length ? set : all;
-    if (mine.length === 1) { if (mine[0].set) out.push({ name, ...mine[0] }); } else for (const [n, x] of mine.entries()) if (x.set) out.push({ name: `${name}#${n + 1}`, ...x });
+    if (mine.length === 1) { if (mine[0].set) out.push({ name, ...mine[0] }); } else for (const [n, x] of mine.entries()) if (x.set) out.push({ name: `${name}#${x.row ?? n + 1}`, ...x });
   }
   // A parameter without a column's name, as in n = n - $1, goes by its own.
   if (Array.isArray(input.params)) for (const [i, x] of w.entries()) {
@@ -134,7 +135,7 @@ export function fields(name, input, cols) {
 function byValue(has, k, { id }, step) {
   if (!step || has.some((x) => bareName(x.name) === k)) return undefined;
   const all = has.filter((x) => x.value != null && String(x.value) === k);
-  if (all.length > 1) throw new Error(`"${k}" is in ${all.length} places of action ${id}. Say which one: ${all.map((x) => `"${x.full ?? x.name}"`).join(', ')}.`);
+  if (all.length > 1) throw new Error(`"${k}" is in ${all.length} places of action ${id}. Say which one: ${all.slice(0, 12).map((x) => `"${x.full ?? x.name}"`).join(', ')}${all.length > 12 ? ', …' : ''}. "${k}#*" is all of them.`);
   return all[0];
 }
 
@@ -176,6 +177,13 @@ export function corrected(action, say, cols) {
   }
   const has = fields(name, input, cols), now = { ...input }, to = new Map();
   for (const [k, v] of Object.entries(say)) {
+    // night#* is every night in it, and 2027-06-11#* is every place with that value.
+    if (step && k.endsWith('#*')) {
+      const n = k.slice(0, -2), every = has.filter((x) => bareName(x.name) === n), all = every.length ? every : has.filter((x) => x.value != null && String(x.value) === n);
+      if (!all.length) throw new Error(`Action ${id} was not given "${n}".`);
+      for (const f of all) to.set(f, v);
+      continue;
+    }
     const f = has.find((x) => x.name === k || x.full === k) ?? has.find((x) => x.name.toLowerCase() === k.toLowerCase()) ?? byValue(has, k, action, step);
     if (!f && !step) {
       // Nobody should read "Done" after a slip of the pen. Something really new can be added along with everything else.
@@ -186,7 +194,7 @@ export function corrected(action, say, cols) {
     const many = f ? [] : has.filter((x) => bareName(x.name) === k);
     const text = f || many.length ? null : byWords(has, k, v, action, step);
     if (text) { to.set(text, String(to.get(text) ?? text.value).replaceAll(k, () => v)); continue; }
-    if (many.length) throw new Error(`"${k}" is in ${many.length} places of action ${id}. Say which one: ${many.map((x) => `"${x.name}" (now ${json(x.value)})`).join(', ')}.`);
+    if (many.length) throw new Error(`"${k}" is in ${many.length} places of action ${id}. Say which one: ${many.slice(0, 12).map((x) => `"${x.name}" (now ${json(x.value)})`).join(', ')}${many.length > 12 ? ', …' : ''}. "${k}#*" is all of them.`);
     if (!f) throw new Error(`Action ${id} was not given "${k}". ${has.length ? `It was given ${list([...has.filter((x) => !x.nameless), ...has.filter((x) => x.nameless)].slice(0, 30).map((x) => x.name))}.` : 'None of its values has a name.'}${step && name !== '@effect' ? ` To change the statement itself, give ${name === '@tx' ? '{"3.sql": "…", "3.params": […]} for the third one, for example' : '{"sql": "…", "params": […]}'}.` : ''}`);
     to.set(f, v);
   }

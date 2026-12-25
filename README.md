@@ -69,6 +69,8 @@ Any agent that speaks MCP gets tools to look, change and send, and does not need
 { "command": "node", "args": ["retcon/src/cli.js", "mcp", "app.db", "--as", "Dispatcher"] }
 ```
 
+The tools are `tables`, `look`, `change`, `send`, `history`, `show` and `what_if` for the work, and `open_questions`, `decide` and `letters` for afterwards. An agent sees and answers only the questions that are its own, one at a time, and `repair` is only there with `--allow-repair`. A missing value, a name that is not there or an answer of a hundred thousand characters is a plain message and not a surprise.
+
 Agents that work from a shell can use `look`, `do` and `send` (see `retcon --help`).
 
 ### Programs that know nothing about it
@@ -101,7 +103,7 @@ retcon amend app.db 2 '{"species": "merlin"}' --apply --reason "it was a merlin"
 retcon status app.db                                               # what is left to do
 ```
 
-Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A name that stands in more than one place gets a number (`id#2`), and Retcon says which is which. If you do not know what a value is called, what it says now does as well: `'{"soy": "sesame"}'`. That also works for a few words in the middle of a longer text. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
+Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A name that stands in more than one place gets a number (`id#2`), and Retcon says which is which. In an `INSERT` of many rows the number is the row, and `night#*` is all of them. If you do not know what a value is called, what it says now does as well: `'{"soy": "sesame"}'`. That also works for a few words in the middle of a longer text. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
 
 **Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers, and they count at once (`back` undoes them). Start with the oldest: a different answer there can bring back a later question that you had already answered. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON (`{"verdict": "keep"}`, `{"verdict": "drop"}` or `{"verdict": "replace", "input": {…}, "reason": "…"}`). `retcon questions app.db --ask …` does that for questions that are already waiting. With `--only-related` it is not asked about decisions that mention nothing that changed. In [the museum](examples/museum/README.md) that is 8 questions and not 29, but it relies on a guess: a decision can rest on something without mentioning it.
 
@@ -109,7 +111,9 @@ Values are corrected by name, whether they were a parameter, part of the stateme
 retcon amend app.db 2 '{"species": "merlin"}' --ask ./ask-my-model.sh --apply
 ```
 
-**Messages.** What agents `send` is written down first and goes out when you deliver it, so a repair can still correct what has not left yet. `retcon letters` lists what did leave and is wrong now. A message that a repair finds should have been sent long ago is on that list too, and not sent by itself: it is late, and may need other words.
+**In the browser.** `retcon studio app.db` shows the same history as a map with a line for each agent. Pick a stop to see what it saw and did, correct a value or take it out, look at what would follow, and make it real. Rows that point at another table are chosen by name, so it says "Ada" and not 1. Open questions, messages to put right and earlier repairs are on the same page. Only this computer can reach it.
+
+**Messages.** What agents `send` is written down first and goes out when you deliver it, so a repair can still correct what has not left yet. A message with an open question waits until that is answered. `retcon letters` lists what did leave and is wrong now. A message that a repair finds should have been sent long ago is on that list too, and not sent by itself: it is late, and may need other words.
 
 ```sh
 retcon deliver app.db email --with ./send-email.sh                 # one message on stdin each time

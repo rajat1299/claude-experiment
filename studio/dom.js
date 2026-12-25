@@ -24,6 +24,17 @@ export const say = (p) => (p && typeof p === 'object' && !Array.isArray(p) ? Obj
 export const show = (v) => (v == null ? '—' : v instanceof Uint8Array ? `${v.length} bytes` : typeof v === 'object' ? JSON.stringify(v) : String(v));
 export const pause = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
+/** What the ids of this database stand for: singer 1 is Ada. Filled in by the studio. */
+export const names = { refs: {}, rows: {}, keys: {} };
+const nameIn = (table, key) => names.rows[table]?.find((r) => String(r.key) === String(key))?.name;
+export const called = (col, v) => { const n = v == null ? null : nameIn(names.refs[col], v); return n ? `${show(v)} (${n})` : show(v); };
+export const rowName = (table, key) => {
+  if (names.keys[table] && String(key)[0] === '[') try { return JSON.parse(key).map((v, i) => called(names.keys[table][i], v)).join(', '); } catch { return key; }
+  const n = nameIn(table, key); return n ? `${key} (${n})` : key;
+};
+/** A message, one line for each part of it. */
+export const letter = (p) => el('dl', { class: 'letter' }, p && typeof p === 'object' && !Array.isArray(p) ? Object.entries(p).flatMap(([k, v]) => [el('dt', {}, k), el('dd', {}, typeof v === 'string' ? v : JSON.stringify(v))]) : el('dd', {}, String(p)));
+
 /** A small table from column names and rows. */
-export const grid = (cols, rows, max = 8) => el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, cols.map((c) => el('th', {}, c)))), el('tbody', {}, rows.slice(0, max).map((r) => el('tr', {}, r.map((v) => el('td', {}, v instanceof Node ? v : show(v))))))),
+export const grid = (cols, rows, max = 8) => el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, cols.map((c) => el('th', {}, c)))), el('tbody', {}, rows.slice(0, max).map((r) => el('tr', {}, r.map((v, i) => el('td', {}, v instanceof Node ? v : called(cols[i], v))))))),
   rows.length > max && el('p', { class: 'meta' }, `and ${rows.length - max} more`));

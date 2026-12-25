@@ -370,7 +370,7 @@ export class Retcon {
   async named(id) {
     const now = await this.action(id), cols = columnsOf(this.world);
     if (!now) return [];
-    return now.name === '@outside' ? outsideFields({ ...(await this.action(id, 0)), input: now.input }, cols) : fields(now.name, now.input, cols).map(({ name, value }) => ({ name, value }));
+    return now.name === '@outside' ? outsideFields({ ...(await this.action(id, 0)), input: now.input }, cols) : fields(now.name, now.input, cols).map(({ name, value, row }) => ({ name, value, ...(row && { row }) }));
   }
 
   /** The full new input for an action, from a few corrected values: `{ species: 'merlin' }`. See fields.js. */
