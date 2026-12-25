@@ -46,12 +46,34 @@ export class Retcon {
   /** Start watching. New tables and added columns carry on the same history. Any other schema change ends the stretch that can be repaired, because old rows no longer fit. */
   async install() {
     const { world } = this, shape = await world.shape(), was = JSON.parse(await this.meta('shape') ?? 'null');
-    if (!was || !(await this.grown(was, shape))) {
+    const grown = !!was && await this.grown(was, shape);
+    if (!grown) {
+      // Write down what others did up to now while it can still be read.
+      const had = Object.keys(was?.tables ?? {}).filter((n) => world.tables.has(n));
+      if (had.length && await world.capturing(had)) { await world.begin(); try { await this.claimOutside(); await world.commit(); } catch (e) { await world.rollback(); throw e; } }
       await this.cut();
     }
     await world.installCapture();
+    // A new partition is a new piece of a table that was there already. What is in it was put there from outside.
+    const pieces = grown ? [...world.tables.values()].filter((t) => t.part && !was.tables[t.name]) : [];
+    if (pieces.length) await this.arrived(pieces);
     await this.meta('shape', JSON.stringify(shape));
     await this.meta('installed', await world.fingerprint());
+  }
+
+  async arrived(tables) {
+    const { world } = this;
+    await world.begin();
+    try {
+      const net = await world.drain(true);
+      for (const t of tables) for (const img of await world.grab(t)) {
+        const key = world.keyOf(t, img), id = t.name + '\0' + key;
+        net.set(id, [t.name, key, null, img]);
+      }
+      for (const [id, [n, , before, after]] of net) if (tables.some((t) => t.name === n) && before && !after) net.delete(id);
+      if (net.size) await this.writeOutside(net);
+      await world.commit();
+    } catch (e) { await world.rollback(); throw e; }
   }
 
   /** What came before can still be read, but no longer repaired. */
@@ -138,7 +160,7 @@ export class Retcon {
     const fn = this.handlers[name];
     if (!fn) throw new Error(`No handler named "${name}".`);
     const clean = load(dump(input));
-    for (let tries = 0, asked = [], calm = new Set(); ; tries++) {
+    for (let tries = 0, asked = [], calm = new Set(), doomed = null; ; tries++) {
       try { await this.world.begin(tries > 2 ? calm : []); } catch (e) { await this.world.rollback().catch(() => {}); if (!e.again || tries > 40) throw e; continue; }
       if (await this.world.version() !== this.schemaVersion) { await this.world.rollback(); await this.look(); continue; }
       const { world } = this;
@@ -152,19 +174,24 @@ export class Retcon {
         await world.prepare(rec);
         let result = null, error = null;
         await world.step();
-        try { result = load(dump((await fn(rec.ctx, clean)) ?? null)); } catch (e) { error = e; }
-        if (rec.again) throw rec.again;
+        try { result = load(dump((await fn(rec.ctx, clean)) ?? null)); await world.settle(rec); if (doomed) throw doomed; } catch (e) { error = e; }
+        if (rec.again || error?.again) throw rec.again ?? error;
         if (error) { await world.undo(); rec.net.clear(); rec.effects = []; rec.pins = rec.pins.$now ? { $now: rec.pins.$now } : {}; } else await world.keep();
         await this.append({ id, rev: 0, pos: id, ts, actor, session, name, input: clean, code: codeOf(name, fn), state: error ? 'failed' : 'ok', error: error?.message ?? null, result, rec, note: note ?? rec.said });
         for (const e of rec.effects) await this.db('INSERT INTO _retcon_effects(id,action,kind,want) VALUES(?,?,?,?)', [e.id, id, e.kind, dump(e.payload)]);
-        await world.commit();
+        try { await world.commit(); } catch (e) {
+          // Some checks wait for the very end. An action that does not pass them failed like any other, and is written down as such.
+          if (e.again || error) throw e;
+          doomed = Object.assign(e, { late: true });
+          throw e;
+        }
         if (error) throw Object.assign(error, { action: id });
         this.last = id;
         return result;
       } catch (e) {
         if (e.action !== undefined) throw e;
         await world.rollback();
-        if (!e.again || tries > 40) throw e;
+        if ((!e.again && !e.late) || tries > 40) throw e;
         asked = rec?.ops ?? asked;
         for (const t of rec?.reads.names() ?? []) calm.add(t);
         await pause(tries);
@@ -186,7 +213,10 @@ export class Retcon {
   async claimOutside() {
     const tables = await this.world.unclaimed();
     if (!tables.length) return false;
-    await this.writeOutside(await this.world.drain(tables));
+    const moves = [], net = await this.world.drain(tables, new Map(), null, moves);
+    // Somebody gave a row another key. Remember which one it was.
+    for (const [t, from, to] of moves) { const a = net.get(t + '\0' + from), b = net.get(t + '\0' + to); if (a && !a[3] && b && !b[2] && b[3]) b[4] = from; }
+    await this.writeOutside(net);
     return true;
   }
   async writeOutside(net) {

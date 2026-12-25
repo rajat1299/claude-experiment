@@ -21,11 +21,14 @@ export async function openPg(url) {
     const r = await client.query({ text: sql, values: params?.map(given), rowMode: 'array', ...(params && { queryMode: 'extended' }) }).catch(lost);
     return { cols: r.fields.map((f) => f.name), rows: r.rows, n: r.rowCount };
   };
+  let aside = null;
   const raw = {
     path: url, World: PgWorld, dialect: 'postgres', all,
     /** Retcon's own statements are written once, with ? for values. */
     own(sql, params) { let i = 0; return all(sql.replaceAll('?', () => '$' + ++i), params); },
     exec: async (sql) => { await client.query(sql).catch(lost); },
+    /** Another connection that sees what everybody has committed so far. */
+    async side() { return (await (aside ??= openPg(url))); },
     /** A second connection looking at one frozen moment. Whatever is done there is rolled back, and rows are locked only while it runs. */
     async fork(calm = '') {
       const f = await openPg(url), end = f.close;
@@ -40,7 +43,7 @@ export async function openPg(url) {
       let open = true;
       return { ...raw, locks: true, close: async () => { if (open) { open = false; await raw.exec('ROLLBACK TO whole; RELEASE whole'); } } };
     },
-    close: () => client.end(),
+    close: async () => { if (aside) await (await aside).close(); await client.end(); },
   };
   return raw;
 }

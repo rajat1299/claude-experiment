@@ -222,7 +222,7 @@ export class World {
   }
 
   /** Collect and clear captured changes, reduced to one [table, key, before, after] per row. `inserted` keeps raw insert order. */
-  async drain(tables, net = new Map(), inserted = null) {
+  async drain(tables, net = new Map(), inserted = null, moves = null) {
     for (const name of tables) {
       const t = this.tables.get(name), shadow = '_retcon_c_' + name;
       if (!this.raw.all(`SELECT 1 FROM ${q(shadow)} LIMIT 1`).rows.length) continue;
@@ -242,13 +242,13 @@ export class World {
         if (x[1] === 'p') maybe.push(o);
         else if (x[1] === 'i') { go(n, null, n); inserted?.push([name, n]); } else if (x[1] === 'd') go(o, o, null);
         else if (this.keyOf(t, o) === this.keyOf(t, n)) go(o, o, n);
-        else { go(o, o, null); go(n, null, n); }
+        else { go(o, o, null); go(n, null, n); moves?.push([name, this.keyOf(t, o), this.keyOf(t, n)]); }
       }
       // A row that was in the way and is gone without a word was replaced by a program that does not tell triggers about that.
       const told = new Set();
       for (const o of maybe) {
         const it = dump(o), s = steps.get(name + '\0' + this.keyOf(t, o));
-        if (told.has(it) || s?.list.some(([from]) => from && dump(from) === it) || dump(await this.row(name, [...o, ...Array(t.cols.length - w).fill(null)]))?.startsWith(it.slice(0, -1))) continue;
+        if (told.has(it) || s?.list.some(([from]) => from && dump(from) === it) || dump(await this.row(name, [...o, ...Array(Math.max(0, t.cols.length - w)).fill(null)]))?.startsWith(it.slice(0, -1))) continue;
         told.add(it);
         go(o, o, null);
       }
@@ -422,6 +422,9 @@ export class World {
     for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)}`);
     for (const t of this.triggers) raw.exec(t.sql);
   }
+
+  /** Put these rows in place, all or none. */
+  async fits(list) { try { await this.force(list); return true; } catch { return false; } }
 
   async brokenLinks() { return this.raw.all('PRAGMA foreign_key_check').rows.map(([table, rowid, parent]) => ({ table, rowid, parent })); }
 

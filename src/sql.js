@@ -54,25 +54,25 @@ export function insertParts(sql, params = []) {
   for (depth = 0; k < w.length; k++) { if (w[k].t === '(') depth++; else if (w[k].t === ')') depth--; else if (!depth && (w[k].t === ';' || w[k].low === 'returning' || (w[k].low === 'on' && w[k + 1]?.low === 'conflict'))) break; }
   if (!w[from]) return null;
   const mine = w.slice(from, k), marks = w.slice(0, from).filter((x) => x.t === '?').length;
-  const auto = (n) => {
-    let q = marks - 1;
-    const empty = (x) => {
-      if (x.length === 1 && x[0].low === 'null') return true;
-      if (x.length === 1 && x[0].t === '?') return (Array.isArray(params) ? params[x[0].q] : undefined) == null;
-      return x.length === 2 && /^[:@$]$/.test(x[0].t) && !Array.isArray(params) && (params[x[1].t] ?? params[x[0].t + x[1].t]) == null;
-    };
-    const rows = [[[]]];
-    let d = 0;
+  /** The values of each VALUES row, or of the SELECT, as lists of words. */
+  const rows = () => {
+    let q = marks - 1, d = 0;
+    const out = [[[]]], values = mine[0].low === 'values';
     for (const x of mine.slice(1).map((y) => (y.t === '?' ? { ...y, q: ++q } : y))) {
-      const values = mine[0].low === 'values';
       if (values && !d && x.t === '(') { d++; continue; }
-      if (values && d === 1 && x.t === ')') { d--; rows.push([[]]); continue; }
+      if (values && d === 1 && x.t === ')') { d--; out.push([[]]); continue; }
       if (!values && !d && x.low === 'from') break;
       if (x.t === '(') d++; else if (x.t === ')') d--;
-      if (d === (values ? 1 : 0) && x.t === ',') rows.at(-1).push([]); else if (!values || d) rows.at(-1).at(-1).push(x);
+      if (d === (values ? 1 : 0) && x.t === ',') out.at(-1).push([]); else if (!values || d) out.at(-1).at(-1).push(x);
     }
-    if (mine[0].low === 'values') rows.pop();
-    return rows.map((r) => n < 0 || (r[n] && empty(r[n])));
+    if (values) out.pop();
+    return out;
   };
-  return { head, table, cols, body: sql.slice(w[from].at, k < w.length ? w[k].at : sql.length), kind: mine[0].low, picky: /^(on)$/.test(w[k]?.low ?? '') || /\bor\s+ignore\b/i.test(head), tail: k < w.length ? sql.slice(w[k].at) : '', auto };
+  const empty = (x) => {
+    if (x.length === 1 && x[0].low === 'null') return true;
+    if (x.length === 1 && x[0].t === '?') return (Array.isArray(params) ? params[x[0].q] : undefined) == null;
+    return x.length === 2 && /^[:@$]$/.test(x[0].t) && !Array.isArray(params) && (params[x[1].t] ?? params[x[0].t + x[1].t]) == null;
+  };
+  const auto = (n) => rows().map((r) => n < 0 || (r[n] && empty(r[n])));
+  return { head, table, cols, body: sql.slice(w[from].at, k < w.length ? w[k].at : sql.length), kind: mine[0].low, picky: /^(on)$/.test(w[k]?.low ?? '') || /\bor\s+ignore\b/i.test(head), tail: k < w.length ? sql.slice(w[k].at) : '', auto, width: () => rows()[0]?.length ?? 0 };
 }

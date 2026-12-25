@@ -43,6 +43,8 @@ export class Recorder {
 
   /** Statements run one at a time, in the order they were asked for, even if a handler does not wait for each. */
   attempt(op, run) {
+    // A Date means one moment, whatever the time zone of this machine is by the time it is replayed.
+    if (Array.isArray(op.p)) op.p = op.p.map((v) => (v instanceof Date ? v.toISOString() : v));
     const go = async () => {
       this.ops.push(op);
       let { sql } = op;
@@ -59,7 +61,7 @@ export class Recorder {
         this.reached = info.tables;
         this.guard?.(info);
         if (op.k === 'q' && info.writes.length) throw new Error('query() is for reading. Use exec() to change data.');
-        ({ r: op.r, net } = await run({ info, reach, sql }));
+        ({ r: op.r, net } = await run({ info, reach, sql, params: op.p }));
         return op.r;
       } catch (e) {
         op.e = e.message;
@@ -73,18 +75,19 @@ export class Recorder {
   }
 
   async query(sql, params = []) {
-    const r = await this.attempt({ k: 'q', sql, p: params }, async (how) => { const { cols, rows } = await this.world.read(how.sql, params, how); return { r: { c: cols, v: rows }, net: new Map() }; });
+    const r = await this.attempt({ k: 'q', sql, p: params }, async (how) => { const { cols, rows } = await this.world.read(how.sql, how.params, how); return { r: { c: cols, v: rows }, net: new Map() }; });
     return { cols: r.c, rows: r.v };
   }
 
+  add(net) { for (const [id, c] of net) { const prev = this.net.get(id); this.net.set(id, prev ? [c[0], c[1], prev[2], c[3]] : c); } }
+
   exec(sql, params = []) {
     return this.attempt({ k: 'x', sql, p: params }, async (how) => {
-      const add = (net) => { for (const [id, c] of net) { const prev = this.net.get(id); this.net.set(id, prev ? [c[0], c[1], prev[2], c[3]] : c); } };
       try {
-        const out = await this.world.run(how.sql, params, this, how);
-        add(out.net);
+        const out = await this.world.run(how.sql, how.params, this, how);
+        this.add(out.net);
         return out;
-      } catch (e) { if (e.net) add(e.net); throw e; }
+      } catch (e) { if (e.net) this.add(e.net); throw e; }
     });
   }
 

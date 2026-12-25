@@ -206,7 +206,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     .map((r) => ({ id: r[0], rev: r[1], pos: r[2], ts: r[3], actor: r[4], session: r[5], name: r[6], state: r[7], reads: load(r[8]) })).map((a) => ({ ...a, tables: a.reads.map((r) => r.t ?? r) }));
   for (const i of inserts) line.splice(line.findIndex((a) => a.pos > i.pos) < 0 ? line.length : line.findIndex((a) => a.pos > i.pos), 0, i);
   // Rows written down before a column was added are given that column, as the database did with the rows that were there.
-  const fit = (changes) => changes.map(([t, k, b, c]) => [t, k, rc.widen(t, b), rc.widen(t, c)]);
+  const fit = (changes) => changes.map(([t, k, b, c, ...more]) => [t, k, rc.widen(t, b), rc.widen(t, c), ...more]);
   const changesOf = async (a) => (a.inserted ? [] : fit(load((await db('SELECT changes FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev]))[0][0])));
   const full = async (a) => { const old = await row(a); return { ...old, changes: fit(old.changes) }; };
   const row = async (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, ['error', 'code', 'note'].includes(c) ? rows[0][i] : load(rows[0][i])])))(
@@ -275,21 +275,30 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     const out = [];
     // What that person did is what was written down first, not what an earlier repair could keep of it.
     const did = a.rev ? fit(load((await db('SELECT changes FROM _retcon_log WHERE id=? ORDER BY rev LIMIT 1', [a.id]))[0][0])) : old.changes;
-    for (const [table, key, before, after] of did) {
+    const from = new Map(did.filter((c) => c[4] != null).map((c) => [c[0] + '\0' + c[4], c])), was = new Map(did.map((c) => [c[0] + '\0' + c[1], c]));
+    for (const [table, key, before, after, old] of did) {
       const now = await world.row(table, before ?? after);
+      // The same row under a new key: carry over what the new history makes of the rest of it.
+      if (!after && from.has(table + '\0' + key)) { if (now) out.push([table, key, now, null]); else clash = 'The row that was edited no longer exists.'; continue; }
+      if (old != null && was.get(table + '\0' + old)?.[2]) {
+        const then = was.get(table + '\0' + old)[2], cur = await world.row(table, then);
+        if (cur) out.push([table, key, now, after.map((v, i) => (same(then[i], v) ? cur[i] : v))]);
+        continue;
+      }
       if (!after) { if (now) out.push([table, key, now, null]); continue; }
       if (!before) { if (now) clash = 'A row with this key exists now.'; out.push([table, key, now, after]); continue; }
       if (!now) { clash = 'The row that was edited no longer exists.'; continue; }
-      const { cols } = world.tables.get(table);
-      const merged = now.map((v, i) => { if (same(before[i], after[i])) return v; if (!same(now[i], before[i])) clash = `${table}.${cols[i]} was set by hand on top of a value that has since changed.`; return after[i]; });
+      const { cols, stored } = world.tables.get(table);
+      const merged = now.map((v, i) => { if (same(before[i], after[i]) || (stored && !stored.includes(cols[i]))) return v; if (!same(now[i], before[i])) clash = `${table}.${cols[i]} was set by hand on top of a value that has since changed.`; return after[i]; });
       out.push([table, key, now, merged]);
     }
     // Something else may have a unique value now that it did not have then. Keep what fits, and ask about the rest.
-    const put = async (list) => { try { await world.force(list); return true; } catch (e) { if (e.again) throw e; return false; } };
-    if (out.length && !(await put(out))) {
+    if (out.length && !(await world.fits(out))) {
       clash = 'It does not fit with what is there now.';
-      for (const c of out.splice(0)) if (await put([c])) out.push(c);
+      for (const c of out.splice(0)) if (await world.fits([c])) out.push(c);
     }
+    // Generated columns work themselves out again.
+    for (const c of out) { const t = world.tables.get(c[0]); if (c[3] && t.stored && t.stored.length < t.cols.length) c[3] = await world.row(c[0], c[3]); }
     const reads = new Reads();
     reads.changes(world, [...did, ...out]);
     return { rec: { reads, ops: [] }, state: 'ok', result: null, error: null, changes: out.filter(([, , b, c]) => !same(b, c)), effects: [], pins: {}, clash };
@@ -542,6 +551,7 @@ export class Repair {
     const changes = [...this.drift.rows.values()].map((d) => [d.table, d.key, d.old, d.now]), tables = new Set(changes.map((c) => c[0]));
     const known = new Set((await rc.world.brokenLinks(tables)).map(dump));
     await rc.world.force(changes, { open: true });
+    await rc.world.together?.(changes);
     const bad = (await rc.world.brokenLinks(tables)).filter((b) => !known.has(dump(b)));
     if (bad.length) throw new Error(`This would leave ${bad.length} row(s) pointing at nothing, starting with ${bad[0].table} → ${bad[0].parent}.`);
     const rev = (await db('SELECT coalesce(max(rev),0) FROM _retcon_revisions'))[0][0] + 1;
