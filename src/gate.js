@@ -550,8 +550,8 @@ class Guest {
     rc.world.claimed = new Map();
     await rc.world.prepare(rec);
     if (Object.keys(this.set).length) rec.pins.$set = this.set;
-    const [[id, pos, rev]] = (await raw.all(HEAD)).rows;
-    this.tx = { rec, top: { id, pos, rev }, failed: false, blind: null, outside: null, path: rc.world.path };
+    const [[id, pos, rev, floor]] = (await raw.all(HEAD)).rows;
+    this.tx = { rec, top: { id, pos, rev, floor }, failed: false, blind: null, outside: null, path: rc.world.path };
   }
 
   async drop() { this.rc.world.path = this.tx.path; this.changed = true; this.tx = null; await this.raw.exec('ROLLBACK'); }
@@ -660,9 +660,9 @@ class Guest {
         if (wrote || tx.strict || (session && ops.length)) {
           await raw.exec('SET LOCAL lock_timeout = 0; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE');
           // This transaction still sees the world as it was when it began. Somebody has to look at it as it is now.
-          const side = await raw.side(), [[id, pos, rev]] = (await side.all(HEAD)).rows;
+          const side = await raw.side(), [[id, pos, rev, floor]] = (await side.all(HEAD)).rows;
           const theirs = id > tx.top.id ? (await side.all('SELECT changes FROM _retcon_log WHERE id > $1 AND ended IS NULL', [tx.top.id])).rows.flatMap((r) => load(r[0])) : [];
-          if ((wrote || tx.strict) && (rev !== tx.top.rev || touched(rec.reads, theirs))) throw Object.assign(oops('40001', 'could not serialize access due to concurrent changes'), { again: true });
+          if ((wrote || tx.strict) && (rev !== tx.top.rev || floor !== tx.top.floor || touched(rec.reads, theirs))) throw Object.assign(oops('40001', 'could not serialize access due to concurrent changes'), { again: true });
           rc.top = Math.floor(Math.max(id, pos));
           const open = (await side.all('SELECT seq::text FROM _retcon_changes')).rows.map((r) => r[0]);
           if (open.length) {
@@ -697,7 +697,7 @@ class Guest {
   }
 }
 
-const HEAD = 'SELECT coalesce(max(id),0), coalesce(max(pos),0), (SELECT coalesce(max(rev),0) FROM _retcon_revisions) FROM _retcon_log';
+const HEAD = 'SELECT coalesce(max(id),0), coalesce(max(pos),0), (SELECT coalesce(max(rev),0) FROM _retcon_revisions), (SELECT value FROM _retcon_meta WHERE key = \'floor\') FROM _retcon_log';
 
 const touched = (reads, changes) => [...reads.tables].some(([t, m]) => { const mine = changes.filter((c) => c[0] === t); return mine.length > 0 && (!m || matters(mine.map((c) => ({ old: c[2], now: c[3] })), [...m.values()])); });
 

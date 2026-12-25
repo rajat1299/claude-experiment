@@ -112,6 +112,8 @@ retcon deliver app.db email --with ./send-email.sh                 # one message
 retcon letters app.db --with ./say-sorry.sh                        # what was sent and what should have been, on stdin
 ```
 
+**Shortening.** `retcon shorten app.db --before 2026-12-01` deletes the record of what happened before then. Your own tables are not touched, and everything after it can still be repaired. It stops early at anything that is still open: a question, a message to put right, or the reason why something you took out might be decided differently if you put it back.
+
 **Second thoughts.** `retcon repairs` lists what was repaired. `retcon back app.db 3` undoes repair 3 and any after it. Questions that no longer apply close by themselves. If you took back a message by hand and it turns out to have been right after all, it is on the list again.
 
 ### Code
@@ -173,7 +175,7 @@ That repair had to look at 6 of the 4,990 later actions. With real agents the ti
 * **Schema changes:** history carries on across new tables and added columns. Dropping, renaming or retyping a column, giving an old column a new default or a new rule (`NOT NULL`, `UNIQUE`, `CHECK`, a foreign key), or changing a trigger, a view or a function, ends the stretch that can be repaired. Earlier actions can still be read.
 * **PostgreSQL:** every watched table needs a primary key. Statements that use `random()`, `nextval()` or `SKIP LOCKED`, or that read tables Retcon does not watch, are refused. If a trigger of yours makes up a value with `nextval()`, `clock_timestamp()` or `random()`, an action that is done over gets a new one; `retcon init` names those triggers. Defaults are fine. `TRUNCATE` at the very moment another program writes to the same table can be written down in the wrong order. Writes made with `session_replication_role = replica`, as some copying tools do, are not seen by any trigger, so not by Retcon either. A setting of your own (`app.user`) that was never made and one that was made empty are the same to an action that is done over. Behind `retcon serve`, every transaction runs as `REPEATABLE READ`, whatever it asked for.
 * **SQLite:** one computer, one file. While a program has it open, part of the data can be in `app.db-wal`, so back it up with `sqlite3 app.db ".backup copy.db"` and not with `cp`. Search tables that keep their own text and other virtual tables are not watched; an index over a watched table (`content='…'`) is made again after a repair. Changes by other programs less than a second apart are taken for one action. Two rows that are the same in everything, with NULL in their primary key, count as one. Rows that a repair puts back can come out in another order when nobody asked for one. `VACUUM` ends the stretch that can be repaired if you have tables without a primary key, because it gives their rows new numbers. `changes()` is refused; `exec()` reports the same number.
-* History is kept forever for now. There is no pruning.
+* **History is kept until you say otherwise.** Every action keeps its statements, their answers and the rows it changed, a few hundred bytes for a small one. `retcon shorten` deletes the old part, and what is gone can no longer be repaired.
 * **Nobody has reviewed its security.** Do not give it to people or agents you do not trust, and do not point it at a database that matters yet. It is a young prototype, made in two days. Try it on a copy first.
 
 ## Related work

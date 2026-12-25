@@ -273,3 +273,32 @@ test('forget leaves nothing behind', async () => {
   assert.deepEqual(all("SELECT name FROM sqlite_schema WHERE name LIKE '%retcon%'"), []);
   assert.equal(all('SELECT * FROM shoot').length, 2);
 });
+
+test('history can be shortened, except for what is still open', async () => {
+  let now = 1.7e12;
+  const rc = await open(':memory:', { schema: "CREATE TABLE owl(id INTEGER PRIMARY KEY, grams INT); INSERT INTO owl VALUES(1,400),(2,500)", clock: () => (now += 1000) });
+  const at = async (n) => (await rc.action(n)).ts, left = async () => (await rc.history()).map((a) => a.id);
+  const desk = await rc.session({ actor: 'Desk' }), s = await rc.session({ actor: 'S' });
+  await desk.do('UPDATE owl SET grams=410 WHERE id=1');                       // 1
+  await desk.do('UPDATE owl SET grams=510 WHERE id=2');                       // 2
+  await s.look('SELECT grams FROM owl WHERE id=2');                           // 3
+  await s.do('UPDATE owl SET grams=511 WHERE id=2');                          // 4
+  await desk.do('UPDATE owl SET grams=412 WHERE id=1');                       // 5
+  await desk.do('UPDATE owl SET grams=grams+1 WHERE id=1');                   // 6
+  await (await rc.plan({ amend: { 1: await rc.correct(1, { grams: 409 }) } })).apply();
+  await (await rc.plan({ amend: { 2: await rc.correct(2, { grams: 520 }) } })).apply();
+  assert.deepEqual(await rc.shorten({ before: await at(6) }), { gone: 2, stay: 4, waits: true });
+  assert.deepEqual(await left(), [1, 2, 3, 4, 5, 6], 'nothing is gone yet');
+  await rc.decide(4, { verdict: 'keep' });
+  assert.deepEqual(await rc.shorten({ before: await at(5), apply: true }), { gone: 4, stay: 2, waits: false });
+  assert.deepEqual(await left(), [5, 6]);
+  await assert.rejects(rc.plan({ remove: 4 }), /no action 4/);
+  await assert.rejects(rc.plan({ back: 1 }), /can no longer be undone/);
+  const { rev } = await (await rc.plan({ amend: { 5: await rc.correct(5, { grams: 420 }) } })).apply();
+  assert.deepEqual(rc.raw.all('SELECT grams FROM owl ORDER BY id').rows, [[421], [511]]);
+  await (await rc.plan({ back: rev })).apply();
+  assert.deepEqual(rc.raw.all('SELECT grams FROM owl ORDER BY id').rows, [[413], [511]]);
+  assert.deepEqual(await rc.shorten({ before: Infinity, apply: true }), { gone: 1, stay: 1, waits: false }, 'the last one stays, for its number');
+  await desk.do('UPDATE owl SET grams=1 WHERE id=1');
+  assert.deepEqual(await left(), [6, 7]);
+});

@@ -196,6 +196,14 @@ test('gate: a commit never says yes while something is lost', { skip }, async ()
   const said = await a.query('COMMIT').then(() => 'ok', code), n = (await all('SELECT n FROM t WHERE id=2'))[0][0];
   assert.ok(said === '40001' ? n === 0 : said === 'ok' && n === 10, `${said} and ${n}`);
 
+  // Nor when what the other one did has been deleted from history in the meantime.
+  await a.query('BEGIN'); await a.query('SELECT n FROM t WHERE id=1');
+  await b.query('UPDATE t SET n=5 WHERE id=1'); await b.query('UPDATE t SET n=6 WHERE id=1'); await b.query('SELECT 1 FROM t');
+  assert.ok((await rc.shorten({ before: Date.now() + 1e6, apply: true })).gone);
+  await a.query('UPDATE t SET n=n+10 WHERE id=2');
+  assert.equal(await a.query('COMMIT').then(() => 'ok', code), '40001');
+  await b.query('UPDATE t SET n=5 WHERE id=1');
+
   // The program's own last number is not one of Retcon's.
   await a.query('INSERT INTO log(n) VALUES(1)');
   assert.deepEqual(await all('SELECT lastval()::int'), [[1]]);
@@ -257,7 +265,7 @@ test('gate: random transactions, repaired in random ways, end as if they had hap
     return state(plain);
   };
   const desk = await guest('desk');
-  let start_ = 0;
+  let start_ = 0, forgotten = 0;
   for (let round = 0; round < Number(process.env.RUNS ?? 12); round++) {
     const r = rng(SEED * 7919 + round), pick = (n) => Math.floor(r() * n), hist = [], mind = {}, cs = [];
     await desk.query(`DELETE FROM note; DELETE FROM jar; ${FILL}`);
@@ -284,18 +292,26 @@ test('gate: random transactions, repaired in random ways, end as if they had hap
       const plainly = (l) => JSON.stringify(l.map((x) => [x.sql, x.verb, x.name, !!x.fails]));
       return plainly(steps) === plainly(decision.input.steps) ? { verdict: 'keep' } : { verdict: 'replace', input: { steps: steps.map((x) => (x.sql ? { params: [], ...x } : x)) } };
     };
-    let first;
-    for (let k = 0; k < 3; k++) {
-      const h = hist[pick(hist.length)];
+    /** Change something at random, answer whatever that asks, and see whether the world is as it should be. Resolves to the repair's number. */
+    const meddle = async (h, say) => {
       let change;
       if (h.gone) { change = { restore: [h.id] }; h.gone = false; } else if (h.sql && r() < 0.7) { h.sql = `UPDATE jar SET n=${pick(100)} WHERE id=${h.a}`; change = { amend: { [h.id]: { sql: h.sql, params: [] } } }; } else { change = { remove: [h.id] }; h.gone = true; }
-      const done = await (await rc.plan(change, round % 2 ? { rethink: answer } : {})).apply();
-      first ??= done.rev;
+      const { rev } = await (await rc.plan(change, round % 2 ? { rethink: answer } : {})).apply();
       for (let q, n = 0; (q = (await rc.held())[0]); n++) { assert.ok(n < 60, where + ' never ends'); await rc.decide(q.id, answer(q.brief)); }
-      assert.deepEqual(await state(desk), await truth(hist), `${where}, change ${k}`);
+      assert.deepEqual(await state(desk), await truth(hist), `${where}, ${say}`);
+      return rev;
+    };
+    const first = await meddle(hist[pick(hist.length)], 'change 1');
+    for (const k of [2, 3]) await meddle(hist[pick(hist.length)], 'change ' + k);
+    if (round % 3) {
+      await (await rc.plan({ back: first })).apply();
+      assert.deepEqual([await state(desk), await rc.held()], [before, []], `${where}, taken back`);
+    } else { // without its first half, the rest can still be repaired
+      const from = pick(hist.length - 2) + 1, { gone } = await rc.shorten({ before: (await rc.action(hist[from].id)).ts, apply: true });
+      forgotten += gone;
+      await meddle(hist[from + pick(hist.length - from)], 'after forgetting');
     }
-    await (await rc.plan({ back: first })).apply();
-    assert.deepEqual([await state(desk), await rc.held()], [before, []], `${where}, taken back`);
     for (const c of cs) await c.end();
   }
+  assert.ok(forgotten);
 });

@@ -90,8 +90,9 @@ function stillOpen(old, now) {
 
 /** History as it was before one repair: that repair and every later one are undone, and whatever happened since stays. */
 async function undoing(db, back, put, pins) {
-  const revs = await db('SELECT change FROM _retcon_revisions WHERE rev >= ?', [back]);
+  const revs = await db('SELECT change,stats FROM _retcon_revisions WHERE rev >= ? ORDER BY rev', [back]);
   if (!revs.length) throw new Error(`There is no repair ${back}.`);
+  if (back <= Number((await db("SELECT value FROM _retcon_meta WHERE key='settled'"))[0]?.[0] ?? 0)) throw new Error(`Repair ${back} can no longer be undone, because part of what was repaired since has been deleted from history.`);
   if (revs.some(([c]) => load(c).patch)) throw new Error('One of these repairs changed code. Put the old code back with another patch instead.');
   for (const [id, name, state, input, mine] of await db('SELECT id,name,state,input,pins FROM _retcon_log WHERE ended IS NULL AND rev >= ? ORDER BY pos', [back])) {
     const [was] = await db('SELECT state,input,held,pins FROM _retcon_log WHERE id=? AND rev < ? ORDER BY rev DESC LIMIT 1', [id, back]);
@@ -103,6 +104,7 @@ async function undoing(db, back, put, pins) {
     // An agent's steps are what they were by decision, so they are put back one by one. Code just runs again if it has to.
     else if (state === 'removed' || input !== was[1] || (name[0] === '@' && name !== '@outside')) await put(id, { type: 'amend', input: load(was[1]), back: true, held: load(was[2]) });
   }
+  return load(revs[0][1]).last ?? 0;
 }
 
 /** The values that tell a changed answer apart from an unchanged one, and the ones a removed step was about: each with the names it had. */
@@ -143,7 +145,8 @@ async function resolve(db, change) {
     jobs.set(Number(id), job);
   };
   const pins = new Map();
-  if (change.back != null) await undoing(db, Number(change.back), put, pins);
+  // What was there before the repair that is undone sees again what it saw then, so there is nothing to ask it.
+  const calmed = change.back == null ? 0 : await undoing(db, Number(change.back), put, pins);
   for (const id of change.remove ?? []) await put(id, { type: 'remove' });
   for (const [id, input] of Object.entries(change.amend ?? {})) await put(id, { type: 'amend', input });
   for (const id of change.restore ?? []) await put(id, { type: 'restore' });
@@ -170,7 +173,7 @@ async function resolve(db, change) {
     if (pos === row[0] || pos === next) throw new Error('No room left at this point in history.');
     inserts.push({ id: top + i, rev: -1, pos, ts: a.ts ?? row[1], actor: a.actor ?? 'app', session: a.session ?? null, name: a.name, state: 'ok', tables: [], reads: [], input: a.input ?? null, inserted: true });
   }
-  return { jobs, inserts, patch, pins };
+  return { jobs, inserts, patch, pins, calmed };
 }
 
 const clockOf = ({ pins: { $now, $set } }) => ({ ...($now && { $now }), ...($set && { $set }) });
@@ -212,12 +215,12 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   world ??= await freeze(rc, calm);
   try {
   const db = async (sql, params) => (await world.raw.own(sql, params)).rows;
-  const { jobs, inserts, patch, pins } = await resolve(db, change);
+  const { jobs, inserts, patch, pins, calmed } = await resolve(db, change);
   if (!jobs.size && !inserts.length && !pins.size) throw new Error(change.back == null ? 'Nothing in history matches this change.' : 'Everything is already as it was before that repair.');
   let first = Math.min(...inserts.map((i) => i.pos));
   for (const id of [...jobs.keys(), ...pins.keys()]) first = Math.min(first, (await db('SELECT pos FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0][0]);
   const floor = Number(await rc.meta('floor'));
-  if (first <= floor) throw new Error('This action is older than the last schema change, so it can no longer be repaired.');
+  if (first <= floor) throw new Error('This action is older than the last schema change, or than what is kept of history, so it can no longer be repaired.');
 
   const head = await headOf(db);
   if (world.ahead) head[0] = null; // never equal to the real log, so the repair is worked out again before it is applied
@@ -408,6 +411,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       let verdict = null;
       /** Put the decision back in front of whoever made it. `own` is what a transaction saw for itself on the way. */
       const consult = async (own = [], before = context.get(a.talk) ?? []) => {
+        if (a.id <= calmed && !own.some((s) => 'sawBefore' in s)) { asked = a.rev >= change.back; return; }
         brief = { actor: a.actor, session: a.session, task: (a.talk && await rc.meta('task:' + a.talk)) ?? null, seen: [...before, ...own], decision: { action: a.id, step: a.name.slice(1), input } };
         ({ brief } = stillOpen(old.held, { brief }));
         because ??= shaken?.because ?? null;
@@ -695,7 +699,7 @@ export class Repair {
       }
     }
     const change = { ...this.change, patch: this.change.patch && Object.fromEntries(Object.entries(this.change.patch).map(([k, f]) => [k, String(f)])) };
-    await db('INSERT INTO _retcon_revisions(rev,ts,by,reason,change,stats,entries) VALUES(?,?,?,?,?,?,?)', [rev, this.rc.clock(), by, reason, dump(change), dump(summary), dump(this.entries.map(({ id, outcome, reason: r }) => ({ id, outcome, reason: r })))]);
+    await db('INSERT INTO _retcon_revisions(rev,ts,by,reason,change,stats,entries) VALUES(?,?,?,?,?,?,?)', [rev, this.rc.clock(), by, reason, dump(change), dump({ ...summary, last: (await db('SELECT max(id) FROM _retcon_log'))[0][0] }), dump(this.entries.map(({ id, outcome, reason: r }) => ({ id, outcome, reason: r })))]);
   }
 
   async discard() { if (!this.closed) { this.closed = true; if (!this.world.raw.locks) await this.world.raw.close(); } }

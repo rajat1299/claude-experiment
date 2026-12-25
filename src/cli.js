@@ -17,6 +17,7 @@ Start
                                          app.db can also be postgres://… or env:DATABASE_URL
   retcon demo shop.db                    make a small shop with a mistake in it, to try things on
   retcon studio app.db                   see it in your browser
+  retcon shorten app.db --before 2026-12-01       delete the older part of history, which can then no longer be repaired
   retcon forget app.db --apply           stop watching, and delete everything Retcon wrote down
 
 Look
@@ -69,7 +70,7 @@ Options
   --json           for scripts`;
 
 const OPTIONS = { allowPositionals: true, options: {
-    with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
+    with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
   by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
@@ -171,6 +172,11 @@ const commands = {
     if (!o.apply) return print({ actions: await rc.size() }, `This would delete Retcon's record of ${await rc.size()} actions and stop watching. Your own tables stay as they are. Add --apply to do it.`);
     await rc.forget();
     print({ forgotten: true }, 'Retcon is gone from this database.');
+  },
+  async shorten(rc) {
+    if (!o.before) throw new Error('Say from when on history should stay: --before 2026-12-01');
+    const { gone, stay, waits } = await rc.shorten({ before: date(o.before), apply: o.apply });
+    print({ gone, stay, waits, done: !!o.apply }, `${o.apply ? '' : 'This would delete the record of '}${gone} action(s)${o.apply ? ' deleted from history' : ', which can then no longer be repaired'}. ${stay} ${o.apply ? 'are left' : 'stay'}.${waits ? '\nIt stops there because something from then is still open (see retcon status), or matters to an action that was taken out and can still be put back.' : ''}${o.apply || !gone ? '' : ' Your own tables are left as they are. Add --apply to do it. It cannot be undone.'}`);
   },
   async outbox(rc) { const l = await rc.outbox(); print(l, l.map((e) => `  ${e.kind} ${json(e.want)}  [${e.id}]`).join('\n') || 'Nothing is waiting to be sent.'); },
   async deliver(rc) {

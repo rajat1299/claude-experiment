@@ -419,6 +419,43 @@ export class Retcon {
 
   codeOf(name, fn) { return codeOf(name, fn); }
 
+  /**
+   * Delete what was written down about actions from before a moment, and with it the chance to repair them. Whatever is still open
+   * stays, with everything after it. Resolves to how many would go and how many stay, and with `apply` they are gone.
+   */
+  shorten({ before, apply = false }) {
+    return this.exclusive(async () => {
+      await this.settleIn();
+      const { world } = this;
+      await world.begin();
+      try {
+        const one = async (sql, p) => (await this.db(sql, p))[0][0], LOG = '_retcon_log WHERE ended IS NULL';
+        const last = await one(`SELECT max(pos) FROM ${LOG}`), wanted = Math.min(await one(`SELECT min(pos) FROM ${LOG} AND ts >= ?`, [before]) ?? Infinity, last ?? 0);
+        // A question needs what the agent saw, and a message its own action.
+        const open = new Set([...await this.outbox(), ...await this.amends()].map((e) => e.action));
+        for (const h of await this.waiting()) for (const x of [h.id, ...(h.brief?.seen ?? []).map((s) => s.id)]) open.add(x);
+        let from = wanted;
+        for (const id of open) from = Math.min(from, await one(`SELECT max(pos) FROM ${LOG} AND id=?`, [id]) ?? from);
+        // What was taken out can still be put back, and is then asked about again if its conversation went differently.
+        for (let was = null; was !== from;) {
+          was = from;
+          from = Math.min(from, await one(`SELECT min(l.pos) FROM _retcon_log l JOIN _retcon_log r ON r.session = l.session AND r.pos > l.pos WHERE l.ended IS NULL AND l.rev > 0 AND r.ended IS NULL AND r.state = 'removed' AND r.pos >= ?`, [from]) ?? from);
+        }
+        const old = `SELECT id FROM ${LOG} AND pos < ?`, gone = await one(`SELECT count(*) FROM (${old}) x`, [from]), done = { gone, stay: await this.size() - gone, waits: from < wanted };
+        if (!apply || !gone) { await world.rollback(); return done; }
+        await this.meta('floor', Math.max(Number(await this.meta('floor')), await one(`SELECT max(pos) FROM ${LOG} AND pos < ?`, [from])));
+        // A repair that also touched what goes away now can no longer be taken back, nor can any before it.
+        await this.meta('settled', Math.max(Number(await this.meta('settled') ?? 0), await one(`SELECT max(rev) FROM _retcon_log WHERE id IN (${old})`, [from])));
+        await this.db(`DELETE FROM _retcon_effects WHERE action IN (${old})`, [from]);
+        for (const [id] of await this.db(old, [from])) await this.db('DELETE FROM _retcon_meta WHERE key=?', ['kept:' + id]);
+        await this.db(`DELETE FROM _retcon_log WHERE id IN (${old})`, [from]);
+        await this.db("DELETE FROM _retcon_meta WHERE key LIKE 'task:%' AND NOT EXISTS (SELECT 1 FROM _retcon_log WHERE 'task:' || session = key)");
+        await world.commit();
+        return done;
+      } catch (e) { await world.rollback(); throw e; }
+    });
+  }
+
   /** Stop watching, and delete everything that was written down. The app's own tables are left as they are. */
   forget() { return this.exclusive(() => this.world.forget()); }
 
