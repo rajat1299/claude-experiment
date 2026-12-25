@@ -398,18 +398,18 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
   const framed = async (px, verb, quality, shape) => {
     const { image } = await ask('engrave', { ...made.job, px }), c = document.createElement('canvas'), pic = document.createElement('canvas'), g = c.getContext('2d');
     put(pic, image);
-    const m = shape ? Math.round(image.width * 0.055) : 0, text = made.job.text, u = image.height / 100, strip = (text ? 7 : 4.6) * u;
+    const m = shape ? Math.round(image.width * 0.055) : 0, text = made.job.text, u = image.height / 100, strip = (text ? 9 : 6.6) * u;
     const [pw, ph] = shape || [image.width, image.height + strip];
     c.width = image.width + 2 * m; c.height = Math.round(c.width * ph / pw);
-    if (shape && c.height < image.height + m + 9 * u) { c.height = Math.ceil(image.height + m + 9 * u); c.width = Math.round(c.height * pw / ph); }
+    if (shape && c.height < image.height + m + 11 * u) { c.height = Math.ceil(image.height + m + 11 * u); c.width = Math.round(c.height * pw / ph); }
     const left = (c.width - image.width) >> 1, base = m + image.height;
     g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(pic, left, m); g.fillStyle = '#1a1a1a'; g.textBaseline = 'top';
     if (text) { g.font = `600 ${2.6 * u}px "Instrument Sans", system-ui, sans-serif`; g.fillText(text, left + PAD * 4, base + 0.6 * u, image.width - PAD * 8); }
-    g.font = `${1.7 * u}px "Instrument Sans", system-ui, sans-serif`; g.fillText(`This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice. ${verb} ${where} to hear it.`, left + PAD * 4, base + (text ? 4 : 1.6) * u, image.width - PAD * 8);
+    g.font = `${1.7 * u}px "Instrument Sans", system-ui, sans-serif`; [`This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice. To hear it, ${verb}`, `${where}.`].forEach((s, i) => g.fillText(s, left + PAD * 4, base + ((text ? 4 : 1.6) + i * 2.2) * u, image.width - PAD * 8));
     return new Promise((ok) => c.toBlob(ok, 'image/jpeg', quality));
   };
-  save('saveLab', 'keepsay-print.jpg', () => framed(made.job.id === 4 ? 6 : 8, 'Photograph it', 0.95, PAPER[made.job.id]));
-  save('saveJpg', 'keepsay.jpg', () => framed(6, 'Open it', 0.92));
+  save('saveLab', 'keepsay-print.jpg', () => framed(made.job.id === 4 ? 6 : 8, 'photograph it and open the photo', 0.95, PAPER[made.job.id]));
+  save('saveJpg', 'keepsay.jpg', () => framed(6, 'open it', 0.92));
   save('savePdf', 'keepsay.pdf', async () => {
     const { image } = await fine(), n = image.width * image.height, rgb = new Uint8Array(n * 3), cell = made.inches / GRIDS[made.job.id].w;
     for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = image.data[i * 4 + k];
