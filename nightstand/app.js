@@ -1,7 +1,7 @@
 import { KINDS, size, footprint, fits, inside, under, doorway } from './src/things.js';
 import { makeScene } from './src/scene.js';
 import { crew, Dropped, isBad, heat, ideas, apply, sample, nearWall } from './src/crowd.js';
-import { hurt, HURT } from './src/sim.js';
+import { hurt, touched, HURT } from './src/sim.js';
 import { makeSound } from './src/noise.js';
 
 const $ = (id) => document.getElementById(id), calm = matchMedia('(prefers-reduced-motion: reduce)');
@@ -16,12 +16,13 @@ function sound(r) {
   const out = { w: n(r.w, 2, 6, 3.7), d: n(r.d, 2, 6, 3.5), h: 2.5, storeys: Math.round(n(r.storeys, 1, 40, 2)), floor: 0, door: { wall: Math.round(n(r.door?.wall, 0, 3, 2)), at: n(r.door?.at, 0, 6, 0.2) }, things: [] };
   out.floor = Math.round(n(r.floor, 0, out.storeys - 1, 0)); out.door.at = Math.min(out.door.at, (out.door.wall % 2 ? out.d : out.w) - 0.9);
   for (const t of r.things.slice(0, 24)) { const k = Object.hasOwn(KINDS, t?.kind) && KINDS[t.kind]; if (!k) continue; const o = { id: 't' + (out.things.length + 1), kind: t.kind, x: n(t.x, 0, 6, 1), z: n(t.z, 0, 6, 1), turn: Math.round(n(t.turn, 0, 3, 0)) }; if (t.strap === true) o.strap = true; if (t.w) o.w = n(t.w, k.w * 0.5, k.w * 1.8, k.w); if (t.h) o.h = n(t.h, k.h * 0.5, Math.min(2.35, k.h * 1.3), k.h); if (inside(out, o)) out.things.push(o); }
+  if (Array.isArray(r.plan)) out.plan = r.plan.filter((s) => typeof s === 'string' && /^(Strap|Take|Turn|Move|Hang|Put) [a-z ]{3,60}$/.test(s)).slice(0, 6);
   return out;
 }
 const pack = (r) => btoa(unescape(encodeURIComponent(JSON.stringify({ ...r, things: r.things.map(({ id, ...t }) => ({ ...t, x: +t.x.toFixed(3), z: +t.z.toFixed(3) })) })))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unpack = (s) => { try { return sound(JSON.parse(decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/')))))); } catch { return null; } };
 const keep = { get: () => { try { return sound(JSON.parse(localStorage.getItem('nightstand'))); } catch { return null; } }, set: (r) => { try { localStorage.setItem('nightstand', JSON.stringify(r)); } catch { /* private window */ } } };
-let room = unpack((location.hash.match(/^#room=([\w-]+)/) || [])[1] || '') || keep.get() || structuredClone(EXAMPLE), nextId = 100, picked = null, cleared = null;
+let room = unpack((location.hash.match(/^#room=([\w-]+)/) || [])[1] || '') || keep.get() || structuredClone(EXAMPLE), nextId = 100, picked = null, cleared = null, before = null;
 
 const scene = makeScene($('room')), noise = makeSound();
 let quakes, team, outs = [], round = 0, film = null, playing = null, mapOn = false, lastK = 0;
@@ -56,7 +57,7 @@ async function watch(k) {
   try { film = await team.ask(task(room, k, true), { first: true }); } catch (e) { if (!(e instanceof Dropped)) { console.error(e); $('tell').textContent = e.message; } return; } finally { $('go').disabled = false; }
   if (mine !== round2) return;
   redraw(film.plan); mapOn && scene.paintHeat(null); noise.start(film); $('again').hidden = true; $('go').textContent = 'Stop';
-  const worst = film.people.filter(hurt).sort((a, b) => a.when - b.when)[0], n = film.trace.length / film.rate;
+  const worst = film.people.filter(hurt).sort((a, b) => a.when - b.when)[0] || film.people.filter(touched).sort((a, b) => a.when - b.when)[0], n = film.trace.length / film.rate;
   playing = { t: -film.lead * 0.9, last: performance.now(), next: 0, worst, end: film.frames.length / film.fps - film.lead, said: `${r.name} ${r.year}, magnitude ${r.mag}, as recorded at ${r.place}.` };
   $('tell').textContent = playing.said; $('stage').scrollIntoView({ block: 'nearest' });
 }
@@ -73,6 +74,7 @@ function step(now) {
 }
 function verdict(f, w) {
   const e = Math.max(w.head, w.body), k = w.small ? 0.5 : 1, t = room.things.find((o) => o.id === w.by), kg = t ? size(t).kg : 0, books = w.with === 'books';
+  if (touched(w)) return `${books ? 'A book' : cap('the ' + the(w.by))} lands on ${who(w)}. It isn’t hard enough to count as badly hit here${['picture', 'mirror', 'lamp'].includes(w.with) ? ', but glass can still cut' : ''}.`;
   if (e < HURT * k) return `${cap('the ' + the(w.by))} ends up lying on ${who(w)}.`;
   return `${books ? 'A book from the ' + the(w.by) : cap('the ' + the(w.by))}${!books && kg >= 20 ? `, about ${Math.round(kg / 5) * 5} kg,` : ''} hits ${who(w)} ${w.head >= HURT * k ? 'on the head' : 'across the body'} after ${w.when.toFixed(1)} seconds${books || kg < 20 ? ', ' + BLOW(e) : ''}.`;
 }
@@ -80,7 +82,7 @@ const cap = (s) => s[0].toUpperCase() + s.slice(1), list = (a) => (a.length < 2 
 function finish() {
   const f = film, w = playing.worst, fell = [...new Set(f.fell.map((s) => (s.endsWith(':books') ? 'books' : 'the ' + the(s))))]; playing = null; noise.stop(); scene.still(); scene.night(0.25); drawTrace(); $('go').textContent = 'Next shake'; $('again').hidden = false;
   const more = [f.people.some((p) => p.pinned && Math.max(p.head, p.body) >= HURT) && 'It stays on top of them.', f.blocked && 'The way out of the door is blocked.', f.straps.some((s) => s.broke) && 'A strap tore out.'].filter(Boolean).join(' ');
-  $('tell').textContent = `${w ? verdict(f, w) : fell.length ? `Nobody is badly hit. ${cap(list(fell))} came down.` : 'Nothing heavy falls.'} ${more}`; paint();
+  $('tell').textContent = `${w ? verdict(f, w) : fell.length ? `Nothing lands on anyone. ${cap(list(fell))} came down.` : 'Nothing heavy falls.'} ${more}`; paint();
 }
 function stop() { if (playing) { playing = null; noise.stop(); scene.still(); drawTrace(); } round2++; $('go').textContent = 'Shake it'; }
 /** Back to how the room stands before anything happens. */
@@ -100,20 +102,22 @@ async function shakeAll() {
   for (const b of $('grid').querySelectorAll('button')) b.className = b.classList.contains('on') ? 'on' : ''; tally();
   const beds = room.things.some((t) => KINDS[t.kind].bed); if (!beds) { $('score').innerHTML = '<small>Put a bed in the room to see who gets hit.</small>'; $('beds').innerHTML = ''; return; }
   try {
-    await Promise.all(ORDER.map((k) => team.ask(task(room, k), { group }).then((o) => { if (mine !== round) return; outs.push(o); $('grid').querySelector(`[data-k="${k}"]`).classList.add(isBad(o) ? 'bad' : 'ok'); tally(); if (mapOn && outs.length % 13 === 0 && !playing) showMap(); })));
+    await Promise.all(ORDER.map((k) => team.ask(task(room, k), { group }).then((o) => { if (mine !== round) return; outs.push(o); $('grid').querySelector(`[data-k="${k}"]`).classList.add(isBad(o) ? 'bad' : o.people.some(touched) ? 'some' : 'ok'); tally(); if (mapOn && outs.length % 13 === 0 && !playing) showMap(); })));
     if (mine === round) { showMap(); await findFixes(mine, group); }
   } catch (e) { if (!(e instanceof Dropped) && mine === round) { console.error(e); $('score').innerHTML = '<small></small>'; $('score').firstChild.textContent = e.message; } }
 }
 function tally() {
   const n = outs.filter(isBad).length, all = outs.length, doors = outs.filter((o) => o.blocked).length, beds = room.things.filter((t) => KINDS[t.kind].bed);
   $('score').innerHTML = `${all < 104 ? n : `${n} in 104`}<small>${all < 104 ? `bad shakes in the first ${all}. Working through 104…` : `shakes would badly hit someone.${doors > 2 ? ` In ${doors}, you couldn’t get out of the door.` : ''}`}</small>`;
-  $('beds').innerHTML = beds.length < 2 ? '' : beds.map((t) => { const m = outs.filter((o) => o.people.some((p) => p.bed === t.id && hurt(p))).length; return `<div><b class="${m ? '' : 'fine'}">${m}</b> ${KINDS[t.kind].name}</div>`; }).join('');
+  $('beds').innerHTML = beds.map((t) => {
+    const mine = (f) => outs.filter((o) => o.people.some((p) => p.bed === t.id && f(p))).length, m = mine(hurt), l = outs.filter((o) => { const ps = o.people.filter((p) => p.bed === t.id); return !ps.some(hurt) && ps.some(touched); }).length;
+    return `<div><strong>${KINDS[t.kind].name}</strong> <span><b class="${m ? '' : 'fine'}">${m ? `badly hit in ${m}` : all < 104 ? 'not badly hit so far' : 'never badly hit'}</b>${l ? `, something lands less hard in ${l}` : m ? '' : ', nothing lands in it'}</span></div>`; }).join('');
 }
 
 // ---- the change that helps ----
 const fixesWait = () => { $('fixes').innerHTML = ''; $('fixHead').textContent = 'What would help most'; $('fixSay').textContent = 'Once all 104 shakes are done, this tries changes one at a time and shakes the room again with each.'; };
 /** Loose things still standing up high. */
-const loose = () => { const l = [...new Set(room.things.filter((t) => ['suitcase', 'boxes'].includes(t.kind) && under(room, t) && size(under(room, t)).h > 1).map((t) => 'the ' + the(t.id)))]; return l.length ? ` It’s still worth taking ${list(l)} down.` : ''; };
+const loose = () => { const l = [...new Set(room.things.filter((t) => (['suitcase', 'boxes'].includes(t.kind) && under(room, t) && size(under(room, t)).h > 1) || (t.kind === 'picture' && !t.strap && room.things.some((b) => KINDS[b.kind].bed && Math.hypot(b.x - t.x, b.z - t.z) < 1.6))).map((t) => 'the ' + the(t.id)))]; return l.length ? ` Tonight, without tools, you could take down ${list(l)}.` : ''; };
 async function findFixes(mine, group) {
   const badK = outs.filter(isBad).map((o) => o.k), bad = badK.length; if (!bad) { $('fixHead').textContent = 'This room holds up well'; $('fixSay').textContent = `None of the 104 shakes badly hit anyone.${loose()}`; return; }
   const s = sample(outs), tries = ideas(room, outs).map((c) => ({ c, room: apply(room, c) }));
@@ -124,23 +128,26 @@ async function findFixes(mine, group) {
   await Promise.all(tries.map(async (t) => { const [b, q] = await Promise.all([count(t, s.B), count(t, s.Q)]); t.seen = b + q; t.guess = s.nB * b / s.B.length + (s.Q.length ? s.nQ * q / s.Q.length : 0); done++; if (mine === round) say(); }));
   if (mine !== round) return;
   const used = new Set([...s.B, ...s.Q]), rest = ORDER.filter((k) => !used.has(k)), hope = tries.filter((t) => t.guess <= bad * 0.9).sort((a, b) => a.guess - b.guess).filter((t, i, all) => all.findIndex((o) => o.c.say === t.c.say) === i).slice(0, 5), good = [];
-  for (const t of hope) { $('fixSay').textContent = `Shaking the room all 104 ways with the best ${hope.length === 1 ? 'one' : hope.length}…`; t.left = t.seen + await count(t, rest); if (mine !== round) return; if (bad - t.left >= Math.max(bad * 0.1, Math.min(10, bad * 0.6))) { good.push(t); drawFixes(good, bad); } }
+  for (const t of hope) { $('fixSay').textContent = `Shaking the room all 104 ways with the best ${hope.length === 1 ? 'one' : hope.length}…`; t.left = t.seen + await count(t, rest); if (mine !== round) return; if (bad - t.left >= Math.max(bad * 0.1, Math.min(10, bad * 0.5))) { good.push(t); drawFixes(good, bad); } }
   $('fixHead').textContent = good.length ? (best(good).left <= bad * 0.5 ? cap(best(good).c.say) : 'What would help most') : 'No single change helps much';
   $('fixSay').textContent = good.length ? `Now ${bad} of the 104 shakes are bad. Each line shows how many would be left with only that change.${loose()}` : `Every strap and move tried here left it about the same. The room may need something heavy taken out.${loose()}`;
 }
-const best = (l) => [...l].sort((a, b) => a.left - b.left || !!a.c.ids - !!b.c.ids)[0];
+/** Fewest bad shakes first. A few either way is a tie, and then one strap beats many, and any strap beats moving the bed. */
+const rank = (t) => Math.ceil(t.left / 3) * 10 + (t.c.things ? 2 : t.c.ids ? 1 : 0), best = (l) => [...l].sort((a, b) => rank(a) - rank(b))[0];
 function drawFixes(l, bad) {
   const box = $('fixes'); box.textContent = '';
-  for (const t of [...l].sort((a, b) => a.left - b.left)) {
+  for (const t of [...l].sort((a, b) => rank(a) - rank(b))) {
     const d = document.createElement('div'); d.className = 'fix'; d.innerHTML = '<h3></h3><div><div class="bar"><i></i></div><div class="small"></div></div><button>Do it</button>';
     d.querySelector('h3').textContent = t.c.say; d.querySelector('i').style.width = t.left / bad * 100 + '%'; d.querySelector('.small').textContent = `${t.left} bad ${t.left === 1 ? 'shake' : 'shakes'} left, from ${bad}`;
-    d.querySelector('button').addEventListener('click', () => { room = { ...t.room, things: t.room.things.map((o) => ({ ...o })) }; changed(); $('stage').scrollIntoView({ block: 'start' }); }); box.append(d);
+    d.querySelector('button').addEventListener('click', () => { const was = structuredClone(room); room = { ...t.room, plan: [...(room.plan || []), t.c.say].slice(-6), things: t.room.things.map((o) => ({ ...o })) }; changed(); before = was; plan(); scrollTo({ top: 0, behavior: calm.matches ? 'auto' : 'smooth' }); }); box.append(d);
   }
 }
 
 // ---- arranging ----
+/** What has been changed here but still has to be done in the real room. */
+function plan() { const p = room.plan || []; $('plan').hidden = !p.length; $('planSay').textContent = p.length ? `Still to do in the real room: ${list(p.map((s, i) => (i ? s[0].toLowerCase() + s.slice(1) : s[0].toLowerCase() + s.slice(1))))}.` : ''; $('undo').hidden = !before; }
 let timer; const later = () => { round++; team?.drop('g' + (round - 1)); clearTimeout(timer); timer = setTimeout(shakeAll, 700); };
-function changed() { film = null; stop(); scene.night(0); $('tell').textContent = ''; $('again').hidden = true; lit(-1); if (picked && !room.things.some((t) => t.id === picked)) picked = null; redraw(); panel(); later(); }
+function changed() { film = null; before = null; plan(); stop(); scene.night(0); $('tell').textContent = ''; $('again').hidden = true; lit(-1); if (picked && !room.things.some((t) => t.id === picked)) picked = null; redraw(); panel(); later(); }
 function pick(id) { picked = id; if (!playing) $('tell').textContent = ''; scene.mark(id); panel(); paint(); }
 function panel() {
   const t = room.things.find((o) => o.id === picked), box = $('tool'); box.hidden = !t || !!playing;
@@ -149,18 +156,28 @@ function panel() {
   if (!t) return; const k = KINDS[t.kind], s = size(t); $('toolName').textContent = k.name;
   const sized = !k.bed && !k.onTop && !k.leans; $('wBox').hidden = !sized; $('hBox').hidden = !sized || !!k.wall;
   if (sized) { for (const [q, key] of [['tw', 'w'], ['th', 'h']]) { $(q + 'v').textContent = Math.round(s[key] * 100) + ' cm'; } }
-  $('turn').hidden = !!k.wall; const can = t.kind === 'picture' ? ['Closed hooks', 'Open hook'] : t.kind === 'shelf' ? ['Add a lip', 'Take off the lip'] : k.bed || k.loose || k.open || t.kind === 'bedside' ? null : ['Strap to the wall', 'Take off the strap'];
+  $('turn').hidden = !!k.wall; const can = t.kind === 'picture' ? ['Use hooks that close', 'Use an open hook'] : t.kind === 'shelf' ? ['Add a lip', 'Take off the lip'] : k.bed || k.loose || k.open || t.kind === 'bedside' ? null : ['Strap to the wall', 'Take off the strap'];
   $('strap').hidden = !can; if (can) { $('strap').textContent = can[t.strap ? 1 : 0]; const far = !k.wall && !nearWall(room, t) && !t.strap; $('strap').disabled = far; $('strap').title = far ? 'Push it back against a wall first' : ''; }
 }
 /** Put t back against whichever wall is close, facing the room. */
 function snap(t) {
-  const k = KINDS[t.kind], s = size(t); if (k.onTop) return; const gaps = [t.z, t.x, room.d - t.z, room.w - t.x], reach = s.d / 2 + (k.bed ? 0.25 : 0.35);
+  const k = KINDS[t.kind], s = size(t); if (k.onTop) return;
+  if (k.bed) { const p = footprint(t); for (const [q, half, L] of [['x', p.w / 2, room.w], ['z', p.d / 2, room.d]]) { if (t[q] - half < 0.2) t[q] = half + 0.01; if (L - t[q] - half < 0.2) t[q] = L - half - 0.01; } return; }
+  const gaps = [t.z, t.x, room.d - t.z, room.w - t.x], reach = s.d / 2 + (k.bed ? 0.25 : 0.35);
   let i = gaps.indexOf(Math.min(...gaps)); if (gaps[t.turn] <= gaps[i] + 0.1) i = t.turn;
   if (gaps[i] < Math.max(reach, footprint(t)[i % 2 ? 'w' : 'd'] / 2 + 0.2)) { t.turn = i; const b = s.d / 2 + 0.01; if (i === 0) t.z = b; if (i === 1) t.x = b; if (i === 2) t.z = room.d - b; if (i === 3) t.x = room.w - b; }
   hold(t);
 }
 function hold(t) { const p = footprint(t); t.x = Math.max(p.w / 2, Math.min(room.w - p.w / 2, t.x)); t.z = Math.max(p.d / 2, Math.min(room.d - p.d / 2, t.z)); }
 const free = (t) => fits(room, t);
+/** If t doesn't fit where it is, slide it to the nearest place within 40 cm where it does. */
+function settle(t) {
+  if (free(t) || KINDS[t.kind].wall) return; const { x, z } = t, spots = [];
+  for (let i = -20; i <= 20; i++) for (let j = -20; j <= 20; j++) if (i * i + j * j <= 400) spots.push([i * 0.02, j * 0.02]);
+  spots.sort((a, b) => Math.hypot(...a) - Math.hypot(...b)); const against = !KINDS[t.kind].bed && t.turn % 2; // furniture on a wall slides along it
+  for (const [dx, dz] of spots) { if (!KINDS[t.kind].bed && nearWall(room, { ...t, x, z }) && Math.abs(against ? dx : dz) > 0.001) continue; t.x = x + dx; t.z = z + dz; hold(t); if (free(t)) return; }
+  t.x = x; t.z = z;
+}
 /** Things standing on t. They go where it goes. */
 const riders = (t) => (KINDS[t.kind].onTop || KINDS[t.kind].bed || KINDS[t.kind].wall ? [] : room.things.filter((o) => under(room, o) === t));
 
@@ -176,7 +193,7 @@ cv.addEventListener('pointermove', (e) => {
   if (drag.look) { scene.view.yaw = drag.yaw - (e.clientX - drag.x) * 0.006; scene.view.pitch = Math.max(0.25, Math.min(1.5, drag.pitch + (e.clientY - drag.y) * 0.005)); return paint(); }
   const t = drag.t, k = KINDS[t.kind];
   if (k.wall) { const w = scene.onWall(e); if (!w) return; const s = size(t), b = s.d / 2 + 0.001; t.turn = w.turn; if (w.turn % 2) { t.x = w.turn === 1 ? b : room.w - b; t.z = w.along; } else { t.z = w.turn === 0 ? b : room.d - b; t.x = w.along; } hold(t); }
-  else { const p = scene.onLevel(e, drag.y); if (!p) return; t.x = p.x + drag.dx; t.z = p.z + drag.dz; hold(t); snap(t); if (k.onTop) { const u = under(room, t); if (u) t.turn = u.turn; } }
+  else { const p = scene.onLevel(e, drag.y); if (!p) return; t.x = p.x + drag.dx; t.z = p.z + drag.dz; hold(t); snap(t); settle(t); if (k.onTop) { const u = under(room, t); if (u) t.turn = u.turn; } }
   for (const [o, dx, dz, dt] of drag.on) { const a = (t.turn - drag.was.turn) * Math.PI / 2, c = Math.cos(a), s = Math.sin(a); o.x = t.x + dx * c + dz * s; o.z = t.z - dx * s + dz * c; o.turn = (t.turn + dt + 4) % 4; }
   drag.moved = true; redraw(); scene.mark(t.id, !free(t));
 });
@@ -212,17 +229,19 @@ $('add').addEventListener('click', (e) => { const kind = e.target.dataset?.kind;
 function resize(key, v) { const was = structuredClone(room); room[key] = v; const L = room.door.wall % 2 ? room.d : room.w; room.door.at = Math.max(0.05, Math.min(room.door.at, L - 0.87)); for (const t of room.things) { const o = was.things.find((q) => q.id === t.id), p = footprint(t); if (key === 'w' && (t.turn === 3 || was.w - o.x < p.w / 2 + 0.1)) t.x = room.w - (was.w - o.x); if (key === 'd' && (t.turn === 2 || was.d - o.z < p.d / 2 + 0.1)) t.z = room.d - (was.d - o.z); } if (room.things.every(free)) return changed(); room = was; $('tell').textContent = 'The furniture needs that much space.'; panel(); }
 for (const [q, key] of [['rw', 'w'], ['rd', 'd']]) for (const e of [-1, 1]) $(q + (e < 0 ? 'Down' : 'Up')).addEventListener('click', () => resize(key, Math.max(2, Math.min(6, NEAT(room[key] + e * 0.1, 0.1)))));
 /** Send the door round the walls, a step at a time, to the next place where nothing is in its way. */
-$('door').addEventListener('click', () => { const was = room.door; for (let i = 1; i <= 60; i++) { const room2 = (w) => (w % 2 ? room.d : room.w) - 0.87; let at = was.at + i * 0.3, wall = was.wall; while (at > room2(wall)) { at -= Math.max(0.3, room2(wall)); wall = (wall + 1) % 4; } room.door = { wall, at: Math.max(0.05, at) }; if (room.things.every(free)) { changed(); scene.face(wall); $('tell').textContent = 'Press again to move it on.'; return; } } room.door = was; $('tell').textContent = 'There’s no other clear place for the door.'; });
+$('door').addEventListener('click', () => { const was = room.door; for (let i = 1; i <= 60; i++) { const room2 = (w) => (w % 2 ? room.d : room.w) - 0.87; let at = was.at + i * 0.3, wall = was.wall; while (at > room2(wall)) { at -= Math.max(0.3, room2(wall)); wall = (wall + 1) % 4; } room.door = { wall, at: Math.max(0.05, at) }; if (room.things.every(free)) { changed(); scene.face(wall); $('tell').textContent = `The door is on the ${['back', 'left', 'front', 'right'][wall]} wall now. Press again to move it on.`; return; } } room.door = was; $('tell').textContent = 'There’s no other clear place for the door.'; });
 for (const [b, f] of [['fDown', () => room.floor--], ['fUp', () => room.floor++], ['sDown', () => room.storeys--], ['sUp', () => { room.storeys++; }]]) $(b).addEventListener('click', () => { f(); room.storeys = Math.max(1, Math.min(40, room.storeys)); room.floor = Math.max(0, Math.min(room.storeys - 1, room.floor)); changed(); });
-$('empty').addEventListener('click', () => { if (!room.things.length && cleared) { room = cleared; cleared = null; } else { cleared = structuredClone(room); room.things = []; } changed(); }); $('sample').addEventListener('click', () => { room = structuredClone(EXAMPLE); changed(); });
+$('empty').addEventListener('click', () => { if (!room.things.length && cleared) { room = cleared; cleared = null; } else { cleared = structuredClone(room); room.things = []; delete room.plan; } changed(); }); $('sample').addEventListener('click', () => { room = structuredClone(EXAMPLE); changed(); }); $('undo').addEventListener('click', () => { if (before) { room = before; changed(); } });
 $('share').addEventListener('click', async () => { const url = location.href.replace(/#.*/, '') + '#room=' + pack(room); try { await navigator.clipboard.writeText(url); $('roomSay').textContent = 'Copied. Whoever opens it sees this room.'; } catch { $('roomSay').textContent = url; } });
-$('map').addEventListener('click', () => { mapOn = !mapOn; $('map').ariaPressed = mapOn; $('map').textContent = mapOn ? 'Hide where things land' : 'Show where things land'; if (mapOn) reset(); showMap(); });
-$('mute').addEventListener('click', () => { const on = noise.toggle(); $('mute').textContent = on ? 'Sound on' : 'Sound off'; $('mute').ariaPressed = !on; });
+$('map').addEventListener('click', () => { mapOn = !mapOn; $('map').ariaPressed = mapOn; $('map').textContent = mapOn ? 'Hide where things land' : 'Show where things land'; reset(); showMap(); $('tell').textContent = mapOn ? 'Red is where heavy things land most often.' : ''; });
+$('mute').addEventListener('click', () => { const on = noise.toggle(); $('mute').textContent = on ? 'Turn sound off' : 'Turn sound on'; });
 let turnNext = 0; $('go').addEventListener('click', () => { if (playing) { reset(); return; } if ($('go').textContent.includes('Next')) turnNext = (turnNext + 1) % 104; watch(ORDER[turnNext]); });
 $('again').addEventListener('click', () => watch(lastK));
 
+// inside another page the address belongs to that page, so a copied link would go nowhere
+$('share').hidden = window !== window.top;
 (async () => {
-  scene.resize(); redraw(); panel(); loop();
+  scene.resize(); redraw(); panel(); plan(); loop();
   try {
     quakes = await (await fetch('data/quakes.json')).json();
     drawGrid(); team = crew(quakes, Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 3) - 1))); $('go').disabled = false; shakeAll();

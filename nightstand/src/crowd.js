@@ -27,7 +27,7 @@ export const nearWall = (room, it) => { const t = (KINDS[it.kind].onTop && under
 /** What can be done about one thing: a strap, or taking it away. */
 export function remedy(room, t) {
   const k = KINDS[t.kind], the = k.name.toLowerCase(); if (k.bed) return null;
-  if (t.kind === 'picture') return t.strap ? { id: t.id, drop: true, say: `Take down the ${the} over the bed` } : { id: t.id, strap: true, say: 'Hang the picture on closed hooks' };
+  if (t.kind === 'picture') return t.strap ? { id: t.id, drop: true, say: `Take down the ${the} over the bed` } : { id: t.id, strap: true, say: 'Hang the picture on hooks that close' };
   if (t.kind === 'shelf') return t.strap ? { id: t.id, drop: true, say: 'Take down the wall shelf' } : { id: t.id, strap: true, say: 'Put a lip on the wall shelf' };
   if (k.onTop && t.kind !== 'tv') return { id: t.id, drop: true, say: `Take the ${the} down off the ${under(room, t) ? KINDS[under(room, t).kind].name.toLowerCase() : 'furniture'}` };
   return !t.strap && nearWall(room, t) ? { id: t.id, strap: true, say: `Strap the ${the} to the wall` } : null;
@@ -38,9 +38,13 @@ export const apply = (room, c) => ({ ...room, things: c.things || room.things.fi
 export function moves(room, bed, h) {
   const sides = room.things.filter((t) => t.kind === 'bedside'), riders = room.things.filter((t) => KINDS[t.kind].onTop && sides.includes(under(room, t))), rest = room.things.filter((t) => t !== bed && !sides.includes(t) && !riders.includes(t)), s = size(bed), out = [];
   const score = (b) => { let sum = 0; for (let x = -s.w / 2 + 0.05; x < s.w / 2; x += 0.1) for (let z = -s.d / 2 + 0.05; z < s.d * 0.4; z += 0.1) { const [a, c] = toRoom(b, x, z), i = Math.floor(a / 0.1), j = Math.floor(c / 0.1); sum += (h.share[j * h.nx + i] || 0) * (z < -s.d / 2 + 0.5 ? 3 : 1); } return sum; };
+  // how far something tall and unstrapped would lie over the pillows if it came straight forward
+  const tall = room.things.filter((t) => { const q = size(t); return !t.strap && !q.bed && !q.wall && !q.onTop && q.h >= 1.2; });
+  const reach = (b) => Math.max(0, ...tall.map((t) => { const q = size(t); let deep = 0; for (const e of [-0.4, 0, 0.4]) { const [x, z] = toRoom(b, e * s.w, -s.d / 2 + 0.25), a = t.turn * Math.PI / 2, dx = x - t.x, dz = z - t.z, side = dx * Math.cos(a) - dz * Math.sin(a), out = dx * Math.sin(a) + dz * Math.cos(a); if (Math.abs(side) < q.w / 2 + 0.15 && out > 0) deep = Math.max(deep, q.d / 2 + q.h - out); } return deep; })), now = reach(bed);
   for (let turn = 0; turn < 4; turn++) { const L = turn % 2 ? room.d : room.w; for (let a = s.w / 2 + 0.03; a <= L - s.w / 2 - 0.02; a += 0.1) {
     const back = s.d / 2 + 0.01, b = { ...bed, turn, x: turn === 1 ? back : turn === 3 ? room.w - back : a, z: turn === 0 ? back : turn === 2 ? room.d - back : a };
     const base = { ...room, things: [...rest, b] }; if (!fits(base, b)) continue;
+    if (reach(b) > Math.max(0, now)) continue; // never advise a pillow under something tall and loose
     let ok = true; const placed = [];
     for (const [i, t] of sides.entries()) { const q = size(t), spots = [i ? 1 : -1, i ? -1 : 1].map((e) => { const [x, z] = toRoom(b, e * (s.w / 2 + q.w / 2 + 0.03), -s.d / 2 + q.d / 2); return { ...t, turn, x, z }; }).concat(t), spot = spots.find((c) => fits({ ...base, things: [...base.things, ...placed] }, c)); if (!spot) { ok = false; break; } placed.push(spot); }
     if (!ok) continue;
@@ -59,7 +63,7 @@ export function ideas(room, outs) {
   for (const t of guilty) { // what stands on a guilty piece, or under it, may be the cause
     for (const c of [t, under(room, t)]) { const r = c && remedy(room, c); if (r && !out.some((o) => o.id === r.id)) out.push(r); }
   }
-  const all = room.things.filter((t) => remedy(room, t)?.strap); if (all.length > 1) out.splice(4, 0, { ids: all.map((t) => t.id), strap: true, say: 'Strap down everything that can be' });
+  const all = room.things.filter((t) => remedy(room, t)?.strap); if (all.length > 1) out.splice(4, 0, { ids: all.map((t) => t.id), strap: true, say: all.some((t) => KINDS[t.kind].wall) ? 'Strap the furniture and secure what hangs on the wall' : 'Strap all the tall and heavy furniture to the wall' });
   const worst = room.things.filter((t) => KINDS[t.kind].bed).map((b) => [b, outs.filter((o) => o.people.some((p) => p.bed === b.id && hurt(p))).length]).sort((a, b) => b[1] - a[1])[0]?.[0];
   return [...out.slice(0, 5), ...(worst ? moves(room, worst, heat(outs)) : [])];
 }

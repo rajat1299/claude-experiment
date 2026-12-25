@@ -10,7 +10,7 @@ Most people never strap furniture to the wall, because nobody can picture it fal
 - **Shake it** plays one recording, with every piece of furniture simulated, and says what hit whom, when and how hard.
 - It then shakes the room 104 ways: 13 recordings from eight directions. Press any square to watch that one.
 - It tries straps, taking things down and moving the bed, and shakes the room again with each. A change is only shown after all 104 shakes have been run with it, and only if it clearly helps.
-- Each bed is counted by itself, so a cot doesn't get lost in the total.
+- Each bed is counted by itself, and lighter hits are shown too, so "not badly hit" never hides a picture landing on a pillow.
 - Upper floors move more. That part is worked out from a simple building model.
 
 ## Run it

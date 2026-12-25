@@ -40,3 +40,7 @@ test('a child is hurt by less, bigger furniture weighs more, and a TV on drawers
   assert.ok(Math.abs(size({ kind: 'wardrobe', h: KINDS.wardrobe.h / 2 }).kg - KINDS.wardrobe.kg / 2) < 1e-9);
   const tv = T('v', 'tv', 0.25, 2.5, 1); assert.ok(nearWall({ ...room, things: [T('d', 'drawers', 0.25, 2.5, 1), tv] }, tv));
 });
+test('the bed is never moved to where a loose wardrobe would fall on the pillows', () => {
+  const r = { ...room, things: [T('b', 'double', 1.8, 1.04, 0), T('w', 'wardrobe', 3.4, 2.7, 3)] }, calm = { share: new Float32Array(37 * 35), nx: 37, nz: 35 }, pillows = (o) => o.map((c) => c.things.find((t) => t.id === 'b')).filter((b) => b.turn === 3 && b.z > 2);
+  assert.equal(pillows(moves(r, r.things[0], calm)).length, 0);
+});

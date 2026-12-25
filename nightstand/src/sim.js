@@ -127,3 +127,6 @@ export function run(R, room, quake, { seed = 1, film = false, vary = true, tail 
 }
 /** Was anyone in this bed badly hit, or trapped? A small child is taken to be hurt by half as much; that is a judgement, not a measurement. */
 export const hurt = (p) => { const k = p.small ? 0.5 : 1; return p.head >= HURT * k || p.body >= HURT * 2 * k || p.pinned > 0; };
+
+/** Something came down on them, but less hard than that. */
+export const touched = (p) => { const k = p.small ? 0.5 : 1; return !hurt(p) && (p.head >= 2 * k || p.body >= 4 * k); };
