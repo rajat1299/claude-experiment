@@ -72,6 +72,7 @@ canvas{max-width:100%;display:block}[hidden]{display:none}
     }
   });
   $('hear').addEventListener('click', async () => {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback'; // or an iPhone's ring switch silences it
     ctx ||= new AudioContext(); ctx.resume(); src?.stop();
     const b = $('hear'), before = $('say').textContent; b.disabled = true; b.textContent = 'Turning strokes into sound…';
     try {

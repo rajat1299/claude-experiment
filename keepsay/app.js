@@ -27,7 +27,9 @@ const progress = (el) => (n) => {
 
 // ---- sound ----
 let ctx, playing;
-const sound = () => { ctx ||= new AudioContext(); ctx.resume(); return ctx; };
+// iPhones hush web audio when the ring switch is off, unless told this is playback; recording needs the other setting
+const session = (type) => { if (navigator.audioSession) navigator.audioSession.type = type; };
+const sound = () => { session('playback'); ctx ||= new AudioContext(); ctx.resume(); return ctx; };
 const stop = () => { playing?.stop(); };
 function play(pcm, button, frame) {
   stop();
@@ -286,6 +288,7 @@ let pic, voice, made;
   $('rec').addEventListener('click', async () => {
     if (tape) return tape.stop();
     try {
+      session('play-and-record');
       const mic = await navigator.mediaDevices.getUserMedia({ audio: true }), bits = [], t0 = Date.now();
       stop(); tape = new MediaRecorder(mic);
       const tick = setInterval(() => { const s = (Date.now() - t0) / 1000; say.textContent = `Recording, ${s.toFixed(0)} s. This size holds up to ${longest().toFixed(0)}.`; if (s > 120) tape?.stop(); }, 250);
@@ -452,7 +455,7 @@ let found;
 // ---- how it works ----
 $('pair').innerHTML = [[1, 0.16], [0, 0.16], [1, 0.46], [0, 0.46]].map(([b, t]) => `<svg viewBox="0 0 100 100" role="img" aria-label="${b ? 'Leaning right, 1' : 'Leaning left, 0'}, ${t < 0.3 ? 'thin' : 'thick'}"><clipPath id="c${b}${t * 100}"><path d="M0 0h100v100H0z"/></clipPath><path clip-path="url(#c${b}${t * 100})" stroke="#0c0c0c" stroke-width="${t * 141}" d="${b ? 'M-50 150 150 -50' : 'M-50 -50 150 150'}"/></svg>`).join('');
 $('fits').innerHTML = '<tr><th>Print</th><th>All the detail</th><th>Longest</th></tr>' + SIZES.filter((s) => s.id !== 6).map((s) => `<tr><td>${s.name.split(',')[0]}</td><td class="n">${maxSeconds(s.id, 16, 40).toFixed(0)} s</td><td class="n">${maxSeconds(s.id, 8, 40).toFixed(0)} s</td></tr>`).join('');
-$('hurt').innerHTML = [['Everything wrong at once, picked at random', '199 of 200'], ['Tilted 40°, upside down, or curled paper', '20 of 20'], ['Blurred, shaken, dark, or with glare', '20 of 20'], ['Up to a third torn off or out of the shot', '28 of 28'], ['A quarter covered in coffee or pen', '8 of 8'], ['Faded by up to two thirds', '8 of 8'], ['Printed on a laser or inkjet printer', '24 of 24'], ['Printed by a photo lab, edges trimmed off', '45 of 45'], ['Photographed off a laptop screen', '12 of 12'], ['Shrunk to 1600 pixels and squashed twice', '15 of 15'], ['One close-up of less than half the picture', '7 of 10']].map(([a, b]) => `<tr><td>${a}</td><td class="n">${b}</td></tr>`).join('');
+$('hurt').innerHTML = [['Everything wrong at once, picked at random', '199 of 200'], ['Tilted 40°, upside down, or curled paper', '20 of 20'], ['Blurred, shaken, dark, or with glare', '20 of 20'], ['Up to a third torn off or out of the shot', '28 of 28'], ['Crumpled, folded, rained on or behind glass', '36 of 36'], ['A photocopy, up to four copies deep', '18 of 18'], ['A quarter covered in coffee or pen', '8 of 8'], ['Faded by up to two thirds', '8 of 8'], ['Printed on a laser or inkjet printer', '24 of 24'], ['Printed by a photo lab, edges trimmed off', '45 of 45'], ['Photographed off a laptop screen', '12 of 12'], ['Shrunk to 1600 pixels and squashed twice', '15 of 15'], ['One close-up of less than half the picture', '7 of 10']].map(([a, b]) => `<tr><td>${a}</td><td class="n">${b}</td></tr>`).join('');
 
 if (/^#(listen|ruin|make|read|how)$/.test(location.hash)) addEventListener('load', () => document.querySelector(location.hash)?.scrollIntoView());
 window.keepsay = { ask, get hero() { return hero; }, get ruin() { return ruin; }, get made() { return made; }, get found() { return found; } };
