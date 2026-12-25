@@ -123,7 +123,7 @@ function tally() {
 function strapSay() {
   const l = room.things.filter((t) => t.strap && !KINDS[t.kind].wall).map((t) => { const s = outs.flatMap((o) => o.straps.filter((q) => q.thing === t.id)), torn = outs.filter((o) => o.straps.some((q) => q.thing === t.id && q.broke)).length; return { t, torn, kg: Math.max(10, Math.ceil(Math.max(0, ...s.map((q) => q.pull)) / 98.1) * 10) }; });
   $('hold').hidden = !l.length || outs.length < 104; $('holdList').textContent = '';
-  for (const { t, torn, kg } of l) { const li = document.createElement('li'); li.textContent = torn ? `${KINDS[t.kind].name}: two straps aren’t always enough. One tore out in ${torn} of the 104 shakes, at a pull of 100 kg. Use four, or take some weight out.` : `${KINDS[t.kind].name}: up to ${kg} kg on each of two straps.`; $('holdList').append(li); }
+  for (const { t, torn, kg } of l) { const li = document.createElement('li'); li.textContent = torn ? `${KINDS[t.kind].name}: two straps aren’t always enough. One tore out in ${torn} of the 104 shakes, at a pull of 100 kg. Use at least four, and take some weight out.` : `${KINDS[t.kind].name}: up to ${kg} kg on each of two straps.`; $('holdList').append(li); }
 }
 
 // ---- the change that helps ----
