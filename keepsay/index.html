@@ -47,6 +47,7 @@ canvas,img,video{display:block;max-width:100%}
 .steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,3vw,44px);margin-top:36px;align-items:start}
 .step{display:grid;gap:14px;border-top:3px solid var(--ink);padding-top:16px;align-content:start}
 .drop{border:1.5px dashed var(--soft);min-height:200px;display:grid;place-items:center;padding:16px;text-align:center;position:relative;cursor:pointer;font-weight:500}
+.drop.full{cursor:default}.drop.full input{pointer-events:none}#crop{touch-action:none;cursor:grab}#crop:active{cursor:grabbing}#crop:focus-visible{outline:0}#framing{display:grid;gap:12px;justify-items:start}#framing label:first-child{width:100%}
 .drop.over{background:var(--loud);color:#0c0c0c}
 .drop input,.btn input{position:absolute;opacity:0;inset:0;width:100%;height:100%;cursor:pointer;font-size:0}.btn{position:relative;overflow:hidden}
 .drop:has(:focus-visible),.btn:has(:focus-visible){outline:3px solid var(--hot)}
@@ -111,8 +112,9 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
   <p style="margin-top:14px">Everything happens on this device. Your photo and your recording aren’t uploaded.</p>
   <div class="steps">
     <div class="step"><h3>A picture</h3>
-      <div class="drop" id="dropPic"><span id="picHint">Choose a photo or drop one here</span><canvas id="crop" hidden></canvas><input type="file" id="pic" accept="image/*" aria-label="Choose a photo"></div>
-      <p class="small">Faces that fill the frame come out best. The middle of the photo is used.</p>
+      <div class="drop" id="dropPic"><span id="picHint">Choose a photo or drop one here</span><canvas id="crop" hidden tabindex="0" role="img" aria-label="Your photo as it will be framed. Drag it, or use the arrow keys, to move it."></canvas><input type="file" id="pic" accept="image/*" aria-label="Choose a photo"></div>
+      <p class="small">Faces that fill the frame come out best.</p>
+      <div id="framing" hidden><label>Zoom, then drag the photo into place<input type="range" id="zoom" min="1" max="5" step="0.02" value="1"></label><label class="btn" for="pic">Choose another photo</label></div>
       <label>Print size<select id="size"></select></label>
       <label class="tick"><input type="checkbox" id="wash" checked>Keep a pale wash of colour</label>
     </div>

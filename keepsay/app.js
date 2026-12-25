@@ -98,14 +98,16 @@ addEventListener('resize', () => { for (const c of sheets.keys()) redraw(c); });
 const show = (c, image, id) => { const s = sheetOf(c); c.dataset.cells = GRIDS[id].w + 2 * PAD; put(s, image); redraw(c); };
 const put = (c, image) => { c.width = image.width; c.height = image.height; c.getContext('2d', { willReadFrequently: true }).putImageData(image, 0, 0); };
 
-/** Average the middle of a picture down to one colour per stroke. */
-function toCells(src, id) {
+/** Which part of a photo to use for a w by h picture. x and y run 0 to 1 over the room there is to move. */
+const within = (src, w, h, { x, y, zoom } = { x: 0.5, y: 0.5, zoom: 1 }) => { const f = Math.min(src.width / w, src.height / h) / zoom; return [(src.width - w * f) * x, (src.height - h * f) * y, w * f, h * f]; };
+/** Average part of a photo down to one colour per stroke. */
+function toCells(src, id, frame) {
   const { w, h } = GRIDS[id], S = 3, c = document.createElement('canvas');
   c.width = w * S; c.height = h * S;
-  const g = c.getContext('2d', { willReadFrequently: true }), f = Math.min(src.width / w, src.height / h);
+  const g = c.getContext('2d', { willReadFrequently: true });
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
   g.imageSmoothingQuality = 'high';
-  g.drawImage(src, (src.width - w * f) / 2, (src.height - h * f) / 2, w * f, h * f, 0, 0, c.width, c.height);
+  g.drawImage(src, ...within(src, w, h, frame), 0, 0, c.width, c.height);
   const d = g.getImageData(0, 0, c.width, c.height).data, rgb = new Uint8Array(w * h * 3), gray = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const s = [0, 0, 0];
@@ -236,8 +238,9 @@ const SIZES = [
 /** Paper each grid is meant for, in inches. */
 const PAPER = { 0: [4, 6], 2: [5, 7], 3: [5, 5], 4: [8, 10], 6: [6, 4] };
 let pic, voice, made;
+const frame = { x: 0.5, y: 0.5, zoom: 1 };
 {
-  const size = $('size'), say = $('sndSay'), go = $('go'), goSay = $('goSay');
+  const size = $('size'), drop = $('dropPic'), say = $('sndSay'), go = $('go'), goSay = $('goSay');
   size.innerHTML = SIZES.map((s, i) => `<option value="${i}">${s.name}</option>`).join('');
   const id = () => SIZES[size.value].id, words = () => new TextEncoder().encode($('caption').value.trim()).length;
   const longest = () => maxSeconds(id(), 8, words());
@@ -245,9 +248,9 @@ let pic, voice, made;
 
   const refresh = () => {
     if (pic) {
-      const { w, h } = GRIDS[id()], c = $('crop'), f = Math.min(pic.width / w, pic.height / h), k = 600 / Math.max(w, h);
-      c.width = w * k; c.height = h * k; c.hidden = false; $('picHint').hidden = true;
-      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(pic, (pic.width - w * f) / 2, (pic.height - h * f) / 2, w * f, h * f, 0, 0, c.width, c.height);
+      const { w, h } = GRIDS[id()], c = $('crop'), k = 600 / Math.max(w, h);
+      c.width = w * k; c.height = h * k; c.hidden = false; $('picHint').hidden = true; $('framing').hidden = false; drop.classList.add('full');
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(pic, ...within(pic, w, h, frame), 0, 0, c.width, c.height);
     }
     if (voice) {
       const secs = voice.length / RATE, max = longest(), over = secs > max + 0.05;
@@ -262,9 +265,20 @@ let pic, voice, made;
   };
   for (const e of ['size', 'from', 'caption']) $(e).addEventListener('input', refresh);
 
-  const drop = $('dropPic');
-  const takePic = async (file) => { if (!file) return; try { pic = await createImageBitmap(file); refresh(); } catch { $('picHint').hidden = false; $('picHint').textContent = 'This browser can’t open that picture. Try a JPEG or PNG.'; } };
+  const takePic = async (file) => { if (!file) return; try { pic = await createImageBitmap(file); Object.assign(frame, { x: 0.5, y: 0.5, zoom: 1 }); $('zoom').value = 1; refresh(); } catch { $('picHint').hidden = false; $('picHint').textContent = 'This browser can’t open that picture. Try a JPEG or PNG.'; } };
   $('pic').addEventListener('change', (e) => takePic(e.target.files[0]));
+  const crop = $('crop');
+  /** Slide the photo under its frame by a share of the frame's size. */
+  const slide = (dx, dy) => {
+    const { w, h } = GRIDS[id()], [, , pw, ph] = within(pic, w, h, frame), hold = (v) => Math.max(0, Math.min(1, v));
+    if (pic.width - pw > 1) frame.x = hold(frame.x - dx * pw / (pic.width - pw));
+    if (pic.height - ph > 1) frame.y = hold(frame.y - dy * ph / (pic.height - ph));
+    refresh();
+  };
+  crop.addEventListener('pointerdown', (e) => crop.setPointerCapture(e.pointerId));
+  crop.addEventListener('pointermove', (e) => { if (crop.hasPointerCapture(e.pointerId)) slide(e.movementX / crop.clientWidth, e.movementY / crop.clientHeight); });
+  crop.addEventListener('keydown', (e) => { const d = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key]; if (d) { e.preventDefault(); slide(d[0] * 0.03, d[1] * 0.03); } });
+  $('zoom').addEventListener('input', (e) => { frame.zoom = +e.target.value; if (pic) refresh(); });
   for (const t of ['dragover', 'dragleave', 'drop']) drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.toggle('over', t === 'dragover'); if (t === 'drop') takePic(e.dataTransfer.files[0]); });
 
   /** To 24 kHz mono, silence trimmed off both ends, at a sensible loudness. */
@@ -306,7 +320,7 @@ let pic, voice, made;
       const { codes } = await ask('listen', { pcm }, note);
       ask('forget');
       goSay.textContent = 'Drawing the strokes…';
-      const job = { id: gid, codes, text, ...toCells(pic, gid), wash: $('wash').checked ? 1 : 0 }, w = SIZES[size.value].w;
+      const job = { id: gid, codes, text, ...toCells(pic, gid, frame), wash: $('wash').checked ? 1 : 0 }, w = SIZES[size.value].w;
       const { image } = await ask('engrave', { ...job, px: 6 });
       $('made').hidden = false; show($('out'), image, gid);
       goSay.textContent = 'Reading it back to make sure…';
