@@ -1,5 +1,7 @@
+import { dump } from './codec.js';
+
 /** Strings, quoted names, comments, words, and everything else one character at a time. */
-export const TOKEN = /[eE]'(?:\\[^]|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\$([A-Za-z_]\w*)?\$[^]*?\$\1\$|--[^\n]*|\/\*[^]*?\*\/|[A-Za-z_][\w$]*|\d+(?:\.\d+)?|[^]/g;
+export const TOKEN = /[eE]'(?:\\[^]|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\$([A-Za-z_]\w*)?\$[^]*?\$\1\$|--[^\n]*|\/\*(?:[^]*?\*\/|[^]*$)|[A-Za-z_][\w$]*|\d+(?:\.\d+)?|[^]/g;
 
 /** An action is made of single statements that read or change rows. Anything else is refused, however it is dressed up. */
 export function onlyOne(sql) {
@@ -31,12 +33,13 @@ export function nameAt(w, i) {
 
 /**
  * Take an INSERT apart: { table, cols, body, tail } plus everything before the column list. Null if this is not one.
- * `auto(i)` says whether the i-th value of each row was left to the database: a list with one answer per VALUES row, or one answer for a SELECT.
+ * `auto(i)` says for each VALUES row whether its i-th value was left empty, or null if only the database can tell.
  */
 export function insertParts(sql, params = []) {
   const w = words(sql);
   let depth = 0, i = 0;
   for (; i < w.length; i++) { if (w[i].t === '(') depth++; else if (w[i].t === ')') depth--; else if (!depth && (w[i].low === 'insert' || w[i].low === 'replace')) break; }
+  const start = i;
   while (w[i] && w[i].low !== 'into') i++;
   if (!w[i]) return null;
   let [table, k] = nameAt(w, i + 1);
@@ -68,11 +71,23 @@ export function insertParts(sql, params = []) {
     if (values) out.pop();
     return out;
   };
+  /** Is this value nothing? Null if it takes the database to say. */
   const empty = (x) => {
-    if (x.length === 1 && x[0].low === 'null') return true;
-    if (x.length === 1 && x[0].t === '?') return (Array.isArray(params) ? params[x[0].q] : undefined) == null;
-    return x.length === 2 && /^[:@$]$/.test(x[0].t) && !Array.isArray(params) && (params[x[1].t] ?? params[x[0].t + x[1].t]) == null;
+    if (x?.length === 2 && /^[:@$]$/.test(x[0].t) && !Array.isArray(params)) return (params[x[1].t] ?? params[x[0].t + x[1].t]) == null;
+    if (x?.length !== 1) return null;
+    if (x[0].t === '?') return numbered || !Array.isArray(params) ? null : params[x[0].q] == null;
+    return x[0].low === 'null' ? true : /^['\d]/.test(x[0].t) ? false : null;
   };
-  const auto = (n) => rows().map((r) => n < 0 || (r[n] && empty(r[n])));
-  return { head, table, cols, body: sql.slice(w[from].at, k < w.length ? w[k].at : sql.length), kind: mine[0].low, picky: /^(on)$/.test(w[k]?.low ?? '') || /\bor\s+ignore\b/i.test(head), tail: k < w.length ? sql.slice(w[k].at) : '', auto, width: () => rows()[0]?.length ?? 0 };
+  const numbered = w.some((x, n) => x.t === '?' && /^\d/.test(w[n + 1]?.t));
+  const auto = (n) => { if (mine[0].low !== 'values') return null; const out = rows().map((r) => empty(r[n])); return out.includes(null) ? null : out; };
+  /** The parameters that a part of this statement uses. */
+  const given = (part) => { const p = words(part); return !Array.isArray(params) ? Object.fromEntries(Object.entries(params).filter(([k]) => p.some((x, n) => /^[:@$]$/.test(x.t) && p[n + 1]?.t === k.replace(/^[:@$]/, '')))) : numbered ? params : params.slice(0, p.filter((x) => x.t === '?').length); };
+  return { head, table, cols, body: sql.slice(w[from].at, w[k - 1].end), kind: mine[0].low, picky: /^(on)$/.test(w[k]?.low ?? '') || /\bor\s+ignore\b/i.test(head), tail: k < w.length ? sql.slice(w[k].at) : '', before: sql.slice(0, w[start].at), auto, given, count: () => rows().length, width: () => rows()[0]?.length ?? 0 };
+}
+
+/** Two answers with the same rows in another order, to a question that did not ask for one. */
+export function sameBag(sql, a, b) {
+  if (!a?.v || !b?.v || /\border\s+by\b/i.test(sql) || a.v.length !== b.v.length || dump(a.c) !== dump(b.c)) return false;
+  const bag = (r) => r.v.map(dump).sort().join('\n');
+  return bag(a) === bag(b);
 }

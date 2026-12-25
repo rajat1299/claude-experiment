@@ -9,7 +9,7 @@ export function openSqljs(SQL, bytes) {
   const bytesOf = () => {
     const out = db.export();
     cache.clear();
-    db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON');
+    db.exec('PRAGMA foreign_keys=ON;');
     return out;
   };
   const raw = {

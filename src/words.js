@@ -1,16 +1,37 @@
 // Retcon's answers in plain words, shared by the command line and the agent tools.
+import { words } from './sql.js';
 
 export const clip = (s, n = 100) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const values = (v) => clip(typeof v === 'string' ? v : JSON.stringify(v), 90);
 
+/** A statement with its values filled in, for reading only. */
+export function spoken({ sql, params } = {}) {
+  if (typeof sql !== 'string' || !params || !Object.keys(params).length) return sql ?? '';
+  const w = words(sql), say = (v) => (v == null ? 'NULL' : typeof v === 'string' ? `'${v}'` : typeof v === 'object' ? JSON.stringify(v) : String(v));
+  let out = '', from = 0, n = 0;
+  for (let i = 0; i < w.length; i++) {
+    const next = w[i + 1], tight = next?.at === w[i].end;
+    if (!/^[?$:@]$/.test(w[i].t) || (w[i].t === ':' && w[i - 1]?.t === ':')) continue;
+    const key = tight && /^\d+$/.test(next.t) ? next.t - 1 : tight && /^\w+$/.test(next.t) && !Array.isArray(params) ? (next.t in params ? next.t : w[i].t + next.t) : w[i].t === '?' ? n++ : null;
+    if (key == null || !(key in params)) continue;
+    out += sql.slice(from, w[i].at) + say(params[key]);
+    from = w[i].t === '?' && !(tight && /^\d+$/.test(next.t)) ? w[i].end : next.end;
+  }
+  return out + sql.slice(from);
+}
+
 export function sentence(a) {
-  if (a.note) return clip(a.note);
   const i = a.input ?? {};
-  if (a.name === '@look' || a.name === '@do') return clip(i.sql ?? '');
+  // What somebody said about it then need not be true of what it was changed into.
+  if (a.note && !(a.amended && a.name[0] === '@')) return clip(a.note);
+  if (a.name === '@look' || a.name === '@do') return clip(spoken(i), 160);
   if (a.name === '@effect') return clip(`${i.kind}: ${JSON.stringify(i.payload)}`);
   if (a.name === '@outside') return a.changes?.length ? clip(`Changed outside Retcon: ${a.changes.map(([t, k]) => `${t} ${k}`).join(', ')}`) : 'Changed outside Retcon';
   return clip(`${a.name}${a.input == null ? '' : ' ' + JSON.stringify(a.input)}`);
 }
+
+/** What became of an action, if that is not simply that it stands. */
+export const mark = (a) => (a.state === 'ok' ? '' : `[${a.state === 'removed' ? 'taken out' : a.state}] `) + (a.amended ? '[changed] ' : '');
 
 export const outcomes = { removed: 'taken out', dropped: 'no longer done', changed: 'goes differently', inserted: 'added', held: 'needs a decision', stands: 'stands', adjusted: 'same decision, new values' };
 
@@ -48,26 +69,38 @@ export function report(plan, { rows = 20 } = {}) {
   // The ones that look connected to the change come first.
   moved.sort((a, b) => (a.related === false) - (b.related === false));
   if (moved.length) out.push('', 'What goes differently');
-  for (const e of moved.slice(0, rows)) {
+  const far = moved.findIndex((e) => e.related === false);
+  for (const [i, e] of moved.slice(0, rows).entries()) {
+    if (i === far) out.push('', `  ${moved.length - far} more came later in the same conversation, but mention nothing that is different:`);
     out.push(`  #${e.id} ${e.actor ?? ''}: ${sentence({ ...e, note: e.note.before })}`);
     if (e.note.after && e.note.after !== e.note.before) out.push(`      now: ${clip(e.note.after)}`);
     if (e.because) out.push(...contrast(e.because.before, e.because.after).map((l) => '      ' + l));
-    if (e.newInput?.sql && e.newInput.sql !== e.input?.sql) out.push(`      now: ${clip(e.newInput.sql, 200)}`);
+    if (e.newInput?.sql && spoken(e.newInput) !== spoken(e.input ?? {})) out.push(`      now: ${clip(spoken(e.newInput), 200)}`);
+    else if (e.newInput && !e.newInput.sql) out.push(`      now: ${clip(JSON.stringify(e.newInput.payload ?? e.newInput), 200)}`);
     if (e.reason) out.push(`      ${e.reason}`);
   }
-  if (moved.length > rows) out.push(`  and ${moved.length - rows} more`);
+  if (moved.length > rows) out.push(`  and ${moved.length - rows} more (--limit shows more)`);
   const d = plan.rows;
   out.push('', d.length ? `Rows that end up different today (${d.length})` : 'No row ends up different today.');
   for (const r of d.slice(0, rows)) out.push(`  ${r.table} ${r.key}: ${!r.before ? 'appears ' + values(r.after) : !r.after ? 'goes away' : r.columns.map((c) => `${c} ${values(r.before[c] ?? 'empty')} → ${values(r.after[c] ?? 'empty')}`).join(', ')}`);
-  if (d.length > rows) out.push(`  and ${d.length - rows} more`);
+  if (d.length > rows) out.push(`  and ${d.length - rows} more (--limit shows more)`);
   const o = plan.outside.filter((x) => x.type !== 'cancel' && x.type !== 'waiting'), soon = plan.outside.length - o.length;
   if (o.length) out.push('', `Already out in the world and now wrong (${o.length})`, ...letters(o).slice(0, rows * 2));
   if (soon) out.push('', `${soon} message(s) had not been sent yet. They will go out corrected, or not at all.`);
   return out.join('\n');
 }
 
-export const letters = (list) => list.map((o) => {
+/** Everything in a message, and of a corrected one only what is different. */
+function whole(o, before, after) {
+  const lines = (v, w) => (v && typeof v === 'object' ? Object.entries(v).filter(([k]) => !w || JSON.stringify(v[k]) !== JSON.stringify(w[k])).map(([k, x]) => [k, typeof x === 'string' ? x : JSON.stringify(x)]) : [['', typeof v === 'string' ? v : JSON.stringify(v)]]);
+  if (o.type !== 'correct' || typeof before !== 'object' || typeof after !== 'object') return lines(before ?? after).map(([k, v]) => `      ${k}: ${v}`);
+  const now = Object.fromEntries(lines(after, before)), was = Object.fromEntries(lines(before, after)), same = lines(before).filter(([k]) => !(k in was) && !(k in now));
+  return [...same.map(([k, v]) => `      ${k}: ${v}`), ...Object.keys({ ...was, ...now }).flatMap((k) => [`      ${k} said:       ${was[k] ?? 'nothing'}`, `      ${' '.repeat(k.length)} should say: ${now[k] ?? 'nothing'}`])];
+}
+
+export const letters = (list, full = false) => list.map((o) => {
   const before = o.before ?? o.sent, after = o.after ?? o.want;
+  if (full) return [`  ${{ retract: 'Should not have gone out', correct: 'Went out wrong', send: 'Never went out' }[o.type]}: ${o.kind}${o.action ? ` from #${o.action}` : ''}  [${o.id}]`, ...whole(o, before, after), ...(o.note ? [`      note: ${o.note}`] : [])].join('\n');
   return `  ${{ retract: 'should not have gone out', correct: 'went out wrong', send: 'never went out' }[o.type]}: ${o.kind} ${values(before ?? after)}${o.type === 'correct' ? ` → ${values(after)}` : ''}  [${o.id}]`;
 });
 
@@ -92,11 +125,11 @@ export function news(h, max = 5) {
 export function question(h) {
   const b = h.brief;
   if (!b) return `Action ${h.id} was repeated as it was, but what it relied on has changed.\n${h.reason ?? ''}\n${contrast(h.because?.before, h.because?.after, 12).join('\n')}`;
-  const steps = b.seen.map((s, i) => `${i + 1}. ${clip(s.did.sql ?? `${s.did.kind} ${JSON.stringify(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${JSON.stringify(s.saw ?? null)}${'sawBefore' in s ? `\n   what is different from what you saw then: ${contrast(s.sawBefore, s.saw, 12).join('; ')}` : ''}`}`);
+  const steps = b.seen.map((s, i) => `${i + 1}. ${clip(s.did.sql ? spoken(s.did) : `${s.did.kind} ${JSON.stringify(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${JSON.stringify(s.saw ?? null)}${'sawBefore' in s ? `\n   what is different from what you saw then: ${contrast(s.sawBefore, s.saw, 12).join('; ')}` : ''}`}`);
   const d = b.decision;
   return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the corrected answers:', ...steps, '',
-    `At this point you decided to: ${d.step === 'effect' ? `send this ${d.input.kind}: ${JSON.stringify(d.input.payload)}` : d.input.sql}${d.input.params?.length || Object.keys(d.input.params ?? {}).length ? `  with ${JSON.stringify(d.input.params)}` : ''}`, '',
+    `At this point you decided to: ${d.step === 'effect' ? `send this ${d.input.kind}: ${JSON.stringify(d.input.payload)}` : spoken(d.input)}`, '',
     'Knowing what you know now, would you still do exactly that?',
-    'Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…same shape as the original…},"reason":"…"}.',
+    'Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…same shape as the original, or only the values that change…},"reason":"…"}.',
     `The original input was: ${JSON.stringify(d.input)}`].join('\n');
 }

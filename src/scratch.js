@@ -6,7 +6,7 @@ import { hash, rng, dump } from './codec.js';
  * `db` is an empty raw database from one of the drivers.
  */
 export async function fromScratch(db, schema, handlers, line) {
-  db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;' + schema);
+  db.exec('PRAGMA foreign_keys=ON;' + schema);
   const effects = [], states = {};
   for (const a of line) {
     if (a.gone) { a.ddl?.forEach((sql) => db.exec(sql)); continue; }
@@ -23,6 +23,7 @@ export async function fromScratch(db, schema, handlers, line) {
       say() {},
       effect: (kind, payload, { key } = {}) => mine.push({ id: `${a.id}:${kind}:${key ?? mine.filter((e) => e.kind === kind).length}`, kind, payload }),
     };
+    if (db.clocks) db.during = { ts: a.ts, roll: (make) => make() };
     db.exec('BEGIN');
     try { await handlers[a.name](ctx, a.input); db.exec('COMMIT'); effects.push(...mine); states[a.id] = 'ok'; } catch (e) { db.exec('ROLLBACK'); states[a.id] = 'failed: ' + e.message; }
     a.ddl?.forEach((sql) => db.exec(sql));

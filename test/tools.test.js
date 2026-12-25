@@ -53,7 +53,6 @@ test('agents over MCP: a wrong price, a refund decided from it, and the question
   await support.use('send', { kind: 'email', payload: { to: 'Dana', text: 'You get $350.10 back' }, why: 'Tell Dana' });
   await stock.use('look', { sql: "SELECT stock FROM product WHERE id='mug'" });
   await stock.use('change', { sql: "UPDATE product SET stock=stock+5 WHERE id='mug'", why: 'Delivery' });
-  assert.match((await stock.use('change', { sql: "UPDATE product SET stock=1 WHERE id=datetime('now')", why: 'x' })).text, /write :now/);
   assert.match((await stock.use('change', { sql: 'DROP TABLE product', why: 'x' })).text, /Not allowed/);
   assert.match((await stock.use('look', { sql: 'DELETE FROM product' })).text, /for reading/);
   await Promise.all([pricing.stop(), stock.stop()]);
@@ -72,7 +71,7 @@ test('agents over MCP: a wrong price, a refund decided from it, and the question
   const ids = [...q.text.matchAll(/^Action (\d+)$/gm)].map((m) => Number(m[1]));
   assert.equal(ids.length, 2);
   assert.match(q.text, /send this email: \{"to":"Dana"/);
-  assert.match((await support.use('decide', { action: ids[1], verdict: 'replace', input: { payload: 'x' }, reason: 'x' })).text, /needs an input like/);
+  assert.match((await support.use('decide', { action: ids[1], verdict: 'replace', input: { amont: 12 }, reason: 'x' })).text, /was not given "amont"/);
   await support.use('decide', { action: ids[0], verdict: 'drop', reason: 'The price never fell' });
   assert.equal(db.prepare('SELECT count(*) n FROM refund').get().n, 0);
   assert.equal((await support.use('decide', { action: ids[1], verdict: 'drop', reason: 'No refund, no email' })).bad, false);
@@ -227,10 +226,10 @@ test('after a repair: related questions first, honest letters, answers in the fo
   assert.ok(q.indexOf('#6') < q.indexOf('mention nothing') && q.indexOf('#4') > q.indexOf('mention nothing'), q);
   assert.doesNotMatch(q, /#5/, 'a step that failed is not a decision');
   assert.match((await run('letters', f)).out, /3 decision\(s\) are still open/);
-  assert.match((await run('decide', f, 'unrelated', 'keep')).out, /Decided #4.*2 decisions/);
+  assert.match((await run('decide', f, 'unrelated', 'keep')).out, /Decided #4[^]*2 decisions/);
   assert.match((await run('decide', f, '3', `{"verdict":"replace","input":{"sql":"INSERT INTO shoot(location,day) VALUES(1,'26 June')"},"reason":"moved"}`)).out, /1 decision /);
   await run('decide', f, '6', '{"kind":"email","payload":{"to":"crew","text":"Harbour on 26 June"}}');
-  assert.match((await run('letters', f)).out, /went out wrong.*16 June.*26 June/);
+  assert.match((await run('letters', f)).out, /[Ww]ent out wrong[^]*16 June[^]*26 June/);
   assert.deepEqual(all('SELECT day FROM shoot'), [['26 June'], ['1 July']]);
 
   assert.match((await run('back', f, '1', '--apply')).out, /Nothing left to put right/);

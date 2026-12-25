@@ -1,5 +1,6 @@
 import { dump, hash, load } from './codec.js';
 import { Reads } from './reads.js';
+import { corrected } from './fields.js';
 import { Recorder, memoOf } from './recorder.js';
 import { plan } from './repair.js';
 import { pause } from './pause.js';
@@ -19,8 +20,13 @@ export class Retcon {
     const rc = new Retcon();
     Object.assign(rc, { raw, handlers: { ...STEPS }, queue: Promise.resolve(), clock: opts.clock ?? Date.now });
     await raw.exec(raw.World.LOG);
-    if (opts.schema && !(await rc.meta('installed'))) await raw.exec(opts.schema);
-    await rc.look();
+    const first = !(await rc.meta('installed'));
+    if (opts.schema && first) await raw.exec(opts.schema);
+    try { await rc.look(); } catch (e) {
+      // Leave nothing behind in a database that turned out not to suit.
+      if (first) await rc.world.forget().catch(() => {});
+      throw e;
+    }
     for (const [name, fn] of Object.entries(opts.handlers ?? {})) rc.handler(name, fn);
     return rc;
   }
@@ -71,7 +77,7 @@ export class Retcon {
         net.set(id, [t.name, key, null, img]);
       }
       for (const [id, [n, , before, after]] of net) if (tables.some((t) => t.name === n) && before && !after) net.delete(id);
-      if (net.size) await this.writeOutside(net);
+      if (net.size) await this.writeOutside([net, this.clock()]);
       await world.commit();
     } catch (e) { await world.rollback(); throw e; }
   }
@@ -111,7 +117,7 @@ export class Retcon {
         const key = world.keyOf(t, img), id = t.name + '\0' + key, prev = net.get(id);
         net.set(id, [t.name, key, prev ? prev[2] : this.widen(t.name, img.slice(0, from)), img]);
       }
-      if (net.size) await this.writeOutside(net);
+      if (net.size) await this.writeOutside([net, this.clock()]);
       await this.meta('added', JSON.stringify(this.added));
       await world.commit();
     } catch (e) { await world.rollback(); throw e; }
@@ -201,30 +207,33 @@ export class Retcon {
 
   async nextId() { return Math.floor(Math.max(...(await this.db('SELECT coalesce(max(id),0), coalesce(max(pos),0) FROM _retcon_log'))[0])) + 1; }
 
-  async append(a) {
-    const { rec } = a;
+  async append(...list) {
     await this.db(`INSERT INTO _retcon_log(id,rev,pos,ts,actor,session,name,input,code,state,error,result,tables,ops,changes,pins,effects,note)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [a.id, a.rev, a.pos, a.ts, a.actor, a.session, a.name, dump(a.input), a.code, a.state, a.error, dump(a.result),
-      dump(rec.reads.save()), dump(rec.ops), dump(rec.changes), dump(rec.pins), dump(rec.effects), a.note]);
+      VALUES${list.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')}`,
+    list.flatMap(({ rec, ...a }) => [a.id, a.rev, a.pos, a.ts, a.actor, a.session, a.name, dump(a.input), a.code, a.state, a.error, dump(a.result),
+      dump(rec.reads.save()), dump(rec.ops), dump(rec.changes), dump(rec.pins), dump(rec.effects), a.note]));
   }
 
   /** Rows changed by something that is not Retcon (a person in a SQL console, another service) become one "@outside" action. */
   async claimOutside() {
     const tables = await this.world.unclaimed();
     if (!tables.length) return false;
-    const moves = [], net = await this.world.drain(tables, new Map(), null, moves);
-    // Somebody gave a row another key. Remember which one it was.
-    for (const [t, from, to] of moves) { const a = net.get(t + '\0' + from), b = net.get(t + '\0' + to); if (a && !a[3] && b && !b[2] && b[3]) b[4] = from; }
-    await this.writeOutside(net);
+    const others = await this.world.others(tables);
+    for (const { net, moves } of others) {
+      // Somebody gave a row another key. Remember which one it was.
+      for (const [t, from, to] of moves) { const a = net.get(t + '\0' + from), b = net.get(t + '\0' + to); if (a && !a[3] && b && !b[2] && b[3]) b[4] = from; }
+    }
+    await this.writeOutside(...others.map(({ net, at }) => [net, this.clock === Date.now ? at : this.clock()]));
     return true;
   }
-  async writeOutside(net) {
-    const reads = new Reads();
-    reads.changes(this.world, net.values());
-    const rec = { reads, ops: [], changes: [...net.values()], pins: {}, effects: [] };
-    const id = await this.nextId();
-    await this.append({ id, rev: 0, pos: id, ts: this.clock(), actor: 'outside', session: null, name: '@outside', input: null, code: null, state: 'ok', error: null, result: null, rec, note: null });
+  async writeOutside(...list) {
+    let id = await this.nextId();
+    await this.append(...list.map(([net, ts]) => {
+      const reads = new Reads();
+      reads.changes(this.world, net.values());
+      const rec = { reads, ops: [], changes: [...net.values()], pins: {}, effects: [] };
+      return { id, rev: 0, pos: id++, ts, actor: 'outside', session: null, name: '@outside', input: null, code: null, state: 'ok', error: null, result: null, rec, note: null };
+    }));
   }
 
   /**
@@ -247,11 +256,14 @@ export class Retcon {
   }
 
   /** The timeline as it stands. */
-  async history({ limit = 100, before = Infinity, actor, session } = {}) {
+  async history({ limit = 100, before = Infinity, actor, session, since, text } = {}) {
     const w = ['ended IS NULL'], p = [];
     if (before !== Infinity) { w.push('pos < ?'); p.push(before); }
     if (actor) { w.push('actor = ?'); p.push(actor); }
     if (session) { w.push('session = ?'); p.push(session); }
+    if (since) { w.push('ts >= ?'); p.push(since); }
+    // Anywhere: what it was given, what it said, the rows it touched and the messages it sent.
+    if (text) { w.push(`lower(coalesce(note,'') || ' ' || coalesce(input,'') || ' ' || changes || ' ' || effects || ' ' || actor) LIKE ? ESCAPE '!'`); p.push('%' + JSON.stringify(String(text).toLowerCase()).slice(1, -1).replace(/[!%_]/g, '!$&') + '%'); }
     return (await this.db(`SELECT id,rev,pos,ts,actor,session,name,input,state,error,note, CASE WHEN name='@outside' THEN changes END, rev > 0 AND input IS DISTINCT FROM (SELECT o.input FROM _retcon_log o WHERE o.id=l.id ORDER BY o.rev LIMIT 1) FROM _retcon_log l WHERE ${w.join(' AND ')} ORDER BY pos DESC LIMIT ?`, [...p, limit]))
       .map(([id, rev, pos, ts, actor, session, name, input, state, error, note, changes, amended]) => ({ id, rev, pos, ts, actor, session, name, input: load(input), state, error, note, ...(changes && { changes: load(changes) }), ...(amended && { amended: true }) })).reverse();
   }
@@ -284,24 +296,43 @@ export class Retcon {
     try { await this.claimOutside(); await this.world.commit(); } catch (e) { await this.world.rollback(); throw e; }
   }
 
+  /** Write down what other programs have done since Retcon was last asked anything. */
+  catchUp() { return this.exclusive(() => this.settleIn()); }
+
   /** Decisions a repair could not make by itself. Each says what the agent knew then and what it would know now. */
   async held() {
+    const out = await this.waiting(), given = new Map();
+    // An earlier decision may have been answered since, with something else.
+    for (const id of new Set(out.flatMap((h) => h.brief?.seen.map((s) => s.id) ?? []))) given.set(id, load((await this.db('SELECT input FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0]?.[0] ?? 'null'));
+    for (const h of out) for (const s of h.brief?.seen ?? []) s.did = given.get(s.id) ?? s.did;
+    return out;
+  }
+  async waiting() {
     return (await this.db('SELECT id, actor, held FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL ORDER BY pos')).map(([id, actor, held]) => ({ id, actor, ...load(held) }));
+  }
+
+  /** The full new input for an action, from a few corrected values: `{ species: 'merlin' }`. See fields.js. */
+  async correct(id, say) {
+    const now = await this.action(id);
+    if (!now) throw new Error(`There is no action ${id}.`);
+    return corrected(now.name === '@outside' ? { ...(await this.action(id, 0)), input: now.input } : now, say, (t) => this.world.find(t)?.cols);
   }
 
   /** Answer a held decision: `{ verdict: 'keep' }`, `{ verdict: 'drop' }` or `{ verdict: 'replace', input }`. */
   async decide(id, { verdict, input, reason = null, by = null }) {
-    if (!(await this.held()).some((h) => h.id === Number(id))) throw new Error(`Action ${id} is not waiting for a decision.`);
+    if (!(await this.waiting()).some((h) => h.id === Number(id))) throw new Error(`Action ${id} is not waiting for a decision.`);
     if (verdict === 'keep') { await this.db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]); return null; }
     if (verdict !== 'drop' && verdict !== 'replace') throw new Error('Answer keep, drop or replace.');
     if (verdict === 'replace') {
+      if (input == null) throw new Error('A replacement needs an input.');
       const { name } = await this.action(id);
-      if (name === '@effect') needMessage(input); else if (name.startsWith('@')) needSql(input); else if (input == null) throw new Error('A replacement needs an input.');
+      if (name[0] === '@') input = await this.correct(id, input);
+      if (name === '@effect') needMessage(input); else if (name !== '@outside' && name[0] === '@') needSql(input);
     }
     for (let tries = 0; ; tries++) {
       const plan = await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } });
       // Several agents may be answering at once.
-      try { return await plan.apply({ by, reason }); } catch (e) { await plan.discard(); if (!e.stale || tries > 20) throw e; }
+      try { return Object.assign(await plan.apply({ by, reason }), { plan }); } catch (e) { await plan.discard(); if (!e.stale || tries > 20) throw e; }
     }
   }
 
@@ -321,13 +352,13 @@ export class Retcon {
 
   /** Where the outside world got something other than what history now says it should have. */
   async amends() {
-    return (await this.effectRows('(sent IS NOT NULL AND want IS DISTINCT FROM sent) OR (held = 1 AND sent IS NULL AND want IS NOT NULL)'))
+    return (await this.effectRows("(sent IS NOT NULL AND coalesce(want,'null') != coalesce(squared,sent)) OR (held = 1 AND sent IS NULL AND want IS NOT NULL)"))
       .map((e) => ({ ...e, type: e.want == null ? 'retract' : e.sent == null ? 'send' : 'correct' }));
   }
 
   async effectRows(where) {
-    return (await this.db(`SELECT id,action,kind,want,sent,note FROM _retcon_effects WHERE ${where} ORDER BY action, rowid`))
-      .map(([id, action, kind, want, sent, note]) => ({ id, action, kind, want: load(want), sent: load(sent), note }));
+    return (await this.db(`SELECT id,action,kind,want,sent,note,squared FROM _retcon_effects WHERE ${where} ORDER BY action, rowid`))
+      .map(([id, action, kind, want, sent, note, squared]) => ({ id, action, kind, want: load(want), sent: load(sent), note, ...(squared && { squared: load(squared) }) }));
   }
 
   /** Deliver waiting effects with your own senders: `{ email: async (payload, id) => ... }`. `id` is a stable idempotency key. */
@@ -336,14 +367,14 @@ export class Retcon {
     for (const e of await this.outbox()) {
       if (!senders[e.kind]) continue;
       await senders[e.kind](e.want, e.id);
-      await this.settle(e.id);
+      await this.db('UPDATE _retcon_effects SET sent=?, held=0 WHERE id=?', [dump(e.want), e.id]);
       n++;
     }
     return n;
   }
 
   /** Mark an effect as matching the outside world again: delivered, refunded, apologised for. */
-  async settle(id, note = null) { await this.db('UPDATE _retcon_effects SET sent=want, held=0, note=coalesce(?,note) WHERE id=?', [note, id]); }
+  async settle(id, note = null) { await this.db("UPDATE _retcon_effects SET squared=coalesce(want,'null'), sent=coalesce(sent,want), held=0, note=coalesce(?,note) WHERE id=?", [note, id]); }
 
   /** Settled history can be long. This is how much of it there is. */
   async size() { return (await this.db('SELECT count(*) FROM _retcon_log WHERE ended IS NULL'))[0][0]; }

@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { letters, question, report, sentence, status } from './words.js';
+import { letters, question, mark, report, sentence, status } from './words.js';
 import { dump } from './codec.js';
 
 const obj = (properties, required = []) => ({ type: 'object', properties, required });
@@ -23,7 +23,7 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
       obj({ kind: str('For example "email" or "refund"'), payload: { type: 'object', description: 'Everything needed to deliver it, including who it is for' }, why: str('In a few words, why') }, ['kind', 'payload', 'why']),
       async ({ kind, payload, why }) => dump(await me.effect(kind, payload, { note: why }))],
     history: ['Recent actions by everyone, newest last.', obj({ limit: { type: 'integer', minimum: 1, maximum: 200 }, actor: str('Only this actor') }),
-      async ({ limit = 30, actor: who }) => (await rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who })).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${sentence(a)}`).join('\n') || 'Nothing yet.'],
+      async ({ limit = 30, actor: who }) => (await rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who })).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${mark(a)}${sentence(a)}`).join('\n') || 'Nothing yet.'],
     what_if: ['See what would be different today if some past actions had never happened, or had been given something else. Changes nothing.',
       obj({ remove: { type: 'array', items: { type: 'integer' }, description: 'Action numbers to take out' }, amend: { type: 'object', description: 'Action number to its corrected input' } }),
       async (change) => { const p = await rc.plan(pick(change)); try { return report(p); } finally { await p.discard(); } }],

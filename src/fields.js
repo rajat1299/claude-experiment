@@ -1,0 +1,111 @@
+import { bare, insertParts, nameAt, words } from './sql.js';
+
+/*
+ * People correct values, not statements: "the species was merlin". This finds the values in what an action was given,
+ * by name, and writes corrected ones back in the place where they came from.
+ */
+
+const plain = (v) => v && typeof v === 'object' && !Array.isArray(v);
+const list = (names) => names.map((n) => `"${n}"`).join(', ');
+const literal = (v) => (v == null ? 'NULL' : typeof v === 'number' ? String(v) : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : `'${String(typeof v === 'object' ? JSON.stringify(v) : v).replaceAll("'", "''")}'`);
+
+/** The one value these words stand for, and how to put another in its place. Null if it is worked out from something else. */
+function slot(input, w) {
+  const { params } = input, [a, b] = w;
+  const put = (key) => (key in Object(params) ? { value: params[key], set: (v) => (now) => { now.params = Array.isArray(now.params) ? now.params.with(key, v) : { ...now.params, [key]: v }; } } : null);
+  if (a?.t === '?' && w.length === 1) return Array.isArray(params) ? put(a.q) : null;
+  if (w.length === 2 && /^[?$]$/.test(a.t) && /^\d+$/.test(b.t)) return Array.isArray(params) ? put(b.t - 1) : null;
+  if (w.length === 2 && /^[:@$]$/.test(a.t)) return b.t === 'now' ? null : put(b.t in Object(params) ? b.t : a.t + b.t);
+  const minus = a?.t === '-' && w.length === 2, x = minus ? b : a;
+  if (w.length !== (minus ? 2 : 1)) return null;
+  const value = /^'/.test(x.t) ? x.t.slice(1, -1).replaceAll("''", "'") : /^\d/.test(x.t) ? (minus ? -1 : 1) * Number(x.t) : x.low === 'null' ? null : x.low === 'true' ? true : x.low === 'false' ? false : undefined;
+  // Written back to front, so that places further on in the text stay right.
+  return value === undefined ? null : { value, at: a.at, set: (v) => (now) => { now.sql = now.sql.slice(0, a.at) + literal(v) + now.sql.slice(w.at(-1).end); } };
+}
+
+/** The values in one statement that have a column's name on them. `cols` gives the columns of a table when the statement does not. */
+function inStatement(input, cols) {
+  const out = [], add = (name, w) => { const s = name && slot(input, w); if (s && !out.some((x) => x.name === name)) out.push({ name, ...s }); };
+  let n = -1;
+  const w = words(input.sql).map((x) => (x.t === '?' ? { ...x, q: ++n } : x)), one = insertParts(input.sql, input.params);
+  if (one?.kind === 'values' && one.count() === 1) {
+    const names = one.cols ?? cols?.(one.table) ?? [], at = input.sql.length - one.tail.length;
+    // The same words again, but with their places in the whole statement.
+    const from = w.findIndex((x) => x.low === 'values');
+    let depth = 0, i = 0, part = [];
+    for (const x of w.slice(from + 1)) {
+      if (x.at >= at) break;
+      if (x.t === '(' && !depth++) continue;
+      if (x.t === ')' && !--depth) break;
+      if (x.t === ',' && depth === 1) { add(names[i++], part); part = []; } else part.push(x);
+    }
+    add(names[i], part);
+  }
+  // col = value, in SET and in WHERE. What it was set to comes first.
+  for (let i = 0; i < w.length; i++) {
+    const [name, j] = nameAt(w, i);
+    if (name == null) continue;
+    if (w[j]?.t === '=' && !/^[<>!=]$/.test(w[j - 1].t)) {
+      let k = j + 1, depth = 0;
+      for (; k < w.length && !(depth === 0 && /^([,;)]|where|and|or|returning|order|limit|from|group|on)$/.test(w[k].low)); k++) if (w[k].t === '(') depth++; else if (w[k].t === ')') depth--;
+      add(bare(name.split('.').at(-1)), w.slice(j + 1, k));
+    }
+    i = Math.max(i, j - 1);
+  }
+  return out;
+}
+
+/** The named values in what an action was given: [{ name, value, set }]. */
+export function fields(name, input, cols) {
+  if (name === '@do' || name === '@look') return typeof input?.sql === 'string' ? inStatement(input, cols) : [];
+  const box = name === '@effect' ? input?.payload : input;
+  if (name === '@outside' || !plain(box)) return [];
+  return Object.entries(box).map(([k, value]) => ({ name: k, value, set: (v) => (now) => { if (name === '@effect') now.payload = { ...now.payload, [k]: v }; else now[k] = v; } }));
+}
+
+/**
+ * What an action would have been given, with some of it corrected. `say` is either in the shape of the original,
+ * or just names and values. Anything that finds no place is refused: nobody should read "Done" when nothing changed.
+ */
+export function corrected(action, say, cols) {
+  const { id, name, input } = action;
+  if (name === '@outside') return outside(action, say, cols);
+  if (!plain(say) || !plain(input)) return say;
+  const step = name[0] === '@', whole = name === '@effect' ? ['kind', 'payload', 'key'] : ['sql', 'params'];
+  if (step && Object.keys(say).some((k) => whole.includes(k))) {
+    const odd = Object.keys(say).filter((k) => !whole.includes(k));
+    if (odd.length) throw new Error(`Give either ${list(whole.slice(0, 2))} or single values, not both.`);
+    if (name === '@effect') return { ...input, ...say, ...(plain(input.payload) && plain(say.payload) && { payload: { ...input.payload, ...say.payload } }) };
+    return { ...input, ...(typeof say.sql === 'string' && say.sql !== input.sql ? { params: [] } : {}), ...say };
+  }
+  const has = fields(name, input, cols), now = { ...input }, steps = [];
+  for (const [k, v] of Object.entries(say)) {
+    const f = has.find((x) => x.name === k) ?? has.find((x) => x.name.toLowerCase() === k.toLowerCase());
+    if (!f && !step) { now[k] = v; continue; }
+    if (!f) throw new Error(`Action ${id} was not given "${k}". ${has.length ? `It was given ${list(has.map((x) => x.name))}.` : 'None of its values has a name.'}${step && name !== '@effect' ? ' To change the statement itself, give {"sql": "…", "params": […]}.' : ''}`);
+    steps.push([f.at ?? -1, f.set(v)]);
+  }
+  for (const [, set] of steps.sort((a, b) => b[0] - a[0])) set(now);
+  return now;
+}
+
+/** Someone else's change has no input, only rows. What it should have been is written down by row: { "orders 17": { price: 3 } }. */
+function outside(action, say, cols) {
+  const rows = action.changes.filter((c) => c[3]).map(([t, k, before, after]) => ({ at: `${t} ${k}`, cols: cols(t), before, after }));
+  const names = (r) => r.cols.filter((_, i) => !r.before || JSON.stringify(r.before[i]) !== JSON.stringify(r.after[i]));
+  if (!plain(say) || 'sql' in say) throw new Error(`Action ${action.id} was a change by another program, so there is no statement to replace. Say what the values should have been, for example {"${rows[0] ? names(rows[0]).at(-1) : 'price'}": …}, or take it out.`);
+  const out = structuredClone(action.input ?? {});
+  for (const [k, v] of Object.entries(say)) {
+    const row = rows.find((r) => r.at === k);
+    if (row && plain(v)) {
+      for (const c of Object.keys(v)) if (!row.cols.includes(c)) throw new Error(`${k} has no column "${c}".`);
+      out[k] = { ...out[k], ...v };
+      continue;
+    }
+    const mine = rows.filter((r) => names(r).includes(k));
+    if (!mine.length) throw new Error(`Action ${action.id} did not set "${k}". It set ${list([...new Set(rows.flatMap(names))])}.`);
+    if (mine.length > 1) throw new Error(`Action ${action.id} set "${k}" in ${mine.length} rows. Say which: {"${mine[0].at}": {"${k}": …}}.`);
+    out[mine[0].at] = { ...out[mine[0].at], [k]: v };
+  }
+  return out;
+}

@@ -4,7 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { extname } from 'node:path';
 import { sentence, what } from './words.js';
 
-const FILES = { '/': 'studio/app.html', '/studio/app.js': 'studio/app.js', '/studio/dom.js': 'studio/dom.js', '/studio/timeline.js': 'studio/timeline.js', '/studio/inspect.js': 'studio/inspect.js', '/studio/style.css': 'studio/style.css', '/src/words.js': 'src/words.js' };
+const FILES = { '/': 'studio/app.html', '/studio/app.js': 'studio/app.js', '/studio/dom.js': 'studio/dom.js', '/studio/timeline.js': 'studio/timeline.js', '/studio/inspect.js': 'studio/inspect.js', '/studio/style.css': 'studio/style.css', '/src/words.js': 'src/words.js', '/src/sql.js': 'src/sql.js', '/src/codec.js': 'src/codec.js' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 
 /** The browser view of one database. Only this computer can reach it, and only with the key in the link. */

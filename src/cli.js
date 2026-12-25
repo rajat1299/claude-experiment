@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { open, reopen } from './index.js';
-import { clip, letters, news, question, report, sentence, status, what } from './words.js';
+import { clip, letters, mark, news, question, report, sentence, status, what } from './words.js';
 
 process.removeAllListeners('warning');
 process.on('warning', (w) => { if (!/SQLite is an experimental/.test(w.message)) console.error(w.message); });
@@ -18,7 +18,7 @@ Start
   retcon forget app.db --apply           stop watching, and delete everything Retcon wrote down
 
 Look
-  retcon log app.db [--actor A] [--limit 30]
+  retcon log app.db [--actor A] [--find Merlin] [--since 2026-12-24] [--limit 30]
   retcon show app.db 42                  what one action was given, saw, changed and sent, and earlier versions of it
   retcon why app.db orders 17            every action that shaped one row (two-part key: orders 17 3)
   retcon status app.db                   what is left to do
@@ -26,8 +26,8 @@ Look
 Change the past (these only show what would happen; add --apply to make it real)
   retcon undo app.db 42 [43 …]           take actions out
   retcon restore app.db 42               put back what was taken out
-  retcon amend app.db 42 '{"price": 389}'         what the action was given; fields you leave out stay as they were
-  retcon amend app.db 42 '{"sql": "UPDATE …"}'    the same for a statement an agent made
+  retcon amend app.db 42 '{"price": 389}'         correct what the action was given, by name; the rest stays as it was
+  retcon amend app.db 42 '{"sql": "UPDATE …"}'    put another statement in its place
   retcon distrust app.db --actor "Pricing agent" [--since 42]
   retcon repairs app.db                  repairs made so far
   retcon back app.db 3                   undo repair 3 and any repairs after it
@@ -36,9 +36,11 @@ Afterwards
   retcon questions app.db [42] [--actor A]        decisions to make again; with a number, everything about one
   retcon decide app.db 42 [43 …] keep             it still stands
   retcon decide app.db 42 drop                    it should not have been done
-  retcon decide app.db 42 '{"sql": "…"}'          do this instead
+  retcon decide app.db 42 '{"price": 389}'        do it with this value, or '{"sql": "…"}' for something else
+                                         (what was done by code needs --code to be done differently)
   retcon decide app.db unrelated keep             keep every decision that mentions nothing that changed
-  retcon letters app.db                  messages that went out and no longer match what should have been said
+  retcon letters app.db [--with "command"]   messages that went out and no longer match what should have been said;
+                                         the command gets each as JSON, and those it succeeds for are settled
   retcon settle app.db <id> [--note …]   mark one as dealt with
 
 Messages
@@ -60,8 +62,8 @@ Options
   --json           for scripts`;
 
 const OPTIONS = { allowPositionals: true, options: {
-    with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, limit: { type: 'string', default: '30' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
-  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
+    with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
+  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
 const { values: o, positionals: [cmd, given, ...rest] } = parsed;
@@ -75,11 +77,9 @@ const id = (s) => { const n = Number(s); if (!Number.isInteger(n) || n < 1) thro
 const json = (s, what) => { try { return JSON.parse(s); } catch { throw new Error(`${what} must be valid JSON.`); } };
 const stamp = (ts) => new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
 
-const merged = (old, now) => {
-  const plain = (v) => v && typeof v === 'object' && !Array.isArray(v);
-  if (!plain(old) || !plain(now)) return now;
-  return { ...old, ...(typeof now.sql === 'string' && now.sql !== old.sql ? { params: [] } : {}), ...now };
-};
+const date = (s) => { const t = Date.parse(s); if (Number.isNaN(t)) throw new Error(`"${s}" is not a date. Write it like 2026-12-24 or 2026-12-24T18:30.`); return t; };
+const LIMIT = Number(o.limit ?? 30);
+if (!Number.isInteger(LIMIT) || LIMIT < 1) { console.error('retcon: --limit must be a whole number.'); process.exit(1); }
 const rowDiff = (before, after) => (!before ? `created ${clip(JSON.stringify(after), 200)}` : !after ? `deleted ${clip(JSON.stringify(before), 200)}` : Object.keys(after).filter((c) => before[c] !== after[c]).map((c) => `${c} ${before[c] ?? 'empty'} → ${after[c] ?? 'empty'}`).join(', '));
 
 /** Run a command with something on stdin. Resolves to what it printed. */
@@ -103,10 +103,10 @@ async function change(rc, what) {
   const lost = plan.entries.some((e) => /^No code is registered/.test(e.reason ?? '')) ? '\nSome of these actions were done by code. Add --code with the file that exports it, and they run again instead of waiting for you.' : '';
   if (o.apply) {
     if (broken.length) { await plan.discard(); throw new Error(`Nothing was changed, because the new version of action ${broken[0].id} fails: ${broken[0].error}`); }
-    const text = report(plan), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
+    const text = report(plan, { rows: LIMIT }), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
     print({ applied: done, rows, outside, status: s }, `${text}\n${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev}\n${status(s)}${hints(s)}`);
   } else {
-    print({ summary, rows, outside, entries: plan.entries }, `${report(plan)}\n${lost}\nNothing has been changed. Add --apply to make it real.`);
+    print({ summary, rows, outside, entries: plan.entries }, `${report(plan, { rows: LIMIT })}\n${lost}\nNothing has been changed. Add --apply to make it real.`);
     await plan.discard();
   }
 }
@@ -119,12 +119,18 @@ async function me(rc) {
 }
 const params = () => (o.params ? json(o.params, '--params') : []);
 
+/** A row that people know by name has a key they do not know. */
+async function meant(rc, t, word) {
+  const { rows } = await rc.raw.own(`SELECT * FROM (SELECT ${t.key.map((i) => `CAST("${t.cols[i]}" AS TEXT)`).join(" || ' ' || ")} AS k, ${t.cols.map((c) => `CAST("${c}" AS TEXT)`).join(" || '\u0001' || ").replace(/CAST\("[^"]*" AS TEXT\)/g, "coalesce($&,'')")} AS v FROM ${t.full ?? `"${t.name}"`}) x WHERE lower(v) LIKE ? LIMIT 3`, [`%${String(word).toLowerCase()}%`]);
+  return rows.length ? `\nThese rows mention it: ${rows.map(([k, v]) => `${k} (${clip(v.split('\u0001').filter(Boolean).join(', '), 60)})`).join('; ')}. Use the first part: retcon why ${file} ${t.name} ${rows[0][0]}` : '';
+}
+
 const commands = {
   async look(rc) { console.log(JSON.stringify(await (await me(rc)).look(rest[0] ?? '', params()), null, 1)); },
   async do(rc) { const r = await (await me(rc)).do(rest[0] ?? '', params(), { note: o.why ?? null }); console.log(JSON.stringify({ action: rc.last, ...(Array.isArray(r) ? { rows: r } : r) })); },
   async send(rc) { const r = await (await me(rc)).effect(rest[0], json(rest[1], 'The message'), { note: o.why ?? null }); console.log(JSON.stringify({ action: rc.last, ...r })); },
-  async init(rc) { print({ watching: [...rc.world.tables.keys()] }, `Watching ${rc.world.tables.size} table(s): ${[...rc.world.tables.keys()].join(', ')}.\nChanges from any program are recorded from now on. To record what agents read as well, give them: retcon mcp ${file} --as "Agent name"`); },
-  async log(rc) { const h = await rc.history({ limit: Number(o.limit), actor: o.actor, session: o.session }); print(h, h.map((a) => `${String(a.id).padStart(6)}  ${stamp(a.ts)}  ${(a.actor ?? '').padEnd(18).slice(0, 18)}  ${a.state === 'ok' ? '' : `[${a.state === 'removed' ? 'taken out' : a.state}] `}${a.amended ? '[changed] ' : ''}${sentence(a)}`).join('\n') || 'Nothing has been recorded yet.'); },
+  async init(rc) { print({ watching: [...rc.world.tables.keys()], notWatching: Object.fromEntries(rc.world.unwatched) }, `Watching ${rc.world.tables.size} table(s): ${[...rc.world.tables.keys()].join(', ')}.\n${[...rc.world.unwatched].map(([n, why]) => `Not watching ${n}, because ${why}.\n`).join('')}Changes from any program are recorded from now on. To record what agents read as well, give them: retcon mcp ${file} --as "Agent name"`); },
+  async log(rc) { const h = await rc.history({ limit: LIMIT, actor: o.actor, session: o.session, since: o.since && date(o.since), text: o.find }); print(h, h.map((a) => `${String(a.id).padStart(6)}  ${stamp(a.ts)}  ${(a.actor ?? '').padEnd(18).slice(0, 18)}  ${mark(a)}${sentence(a)}`).join('\n') || (o.find || o.actor || o.session || o.since ? 'Nothing on record matches that.' : 'Nothing has been recorded yet.')); },
   async show(rc) {
     const a = await rc.action(id(rest[0]));
     if (!a) throw new Error(`There is no action ${rest[0]}.`);
@@ -132,7 +138,7 @@ const commands = {
     print(a, [`#${a.id}  ${a.actor}  ${stamp(a.ts)}  ${a.state}${a.error ? `: ${a.error}` : ''}`, sentence(a), a.input != null && `Given    ${JSON.stringify(a.input)}`,
       ...a.ops.map((x) => (x.k === 'o' ? `Asked    ${x.name} → ${JSON.stringify(x.r ?? x.e)}` : `${x.k === 'q' ? 'Looked  ' : 'Changed '} ${sentence({ name: '@do', input: x })} ${JSON.stringify(x.p)} → ${x.e ? 'error: ' + x.e : x.k === 'q' ? JSON.stringify(x.r.v).slice(0, 300) : `${x.r.n} row(s)`}`)),
       ...(a.state === 'removed' ? [] : a.changes).map(([t, k, before, after]) => `Row      ${t} ${k}: ${rowDiff(rc.world.named(t, before), rc.world.named(t, after))}`),
-      ...a.effects.map((e) => `Sent     ${e.kind} ${JSON.stringify(e.payload)}`),
+      ...(a.effects.length ? await rc.effectRows(`action=${a.id}`) : []).map((e) => `${e.sent == null ? 'To send ' : 'Sent    '} ${e.kind} ${JSON.stringify(e.sent ?? e.want)}${e.sent != null && JSON.stringify(e.sent) !== JSON.stringify(e.want) ? `\n         ${e.want == null ? 'it should not have gone out' : `it should say ${JSON.stringify(e.want)}`}${e.squared !== undefined ? ', and that has been dealt with' : ''}` : ''}${e.note ? `\n         note: ${e.note}` : ''}`),
       ...versions.slice(0, -1).map((v, i) => { const n = versions[i + 1]; if (v.state === n.state && JSON.stringify(v.input) === JSON.stringify(n.input)) return null; const r = repairs.find((x) => x.rev === versions[i + 1].rev); return `Before repair ${r.rev}${r.by ? ` by ${r.by}` : ''}${r.reason ? ` (${r.reason})` : ''}: ${v.state === 'ok' ? '' : `[${v.state}] `}${v.input == null ? sentence(v) : JSON.stringify(v.input)}`; })].filter(Boolean).join('\n'));
   },
   async why(rc) {
@@ -146,7 +152,7 @@ const commands = {
     for (const k of tries) if (!w.length) w = await rc.why(t.name, k);
     const done = [];
     for (const x of w) done.push(await rc.action(x.action));
-    print(w, w.map((x, i) => { const a = done[i]; return `#${a.id}  ${stamp(a.ts)}  ${a.actor}: ${sentence(a)}${x.removed ? '  [taken out]' : ''}\n        ${x.removed ? 'did, before it was taken out: ' : ''}${rowDiff(x.before, x.after)}`; }).join('\n') || `Nothing on record has touched a row of ${t.name} with ${cols.join(', ')} = ${parts.join(', ')}.`);
+    print(w, w.map((x, i) => { const a = done[i]; return `#${a.id}  ${stamp(a.ts)}  ${a.actor}: ${sentence(a)}${x.removed ? '  [taken out]' : ''}\n        ${x.removed ? 'did, before it was taken out: ' : ''}${rowDiff(x.before, x.after)}`; }).join('\n') || `Nothing on record has touched a row of ${t.name} with ${cols.join(', ')} = ${parts.join(', ')}.${await meant(rc, t, parts[0])}`);
   },
   async status(rc) { const s = await rc.status(); print(s, status(s) + hints(s)); },
   async repairs(rc) { const l = await rc.revisions(); print(l.map(({ entries, ...r }) => ({ ...r, touched: entries.length })), l.map((r) => `${String(r.rev).padStart(4)}  ${stamp(r.ts)}  ${(r.by ?? '').padEnd(12)}  ${what(r.change)}${r.reason ? `: ${r.reason}` : ''}`).join('\n') || 'No repairs yet.'); },
@@ -164,9 +170,16 @@ const commands = {
   },
   undo: (rc) => change(rc, { remove: (rest.length ? rest : [undefined]).map(id) }),
   restore: (rc) => change(rc, { restore: (rest.length ? rest : [undefined]).map(id) }),
-  amend: async (rc) => change(rc, { amend: { [id(rest[0])]: merged((await rc.action(id(rest[0])))?.input, json(rest[1], 'The new input')) } }),
-  distrust: (rc) => change(rc, { distrust: { actor: o.actor, session: o.session, since: o.since ? id(o.since) : 0 } }),
-  async letters(rc) { const l = await rc.amends(); const s = await rc.status(); print(l, `${l.length ? letters(l).join('\n') : `None of the ${s.sent} message(s) sent so far need correcting.`}${s.open ? `\n${s.open} decision(s) are still open and may add to this: retcon questions ${file}` : ''}${s.waiting ? `\n${s.waiting} message(s) have not been sent yet: retcon outbox ${file}` : ''}`); },
+  amend: async (rc) => change(rc, { amend: { [id(rest[0])]: await rc.correct(id(rest[0]), json(rest[1], 'The new input')) } }),
+  distrust: (rc) => change(rc, { distrust: { actor: o.actor, session: o.session, since: o.since ? id(o.since) : null } }),
+  async letters(rc) {
+    if (o.with) {
+      let n = 0;
+      for (const { id: key, action, kind, type, sent, want } of await rc.amends()) { await shell(o.with, JSON.stringify({ id: key, action, kind, type, sent, want }), { RETCON_ID: key }); await rc.settle(key, o.note); n++; }
+      return print({ settled: n }, `${n} dealt with.`);
+    }
+    const l = await rc.amends(); const s = await rc.status(); print(l, `${l.length ? letters(l, true).join('\n') : `None of the ${s.sent} message(s) sent so far need correcting.`}${s.open ? `\n${s.open} decision(s) are still open and may add to this: retcon questions ${file}` : ''}${s.waiting ? `\n${s.waiting} message(s) have not been sent yet: retcon outbox ${file}` : ''}`);
+  },
   async settle(rc) { if (!rest[0]) throw new Error(`Which one? retcon letters ${file} shows an id at the end of each line.`); if (!(await rc.amends()).some((e) => e.id === rest[0])) throw new Error(`Nothing open has the id ${rest[0]}.`); await rc.settle(rest[0], o.note); print({ settled: rest[0] }, 'Marked as dealt with.'); },
   async questions(rc) {
     const h = (await rc.held()).filter((x) => (!o.actor || x.actor === o.actor) && (!rest[0] || x.id === id(rest[0])));
@@ -185,9 +198,19 @@ const commands = {
     const verdict = given.verdict ? given : { verdict: 'replace', input: given };
     const before = await rc.held(), ids = which[0] === 'unrelated' ? before.filter((h) => h.brief?.related === false).map((h) => h.id) : which.map(id);
     if (ids.length > 1 && verdict.verdict === 'replace') throw new Error('A new input can only be for one action.');
-    for (const n of ids) await rc.decide(n, { ...verdict, by: o.by ?? null, reason: o.reason ?? verdict.reason ?? null });
+    // Nothing is decided unless all of them can be.
+    const odd = ids.filter((n) => !before.some((h) => h.id === n));
+    if (odd.length) throw new Error(`Nothing was decided, because ${odd.map((n) => '#' + n).join(', ')} ${odd.length === 1 ? 'is' : 'are'} not waiting for a decision.`);
+    const done = [], gone = [], texts = [], revs = [];
+    for (const n of ids) {
+      // The answer to an earlier one can settle a later one.
+      if (done.length && !(await rc.held()).some((h) => h.id === n)) { gone.push(n); continue; }
+      const r = await rc.decide(n, { ...verdict, by: o.by ?? process.env.USER ?? null, reason: o.reason ?? verdict.reason ?? null });
+      done.push(n);
+      if (r) { texts.push(report(r.plan, { rows: LIMIT })); revs.push(r.rev); }
+    }
     const s = await rc.status(), more = (await rc.held()).filter((h) => !before.some((b) => b.id === h.id)).length;
-    print({ decided: ids, status: s }, `Decided ${ids.length === 1 ? '#' + ids[0] : ids.length}.${more ? ` That puts ${more} more decision(s) in question.` : ''} ${status(s)}`);
+    print({ decided: done, settledByOthers: gone, repairs: revs, status: s }, [...texts, `Decided ${done.length > 8 ? done.length : done.map((n) => '#' + n).join(', ')}.${gone.length ? ` ${gone.map((n) => '#' + n).join(', ')} no longer needed an answer after that.` : ''}${more ? ` That puts ${more} more decision(s) in question.` : ''}${revs.length ? ` To undo it: retcon back ${file} ${revs[0]}` : ''}`, status(s) + hints(s)].join('\n'));
   },
   async mcp(rc) { const { serve } = await import('./mcp.js'); await serve(rc, { actor: o.as ?? 'agent', task: o.task ?? null, allowRepair: !!o['allow-repair'] }); return true; },
   async studio(rc) { const { studio } = await import('./studio.js'); await studio(rc, { file, port: Number(o.port ?? 0) }); return true; },
@@ -210,6 +233,7 @@ try {
   } else {
     if (cmd === 'init' && !/^postgres(ql)?:/.test(where) && !(await import('node:fs')).existsSync(where)) throw new Error(`There is no file at ${file}.`);
     const rc = cmd === 'init' ? await open(where) : await reopen(where, { code: o.code });
+    if (cmd !== 'forget') await rc.catchUp();
     if (!(await commands[cmd](rc))) await rc.close();
   }
 } catch (e) {

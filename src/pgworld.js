@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { dump } from './codec.js';
 import { pause } from './pause.js';
-import { TOKEN, insertParts, onlyOne, words } from './sql.js';
+import { TOKEN, insertParts, onlyOne, sameBag, words } from './sql.js';
 
 const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
 const lit = (s) => "'" + String(s).replaceAll("'", "''") + "'";
@@ -24,10 +24,10 @@ CREATE TABLE IF NOT EXISTS _retcon_log(
 CREATE INDEX IF NOT EXISTS _retcon_log_now ON _retcon_log(pos) WHERE ended IS NULL;
 CREATE INDEX IF NOT EXISTS _retcon_log_session ON _retcon_log(session) WHERE session IS NOT NULL;
 CREATE TABLE IF NOT EXISTS _retcon_effects(
-  id text PRIMARY KEY, action bigint NOT NULL, kind text NOT NULL, want text, sent text, held int NOT NULL DEFAULT 0, note text, rowid bigint GENERATED ALWAYS AS IDENTITY);
+  id text PRIMARY KEY, action bigint NOT NULL, kind text NOT NULL, want text, sent text, held int NOT NULL DEFAULT 0, note text, squared text, rowid bigint GENERATED ALWAYS AS IDENTITY);
 CREATE TABLE IF NOT EXISTS _retcon_revisions(
   rev bigint PRIMARY KEY, ts bigint NOT NULL, by text, reason text, change text NOT NULL, stats text NOT NULL, entries text NOT NULL);
-CREATE TABLE IF NOT EXISTS _retcon_changes(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), tbl text NOT NULL, op text NOT NULL, o text, n text);
+CREATE TABLE IF NOT EXISTS _retcon_changes(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), tbl text NOT NULL, op text NOT NULL, o text, n text, tx xid8 NOT NULL DEFAULT pg_current_xact_id(), at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS _retcon_pins(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, given boolean NOT NULL, tbl text NOT NULL, vals jsonb NOT NULL);`;
 
 /** The functions behind the triggers. Text forms are fixed here so that every program's changes are written the same way. */
@@ -132,9 +132,12 @@ export class PgWorld {
         AND NOT EXISTS(SELECT 1 FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
       ORDER BY 2`)).rows;
     const byOid = new Map();
+    // Without a primary key rows cannot be told apart.
+    this.unwatched = new Map();
     this.byName = new Map();
     for (const [oid, name, schema, rel, kind, cols, pk, , busy, unique, loose, part, checks] of rels) {
       if (kind === 'p') continue;
+      if (!pk) { this.unwatched.set(name, 'it has no primary key to tell its rows apart'); continue; }
       const names = cols.map((c) => c[0]);
       const t = {
         name, schema, rel, oid, full: `${q(schema)}.${q(rel)}`, cols: names, types: cols.map((c) => c[1]), fills: cols.map((c) => [c[7] && !c[2] && !c[3] && !c[4], c[8]]), base: cols.map((c) => c[6]),
@@ -208,8 +211,6 @@ export class PgWorld {
 
   async installCapture() {
     const { raw, home } = this;
-    const bare = [...this.tables.values()].filter((t) => !t.key.length).map((t) => t.name);
-    if (bare.length) throw new Error(`Every table needs a primary key so that its rows can be told apart. Missing on: ${bare.join(', ')}.`);
     const have = Map.groupBy((await raw.all("SELECT tgrelid::int, tgname, tgenabled, md5(tgargs) FROM pg_trigger WHERE tgname ~ '^[ ~]?_retcon_'")).rows, (x) => x[0]);
     // Our own come first and last, whatever the app's are called: triggers run in order of their names.
     const work = [];
@@ -321,7 +322,7 @@ export class PgWorld {
     const tables = (schema, rel) => {
       if (/^(pg_catalog|information_schema|pg_toast)$/.test(schema) || rel.startsWith('_retcon_')) return [];
       const known = this.byName.get(schema + '\0' + rel);
-      if (!known) throw new Error(`Retcon is not watching ${schema}.${rel}, so it cannot tell what an action saw there.`);
+      if (!known) throw new Error(this.unwatched.has(rel) || this.unwatched.has(`${schema}.${rel}`) ? `Retcon cannot watch ${rel}, because it has no primary key to tell its rows apart. Add one, and it will.` : `Retcon is not watching ${schema}.${rel}, so it cannot tell what an action saw there.`);
       return known;
     };
     const walk = (n) => {
@@ -406,6 +407,19 @@ export class PgWorld {
   async drain(outside, net = new Map(), inserted = null, moves = null) {
     const { rows } = await this.raw.all('WITH d AS (DELETE FROM _retcon_changes RETURNING *) SELECT tbl, op, o, n FROM d ORDER BY seq');
     if (outside) this.claimed += rows.length;
+    return this.net(rows, net, inserted, moves);
+  }
+
+  /** What other programs did, one transaction at a time, in the order in which they finished: [{ at, net, moves }]. When there are many, neighbours are taken together. */
+  async others() {
+    const { rows } = await this.raw.all('WITH d AS (DELETE FROM _retcon_changes RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8 FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq'), out = [];
+    this.claimed += rows.length;
+    const by = [...Map.groupBy(rows, (r) => r[4]).values()], size = Math.ceil(by.length / 20);
+    for (let i = 0; i < by.length; i += size) { const moves = [], some = by.slice(i, i + size).flat(); out.push({ at: Math.round(some.at(-1)[5]), net: this.net(some, new Map(), null, moves), moves }); }
+    return out;
+  }
+
+  net(rows, net, inserted, moves) {
     const put = (name, img, before, after) => {
       const key = this.keyOf(this.tables.get(name), img), id = name + '\0' + key, prev = net.get(id);
       net.set(id, prev ? [name, key, prev[2], after] : [name, key, before, after]);
@@ -486,10 +500,7 @@ export class PgWorld {
 
   /** Without ORDER BY, Postgres may give the same rows in any order it likes. */
   sameAnswer(sql, a, b, same) {
-    if (same(a, b)) return true;
-    if (!a?.v || !b?.v || /\border\s+by\b/i.test(sql) || a.v.length !== b.v.length || !same(a.c, b.c)) return false;
-    const bag = (r) => r.v.map(dump).sort().join('\n');
-    return bag(a) === bag(b);
+    return same(a, b) || sameBag(sql, a, b);
   }
 }
 PgWorld.WHY = "SELECT l.id, c.value::text FROM _retcon_log l, json_array_elements(l.changes::json) c WHERE l.ended IS NULL AND c.value->>0 = ? AND c.value->>1 = ? ORDER BY l.pos, l.rev";
