@@ -69,6 +69,22 @@ Any agent that speaks MCP gets tools to look, change and send, and does not need
 
 Agents that work from a shell can use `look`, `do` and `send` (see `retcon --help`).
 
+### Programs that know nothing about it
+
+With PostgreSQL, any program can come in without being changed. Retcon speaks the same language as the server:
+
+```sh
+retcon serve postgres://localhost:5432          # listens on 127.0.0.1:5433
+```
+
+Point the program at port 5433 instead of 5432, with the same user, password and database. Every transaction becomes one action, with everything it read. After a repair, a transaction whose reads would have been different comes up as a question, with the old and the new answers next to each other. Transactions that read nothing different are left as they are.
+
+The name in the history is the program's `application_name`, for example `postgres://…@localhost:5433/db?application_name=Planner/monday`: that is Planner, in a conversation called monday. Without the second part, each connection is a conversation of its own. For ordinary programs, where one transaction has nothing to do with the next, use `--programs web,worker`, and each stands by itself.
+
+Nobody waits for a client that is thinking. A transaction works on its own snapshot, and when it commits Retcon checks that nothing it read has changed since. If something has, its statements are run once more. With the same answers it goes through. With other answers the client gets PostgreSQL's own error for this, 40001, and should try again, as it would with `SERIALIZABLE`.
+
+A statement that cannot be done over (`random()`, `SKIP LOCKED`, `COPY … FROM`, a procedure) is passed on as it is, and its transaction is written down by what it changed.
+
 ### Repairing
 
 ```sh
@@ -130,7 +146,7 @@ All of this happens in a copy (SQLite) or in a transaction that is rolled back (
 
 ### Is that right?
 
-The tests make random histories full of awkward things (triggers, cascades, unique values, failed actions, automatic ids, aggregates, upserts, writes from outside) and change them at random. After every repair the result must equal what you get from a second, much simpler program that runs the whole edited history from the start: every row, every message, every outcome. `npm test` does this about 600 times on SQLite. With `PG_URL` set it does the same on PostgreSQL, and also runs repairs while four other programs write at full speed and checks that none of their work is lost. The files `test/found*.test.js` hold the cases that did get past an earlier version, found by agents whose only job was to break it.
+The tests make random histories full of awkward things (triggers, cascades, unique values, failed actions, automatic ids, aggregates, upserts, writes from outside) and change them at random. After every repair the result must equal what you get from a second, much simpler program that runs the whole edited history from the start: every row, every message, every outcome. `npm test` does this about 600 times on SQLite. `npm run test:pg` with `PG_URL` set does the same on PostgreSQL, and also runs repairs while four other programs write at full speed and checks that none of their work is lost. The files `test/found*.test.js` hold the cases that did get past an earlier version, found by agents whose only job was to break it.
 
 ### Speed
 
@@ -147,7 +163,7 @@ That repair had to look at 6 of the 4,990 later actions. With real agents the ti
 
 ## What it cannot do
 
-* **It only knows what went through it.** If an agent read something on a web page, or remembered it from another conversation, Retcon cannot tell that it mattered. Agents are asked to look things up in the database for that reason. An outside program's writes are recorded, but not what it read: they are carried over as they were, and put up as a question if they no longer fit.
+* **It only knows what went through it.** (`retcon serve` lets more go through it.) If an agent read something on a web page, or remembered it from another conversation, Retcon cannot tell that it mattered. Agents are asked to look things up in the database for that reason. An outside program's writes are recorded, but not what it read: they are carried over as they were, and put up as a question if they no longer fit.
 * **It cannot unsend.** It tells you what to correct.
 * **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, and neither is one that you kept, unless what it mentions changes again.
 * **It questions a whole conversation at a time.** Once an agent has seen something that is different now, any later decision in the same session might rest on it. Retcon sorts them by whether they mention what changed, but that is a guess to help you, so it asks about all of them.
@@ -174,6 +190,7 @@ What Retcon adds is the agent's side of it: a past decision, by code, a person o
 | `src/world.js`, `src/pgworld.js` | everything specific to SQLite and PostgreSQL |
 | `src/fields.js` | finding values by name, and correcting them |
 | `src/scratch.js` | the simple program that checks the clever one |
-| `src/cli.js`, `src/mcp.js`, `src/studio.js` | the three ways in |
+| `src/gate.js` | speaking PostgreSQL, for programs that know nothing about Retcon |
+| `src/cli.js`, `src/mcp.js`, `src/studio.js` | the other ways in |
 | `index.html`, `studio/` | the demo page and Studio |
 | `examples/rescue` | the recorded rescue |

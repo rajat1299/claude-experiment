@@ -2,6 +2,9 @@ import { dump, hash, load, objects, rng, same } from './codec.js';
 import { Reads } from './reads.js';
 import { insertParts, nameAt, words } from './sql.js';
 
+/** What a step tells the agent that asked for it. */
+export const told = (o) => (o.k === 's' ? null : o.e ? { error: o.e } : o.k === 'q' ? objects({ cols: o.r.c, rows: o.r.v }) : o.r.c && o.r.v.length ? objects({ cols: o.r.c, rows: o.r.v }) : { changes: o.r.n, id: o.r.id });
+
 /**
  * Runs one action and writes down everything it saw and did.
  * An action may only touch the world through this object, which is what makes it replayable.
@@ -15,6 +18,7 @@ export class Recorder {
     this.pins = {};
     this.reads = new Reads();
     this.ids = 0;
+    this.marks = [];
     this.said = null;
     this.asked = new Map();
     this.turn = Promise.resolve();
@@ -37,6 +41,7 @@ export class Recorder {
       id: (prefix = '') => prefix + hash(`${this.action.id}/${this.ids++}`).toString(36),
       observe: (name, args, fn) => this.observe(name, args, fn),
       effect: (kind, payload, opts) => this.effect(kind, payload, opts),
+      step: (s) => this.step(s),
       say: (text) => { this.said = String(text); },
     };
   }
@@ -91,6 +96,25 @@ export class Recorder {
     });
   }
 
+  /** One statement of a transaction. `fails` says that it did, and that the program carried on after it. */
+  async step({ sql, params = [], verb, name, fails }) {
+    if (verb || /^\s*(re)?set\b/i.test(sql)) { await this.mark({ sql, verb, name }); return null; }
+    const looks = await this.world.inspect(sql).then((i) => !i.writes.length, () => false);
+    try { await (looks ? this.query(sql, params) : this.exec(sql, params)); } catch (e) { if (!fails) throw e; }
+    return told(this.ops.at(-1));
+  }
+
+  /** SAVEPOINT, ROLLBACK TO and RELEASE, by name, and settings. */
+  async mark(m) {
+    this.ops.push({ k: 's', ...m });
+    if (m.sql) return this.world.raw.exec(m.sql);
+    await this.world.raw.exec(`${m.verb} "u_${m.name.replaceAll('"', '""')}"`);
+    if (m.verb === 'SAVEPOINT') return void this.marks.push({ name: m.name, net: new Map(this.net), pins: structuredClone(this.pins) });
+    const i = this.marks.findLastIndex((x) => x.name === m.name), was = this.marks[i];
+    this.marks.length = m.verb === 'RELEASE' ? i : i + 1;
+    if (m.verb !== 'RELEASE') { this.net = new Map(was.net); this.pins = structuredClone(was.pins); }
+  }
+
   /** Something from outside: a model's answer, a price feed. Asked again only if the question changed. */
   async observe(name, args, fn) {
     const key = name + dump(args);
@@ -124,16 +148,20 @@ export class Recorder {
   }
 
   /** Run recorded statements again. Stops at the first answer that differs and returns it, or returns null if all agree. */
-  async recheck(ops, { compare = true } = {}) {
-    for (const old of ops) {
+  async recheck(ops, { compare = true, all = null } = {}) {
+    for (const [i, old] of ops.entries()) {
       if (old.k === 'o') { this.ops.push(old); continue; }
+      if (old.k === 's') { const { k, ...m } = old; void k; await this.mark(m); continue; }
       let e;
       try { if (old.k === 'q') await this.query(old.sql, old.p); else await this.exec(old.sql, old.p); } catch (err) { e = err.message; }
       const now = this.ops.at(-1);
       if (now.r?.v && old.r?.v) now.r = narrow(now.r, old.r.c);
-      if (compare && !(e === old.e && this.world.sameAnswer(old.sql, now.r, old.r, same))) return { sql: old.sql, params: old.p, tables: this.reached, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
+      if (!compare || (e === old.e && this.world.sameAnswer(old.sql, now.r, old.r, same))) continue;
+      const diff = { at: i, sql: old.sql, params: old.p, tables: this.reached, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
+      if (!all) return diff;
+      all.push(diff);
     }
-    return null;
+    return all?.[0] ?? null;
   }
 
   get changes() { return [...this.net.values()].filter(([, , b, a]) => !same(b, a)); }

@@ -1,6 +1,6 @@
 import { dump, load, objects, same } from './codec.js';
 import { corrected, fields } from './fields.js';
-import { Recorder, memoOf } from './recorder.js';
+import { Recorder, memoOf, told } from './recorder.js';
 import { Reads, matters } from './reads.js';
 import { pause } from './pause.js';
 
@@ -106,7 +106,7 @@ async function undoing(db, back, put, pins) {
 function telling(seen) {
   const out = new Map(), add = (to, v, name) => { if (v != null && v !== '' && typeof v !== 'boolean') { const k = String(v).toLowerCase(); (to.get(k) ?? to.set(k, new Set()).get(k)).add(String(name).toLowerCase()); } };
   const leaves = (v, to, name = '') => { if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) leaves(x, to, Array.isArray(v) ? name : k); else add(to, v, name); };
-  const said = ({ sql, params, payload }, to) => { leaves(params, to); leaves(payload, to); for (const [m] of (sql ?? '').matchAll(/'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b/g)) add(to, m.replace(/^'|'$/g, ''), ''); for (const f of sql ? fields('@do', { sql, params }) : []) add(to, f.value, f.name); };
+  const said = ({ sql, params, payload, steps }, to) => { for (const s of steps ?? []) said(s, to); leaves(params, to); leaves(payload, to); for (const [m] of (sql ?? '').matchAll(/'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b/g)) add(to, m.replace(/^'|'$/g, ''), ''); for (const f of sql ? fields('@do', { sql, params }) : []) add(to, f.value, f.name); };
   for (const s of seen) {
     if (!s.outcome && !('sawBefore' in s)) continue;
     if (s.outcome || !Array.isArray(s.saw) || !Array.isArray(s.sawBefore)) { said(s.did, out); continue; }
@@ -119,10 +119,10 @@ function telling(seen) {
 
 /** A guess for sorting only: does this decision mention, or touch, anything that is different now? */
 function related(brief, changes, drift) {
-  if (changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
+  if (brief.seen.some((s) => s.part != null && 'sawBefore' in s) || changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
   const { out, said } = telling(brief.seen), mine = new Map(), { step, input } = brief.decision;
   said(input, mine);
-  const text = [...mine.keys()].join(' '), named = fields('@' + step, input);
+  const text = [...mine.keys()].join(' '), named = fields('@' + step, input).map((f) => ({ ...f, name: f.name.replace(/^\d+\./, '') }));
   // A 2 is in everything. A small number only counts under the same name: grams and grams, or id and animal_id.
   const small = (v) => /^-?\d{1,3}$/.test(v), alike = (a, b) => a === b || (a === 'id' && /id$/i.test(b)) || (b === 'id' && /id$/i.test(a));
   return [...out].some(([v, cols]) => (small(v) ? named.some((f) => String(f.value) === v && [...cols].some((c) => alike(c, f.name.toLowerCase()))) : mine.has(v) || (v.length > 2 && !/^[\d.]+$/.test(v) && text.includes(v))));
@@ -168,7 +168,7 @@ async function resolve(db, change) {
   return { jobs, inserts, patch, pins };
 }
 
-const clockOf = (rec) => (rec.pins.$now ? { $now: rec.pins.$now } : {});
+const clockOf = ({ pins: { $now, $set } }) => ({ ...($now && { $now }), ...($set && { $set }) });
 /** An action that now fails, or adds fewer rows, keeps the ids it was given before, in case a later repair makes it add them again. */
 const keepPins = (old, now) => ({ ...old, ...Object.fromEntries(Object.entries(now).map(([t, list]) => [t, Array.isArray(list) ? [...list, ...(old[t] ?? []).slice(list.length)] : list])) });
 const MOVED = new Error('History kept moving while the repair was being applied. Try again.');
@@ -358,44 +358,62 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       if (job?.type === 'restore') { const prev = (await db(`SELECT input,ops,pins,effects,result,error FROM _retcon_log WHERE id=? AND state != 'removed' ORDER BY rev DESC LIMIT 1`, [a.id]))[0]; if (prev) { [old.input, old.ops, old.pins, old.effects, old.result] = prev.slice(0, 5).map(load); old.error = prev[5]; input = old.input; old.effectsWere = []; } }
 
       let verdict = null;
+      /** Put the decision back in front of whoever made it. `own` is what a transaction saw for itself on the way. */
+      const consult = async (own = []) => {
+        brief = { actor: a.actor, session: a.session, task: (a.session && await rc.meta('task:' + a.session)) ?? null, seen: [...context.get(a.session) ?? [], ...own], decision: { action: a.id, step: a.name.slice(1), input } };
+        because ??= shaken?.because ?? null;
+        // Somebody has already said that this one stands, and what is different now has nothing to do with it.
+        if (!own.length && await rc.meta('kept:' + a.id) === dump(input) && !related(brief, old.changes, drift)) { brief = because = null; return; }
+        if (!rethink) { verdict = { verdict: 'hold' }; return; }
+        const key = 'rethink' + dump(brief);
+        const ask = { key, fn: () => rethink(brief) };
+        if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });
+        if (!memory.has(key)) memory.set(key, await ask.fn());
+        verdict = memory.get(key);
+        asked = true;
+        count.rethought++;
+        reason = verdict.reason ?? null;
+        if (verdict.verdict === 'replace') input = corrected({ id: a.id, name: a.name, input }, load(dump(verdict.input)), (t) => world.find(t)?.cols);
+        else if (verdict.verdict !== 'keep' && verdict.verdict !== 'drop') throw new Error(`rethink must answer keep, drop or replace, not "${verdict.verdict}".`);
+      };
+      /** The statements of this one again. Same answers, same decision: then this is all there is to do. */
+      const again = async (peek = false) => {
+        const diffs = [];
+        let ops = [];
+        now = await run(a, old, job, async (rec) => {
+          diffs.length = 0;
+          const diff = await rec.recheck(old.ops, { all: a.name === '@tx' ? diffs : null });
+          ops = rec.ops;
+          if (diff) { if (!diffs.length) diffs.push(diff); return { keep: false }; }
+          if (peek) return { keep: false };
+          const failed = a.state === 'failed';
+          if (failed && world.deferred?.length) { // it may have failed at the very end, where no statement shows it
+            const end = await world.settle(rec).then(() => null, (e) => { if (e.again) throw e; return e.message; });
+            if (end !== old.error) { diffs.push({ sql: old.ops.at(-1)?.sql, params: old.ops.at(-1)?.p, tables: rec.reads.names(), before: { error: old.error }, after: end ? { error: end } : null }); return { keep: false }; }
+          }
+          return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec) : rec.pins };
+        });
+        if (peek) now = null;
+        if (!diffs.length) { if (!peek) count.rechecked++; return; }
+        const [d] = diffs;
+        because = { sql: d.sql, params: d.params, before: d.before, after: d.after, from: drift.sources(d) };
+        now = null;
+        // Whoever sent this transaction worked out the later statements from the answers to the earlier ones.
+        if (a.name === '@tx' && old.ops.slice(d.at + 1).some((o) => o.k === 'x')) return ops.slice(0, ops.findLastIndex((o) => o.k === 'x')).flatMap((o, i) => (o.k === 's' || (o.k === 'x' && !o.r?.c && !diffs.some((x) => x.at === i)) ? [] : [{ id: a.id, part: i, did: { sql: o.sql, params: o.p }, saw: told(o), ...(diffs.some((x) => x.at === i) && { sawBefore: told(old.ops[i]) }) }]));
+      };
       // Something that failed left nothing behind to reconsider.
       if (step && shaken && !job && a.name !== '@look' && a.state === 'ok' && !(await asFirst(a, input))) {
-        brief = { actor: a.actor, session: a.session, task: (await rc.meta('task:' + a.session)) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, step: a.name.slice(1), input } };
-        because = shaken.because;
-        // Somebody has already said that this one stands, and what is different now has nothing to do with it.
-        if (await rc.meta('kept:' + a.id) === dump(input) && !related(brief, old.changes, drift)) brief = because = null;
-        else if (rethink) {
-          const key = 'rethink' + dump(brief);
-          const ask = { key, fn: () => rethink(brief) };
-          if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });
-          if (!memory.has(key)) memory.set(key, await ask.fn());
-          verdict = memory.get(key);
-          asked = true;
-          count.rethought++;
-          reason = verdict.reason ?? null;
-          if (verdict.verdict === 'replace') input = corrected({ id: a.id, name: a.name, input }, load(dump(verdict.input)), (t) => world.find(t)?.cols);
-          else if (verdict.verdict !== 'keep' && verdict.verdict !== 'drop') throw new Error(`rethink must answer keep, drop or replace, not "${verdict.verdict}".`);
-        } else verdict = { verdict: 'hold' };
+        await consult(a.name === '@tx' ? await again(true) : []);
+        if (!verdict) await again();
+      } else if (!job && !brute) {
+        const own = await again();
+        if (own) await consult(own);
       }
 
       if (verdict?.verdict === 'drop') {
         now = { rec: { reads: new Reads(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
         outcome = 'dropped';
       } else {
-        if (!job && !verdict && !brute) {
-          let diff = null;
-          now = await run(a, old, job, async (rec) => {
-            diff = await rec.recheck(old.ops);
-            if (diff) return { keep: false };
-            const failed = a.state === 'failed';
-            if (failed && world.deferred?.length) { // it may have failed at the very end, where no statement shows it
-              const end = await world.settle(rec).then(() => null, (e) => { if (e.again) throw e; return e.message; });
-              if (end !== old.error) { diff = { sql: old.ops.at(-1)?.sql, params: old.ops.at(-1)?.p, tables: rec.reads.names(), before: { error: old.error }, after: end ? { error: end } : null }; return { keep: false }; }
-            }
-            return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec) : rec.pins };
-          });
-          if (diff) { because = { sql: diff.sql, params: diff.params, before: diff.before, after: diff.after, from: drift.sources(diff) }; now = null; } else count.rechecked++;
-        }
         if (!now) {
           if (!step) asked = true;
           if (handlers[a.name]) { now = await execute(a, old, job, input); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(a.name, handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
@@ -423,8 +441,14 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
 
     // An agent acts on what it was told. If this step now answers differently, everything it does next is in question.
     if (a.session) {
-      if (step && a.state !== 'removed') (context.get(a.session) ?? context.set(a.session, []).get(a.session)).push(now.state === 'removed' ? { id: a.id, did: input, outcome: 'This step was taken out of history.', sawBefore: old.error ? { error: old.error } : old.result } : { id: a.id, did: input, saw: now.error ? { error: now.error } : now.result, ...(same(old.result, now.result) && old.error === now.error ? {} : { sawBefore: old.error ? { error: old.error } : old.result }) });
-      if (now.state !== 'removed' && !(same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.session)) unsettled.set(a.session, { action: a.id, because: because ?? { sql: input?.sql, params: input?.params, before: old.result, after: now.result, from: [a.id] } });
+      if (a.name === '@tx' && a.state !== 'removed' && now.state !== 'removed') {
+        const parts = input.steps.flatMap((s, i) => (s.sql && !/^\s*(re)?set\b/i.test(s.sql) ? [{ id: a.id, part: i, did: s, saw: now.result?.[i] ?? null, ...(!same(old.input.steps?.[i], s) || same(old.result?.[i], now.result?.[i]) ? {} : { sawBefore: old.result?.[i] ?? null }) }] : []));
+        context.set(a.session, [...context.get(a.session) ?? [], ...parts]);
+      } else if (step && a.state !== 'removed') (context.get(a.session) ?? context.set(a.session, []).get(a.session)).push(now.state === 'removed' ? { id: a.id, did: input, outcome: 'This step was taken out of history.', sawBefore: old.error ? { error: old.error } : old.result } : { id: a.id, did: input, saw: now.error ? { error: now.error } : now.result, ...(same(old.result, now.result) && old.error === now.error ? {} : { sawBefore: old.error ? { error: old.error } : old.result }) });
+      if (now.state !== 'removed' && !(same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.session)) {
+        const n = a.name === '@tx' ? (old.result ?? []).findIndex((r, i) => !same(r, now.result?.[i])) : -1, at = n < 0 ? null : n;
+        unsettled.set(a.session, { action: a.id, because: because ?? { ...input?.steps?.[at] ?? { sql: input?.sql, params: input?.params }, before: at == null ? old.result : old.result[at], after: at == null ? now.result : now.result?.[at], from: [a.id] } });
+      }
     }
 
     const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
@@ -441,7 +465,8 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   const settled = async (h) => {
     for (const s of h.brief?.seen ?? [{}]) {
       if (s.id == null) return false;
-      const u = byId.get(s.id)?.row, r = u ?? (([state, result, error]) => ({ state, result: load(result), error }))((await db('SELECT state,result,error FROM _retcon_log WHERE id=? AND ended IS NULL', [s.id]))[0]);
+      const u = byId.get(s.id)?.row, all = u ?? (([state, result, error]) => ({ state, result: load(result), error }))((await db('SELECT state,result,error FROM _retcon_log WHERE id=? AND ended IS NULL', [s.id]))[0]);
+      const r = s.part == null ? all : { state: all.state, result: all.result?.[s.part] };
       if (r.state === 'removed' || !same(r.error ? { error: r.error } : r.result, 'sawBefore' in s ? s.sawBefore : s.saw)) return false;
     }
     return true;

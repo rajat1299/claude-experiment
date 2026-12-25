@@ -12,7 +12,7 @@ export function inspector(box, { read, entry, run, close, canChange }) {
     if (!a) return;
     const reads = a.ops.filter((o) => o.k === 'q'), writes = a.ops.filter((o) => o.k === 'x' && (o.e || o.r.n)), heard = a.ops.filter((o) => o.k === 'o');
     const input = a.input && typeof a.input === 'object' ? Object.entries(a.input) : [];
-    const sql = a.name[0] === '@' && a.input?.sql && spoken(a.input), outside = a.name === '@outside';
+    const sql = a.name[0] === '@' && (a.input?.sql || a.input?.steps) && spoken(a.input), outside = a.name === '@outside';
     const edit = canChange && (input.length > 0 || a.fields?.length > 0) && editor({ id, fields: a.fields ?? [], input: outside ? null : a.input }, 'See what follows', (say) => run({ amend: { [id]: say } }));
     box.hidden = false;
     box.replaceChildren(...[
@@ -25,7 +25,7 @@ export function inspector(box, { read, entry, run, close, canChange }) {
         el('div', {}, el('h4', {}, `What it looked at`), reads.length || heard.length ? [reads.map((o) => [el('div', { class: 'sql' }, el('code', {}, spoken({ sql: o.sql, params: o.p }))), answer(o.e ? { error: o.e } : o.r)]), heard.map((o) => el('p', {}, `${o.name}: ${show(o.r)}`))] : el('p', { class: 'meta' }, 'Nothing in the database.')),
         el('div', {}, el('h4', {}, 'What it changed'), writes.length ? [a.changes.slice(0, 6).map(([t, key, was, now]) => el('div', {}, el('b', {}, `${t} ${key}`), was && now ? el('ul', { class: 'diff' }, now.flatMap((v, i) => (show(v) === show(was[i]) ? [] : el('li', {}, `${a.cols?.[t]?.[i] ?? ''}: ${show(was[i] ?? 'empty')} → ${show(v ?? 'empty')}`)))) : now ? ' added' : ' deleted')), a.changes.length > 6 && el('p', { class: 'meta' }, `and ${a.changes.length - 6} more`)] : el('p', { class: 'meta' }, 'Nothing.'),
           el('h4', { style: 'margin-top:18px' }, 'What it sent out'), a.effects.length ? a.effects.map((x) => el('p', { style: 'margin-top:0' }, el('b', {}, x.kind), ' ', say(x.payload))) : el('p', { class: 'meta' }, 'Nothing.'))),
-      a.earlier?.length > 0 && el('div', { class: 'sub', style: 'margin-top:20px' }, el('h4', {}, 'Earlier versions'), a.earlier.map((v) => el('p', { style: 'margin-top:0' }, `Before repair ${v.rev}${v.reason ? ` (${v.reason})` : ''}: `, el('code', {}, v.input?.sql ? spoken(v.input) : say(v.input))))),
+      a.earlier?.length > 0 && el('div', { class: 'sub', style: 'margin-top:20px' }, el('h4', {}, 'Earlier versions'), a.earlier.map((v) => el('p', { style: 'margin-top:0' }, `Before repair ${v.rev}${v.reason ? ` (${v.reason})` : ''}: `, el('code', {}, v.input?.sql || v.input?.steps ? spoken(v.input) : say(v.input))))),
       canChange && a.state === 'removed' && el('div', { class: 'acts' }, el('button', { class: 'main', type: 'button', onclick: () => run({ restore: [id] }) }, 'Put it back')),
       canChange && a.state !== 'removed' && el('div', { class: 'acts' }, el('button', { class: 'main', type: 'button', onclick: () => run({ remove: [id] }) }, 'Take this out of history'), edit && el('button', { type: 'button', onclick: edit.toggle }, outside ? 'Correct a value' : 'Change what it was given')), a.state !== 'removed' && edit?.box].filter((n) => n instanceof Node));
     box.scrollIntoView({ block: 'nearest' });

@@ -12,6 +12,8 @@ const needMessage = (i) => { if (typeof i?.kind !== 'string' || i.payload === un
 const STEPS = {
   '@look': async (ctx, input) => { const { sql, params } = needSql(input); return ctx.query(sql, params); },
   '@do': async (ctx, input) => { const { sql, params } = needSql(input); const r = await ctx.exec(sql, params); return r.rows.length ? r : { changes: r.changes, id: r.id }; },
+  /** A whole transaction of a program that came in through the gate. */
+  '@tx': async (ctx, input) => { if (!Array.isArray(input?.steps)) throw new Error('This needs an input like {"steps": [{"sql": "…", "params": []}]}.'); const out = []; for (const s of input.steps) out.push(await ctx.step(s)); return out; },
   '@effect': async (ctx, input) => { const { kind, payload, key } = needMessage(input); ctx.effect(kind, payload, { key }); return { queued: kind }; },
 };
 
@@ -210,7 +212,7 @@ export class Retcon {
     }
   }
 
-  async nextId() { return Math.floor(Math.max(...(await this.db('SELECT coalesce(max(id),0), coalesce(max(pos),0) FROM _retcon_log'))[0])) + 1; }
+  async nextId() { return Math.floor(Math.max(...(await this.db('SELECT coalesce(max(id),0), coalesce(max(pos),0) FROM _retcon_log'))[0], this.top ?? 0)) + 1; }
 
   async append(...list) {
     await this.db(`INSERT INTO _retcon_log(id,rev,pos,ts,actor,session,name,input,code,state,error,result,tables,ops,changes,pins,effects,note)
@@ -311,7 +313,7 @@ export class Retcon {
     const out = await this.waiting(), given = new Map();
     // An earlier decision may have been answered since, with something else.
     for (const id of new Set(out.flatMap((h) => h.brief?.seen.map((s) => s.id) ?? []))) given.set(id, load((await this.db('SELECT input FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0]?.[0] ?? 'null'));
-    for (const h of out) for (const s of h.brief?.seen ?? []) s.did = given.get(s.id) ?? s.did;
+    for (const h of out) for (const s of h.brief?.seen ?? []) s.did = (s.part == null ? given.get(s.id) : given.get(s.id)?.steps?.[s.part]) ?? s.did;
     return out;
   }
   async waiting() {
@@ -345,7 +347,7 @@ export class Retcon {
       if (input == null) throw new Error('A replacement needs an input.');
       const { name } = await this.action(id);
       if (name[0] === '@') input = await this.correct(id, input);
-      if (name === '@effect') needMessage(input); else if (name !== '@outside' && name[0] === '@') needSql(input);
+      if (name === '@effect') needMessage(input); else if (name !== '@tx' && name !== '@outside' && name[0] === '@') needSql(input);
     }
     for (let tries = 0; ; tries++) {
       const plan = await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } });

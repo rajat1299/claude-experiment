@@ -111,7 +111,7 @@ const lone = (sql, from) => { let depth = 0, n = 1; for (const w of words(sql.sl
 
 /** Postgres, seen the same way as World sees SQLite. Rows are arrays of text in column order. */
 export class PgWorld {
-  constructor(raw) { this.raw = raw; this.tables = new Map(); this.touched = new Map(); this.triggers = []; this.claimed = new Map(); }
+  constructor(raw) { this.raw = raw; this.base = new Map(); this.tables = new Map(); this.touched = new Map(); this.triggers = []; this.claimed = new Map(); }
 
   async loadSchema() {
     const { raw } = this;
@@ -336,12 +336,13 @@ export class PgWorld {
 
   /** Which tables a statement can read or write, from the planner. Foreign keys are followed; triggers and functions are measured when they run. */
   async inspect(sql) {
-    let hit = this.touched.get(sql);
+    const as = (this.path == null ? '' : this.path + '\0') + sql;
+    let hit = this.touched.get(as);
     if (hit) return hit;
     const text = this.rewritten(sql);
     await this.raw.exec('SAVEPOINT look');
     let plan;
-    try { plan = (await this.raw.all('EXPLAIN (VERBOSE, GENERIC_PLAN, FORMAT JSON) ' + text)).rows[0][0]; } catch (e) { await this.raw.exec('ROLLBACK TO look'); throw e; } finally { await this.raw.exec('RELEASE look'); }
+    try { plan = (await this.as(() => this.raw.all('EXPLAIN (VERBOSE, GENERIC_PLAN, FORMAT JSON) ' + text))).rows[0][0]; } catch (e) { await this.raw.exec('ROLLBACK TO look'); throw e; } finally { await this.raw.exec('RELEASE look'); }
     const reads = new Set(), writes = new Set(), ops = new Set();
     const tables = (schema, rel) => {
       if (/^(pg_catalog|information_schema|pg_toast)$/.test(schema) || rel.startsWith('_retcon_')) return [];
@@ -373,8 +374,18 @@ export class PgWorld {
     const given = cols ? JSON.stringify({ on, cols: cols.map((c) => (this.tables.get(on[0]).cols.includes(c) ? c : c.toLowerCase())) }) : '';
     hit = { tables: [...all], given, writes: [...writes], planned, opaque, deep: opaque, text, said: [...writes].some((t) => this.tables.get(t).made.some(([, s]) => !s) || this.tables.get(t).stamps.length) || opaque };
     if (this.touched.size > 5000) this.touched.clear();
-    this.touched.set(sql, hit);
+    this.touched.set(as, hit);
     return hit;
+  }
+
+  /** Look names up where the program whose statement this is would: in its own search_path. Everything of Retcon's stays in the one it started with. */
+  async as(fn) {
+    if (this.path == null) return fn();
+    const to = (p) => this.raw.all("SELECT set_config('search_path', $1, false)", [p]);
+    this.homePath ??= (await this.raw.all("SELECT current_setting('search_path')")).rows[0][0];
+    await to(this.path);
+    // When this fails inside a transaction, going back to the savepoint puts the path back as well.
+    try { const r = await fn(); this.moved = (await this.raw.all("SELECT current_setting('search_path')")).rows[0][0]; return r; } finally { await to(this.homePath).catch(() => {}); }
   }
 
   async scans() { return new Map((await this.raw.all('SELECT relid::int, coalesce(seq_scan,0)+coalesce(idx_scan,0)+n_tup_ins+n_tup_upd+n_tup_del FROM pg_stat_xact_user_tables')).rows.map((r) => [r[0], Number(r[1])])); }
@@ -387,7 +398,7 @@ export class PgWorld {
     const far = async () => { if (before) { const after = await this.scans(); for (const t of this.tables.values()) if ((after.get(t.oid) ?? 0) > (before.get(t.oid) ?? 0)) reach?.(t.name); } };
     await raw.exec('SAVEPOINT one');
     try {
-      const r = await then(await raw.all(info.text, params));
+      const r = await then(await this.as(() => (this.go ? this.go() : raw.all(info.text, params))));
       await raw.exec('RELEASE one');
       await far();
       return r;
@@ -430,20 +441,30 @@ export class PgWorld {
     rec.pins.$now = old?.$now ?? new Date(rec.action.ts).toISOString();
     await raw.all("SELECT set_config('retcon.mode','replay',true), set_config('retcon.now',$1,true)", [rec.pins.$now]);
     await raw.exec('DELETE FROM _retcon_pins');
+    // Settings its connection had made for itself, and none that an earlier one had.
+    const set = rec.pins.$set = old?.$set;
+    if (!set) delete rec.pins.$set;
+    this.path = set?.search_path ?? null;
+    for (const n of new Set([...this.base.keys(), ...Object.keys(set ?? {})])) {
+      if (n === 'search_path') continue;
+      if (!this.base.has(n)) this.base.set(n, (await raw.all('SELECT current_setting($1, true)', [n])).rows[0][0] ?? '');
+      const { rows } = await raw.all('SELECT set_config($1, $2, true)', [n, set?.[n] ?? this.base.get(n)]);
+      if (n === 'timezone') this.zone = rows[0][0];
+    }
     for (const [t, list] of Object.entries(old ?? {})) if (Array.isArray(list) && list.length) await raw.all('INSERT INTO _retcon_pins(given,tbl,vals) SELECT true, $1, v FROM jsonb_array_elements($2::jsonb) v', [t, JSON.stringify(list)]);
   }
 
   keyOf(t, img) { return t.key.length === 1 ? String(img[t.key[0]]) : dump(t.key.map((i) => img[i])); }
 
   async drain(outside, net = new Map(), inserted = null, moves = null) {
-    const { rows } = await this.raw.all('WITH d AS (DELETE FROM _retcon_changes RETURNING *) SELECT tbl, op, o, n FROM d ORDER BY seq');
+    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n FROM d ORDER BY seq`);
     if (outside) this.count(rows);
     return this.net(rows, net, inserted, moves);
   }
 
   /** What other programs did, one transaction at a time, in the order in which they finished: [{ at, net, moves }]. When there are many, neighbours are taken together. */
   async others() {
-    const { rows } = await this.raw.all('WITH d AS (DELETE FROM _retcon_changes RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8 FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq'), out = [];
+    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8 FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq`), out = [];
     this.count(rows);
     const by = [...Map.groupBy(rows, (r) => r[4]).values()], size = Math.ceil(by.length / 20);
     for (let i = 0; i < by.length; i += size) { const moves = [], some = by.slice(i, i + size).flat(); out.push({ at: Math.round(some.at(-1)[5]), net: this.net(some, new Map(), null, moves), moves }); }
@@ -468,7 +489,7 @@ export class PgWorld {
     return net;
   }
 
-  async unclaimed() { return (await this.raw.all('SELECT DISTINCT tbl FROM _retcon_changes')).rows.map((r) => r[0]); }
+  async unclaimed() { return (await this.raw.all(`SELECT DISTINCT tbl FROM _retcon_changes ${this.only ?? ''}`)).rows.map((r) => r[0]); }
 
   /** New ids come from the real sequences, so they are new to everyone. */
   async ids() { return { fresh: null, save: () => null, back() {} }; }

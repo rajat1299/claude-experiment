@@ -50,6 +50,9 @@ Messages
 Agents
   retcon mcp app.db --as "Support agent" [--task "what it is for"] [--allow-repair]
                                          --allow-repair lets this agent change the past too
+  retcon serve postgres://localhost      let in programs that know nothing about Retcon. They connect to port 5433 instead
+                                         of to PostgreSQL, and every transaction is recorded with what it read
+                                         [--port 5433] [--programs web,worker]  whose transactions have nothing to do with each other
   Or from any shell. Keep --session the same for one agent, so Retcon knows what it has read:
   retcon look app.db "SELECT …" --as "Planner" --session p1 [--params '[…]']
   retcon do app.db "UPDATE …" --as "Planner" --session p1 --why "…"
@@ -63,7 +66,7 @@ Options
 
 const OPTIONS = { allowPositionals: true, options: {
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
-  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
+  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
 const { values: o, positionals: [cmd, given, ...rest] } = parsed;
@@ -136,7 +139,7 @@ const commands = {
     if (!a) throw new Error(`There is no action ${rest[0]}.`);
     const versions = await rc.versions(a.id), repairs = versions.length > 1 ? await rc.revisions() : [];
     print(a, [`#${a.id}  ${a.actor}  ${stamp(a.ts)}  ${a.state}${a.error ? `: ${a.error}` : ''}`, sentence(a), a.input != null && `Given    ${JSON.stringify(a.input)}`,
-      ...a.ops.map((x) => (x.k === 'o' ? `Asked    ${x.name} → ${JSON.stringify(x.r ?? x.e)}` : `${x.k === 'q' ? 'Looked  ' : 'Changed '} ${sentence({ name: '@do', input: x })} ${JSON.stringify(x.p)} → ${x.e ? 'error: ' + x.e : x.k === 'q' ? JSON.stringify(x.r.v).slice(0, 300) : `${x.r.n} row(s)`}`)),
+      ...a.ops.filter((x) => x.k !== 's').map((x) => (x.k === 'o' ? `Asked    ${x.name} → ${JSON.stringify(x.r ?? x.e)}` : `${x.k === 'q' ? 'Looked  ' : 'Changed '} ${sentence({ name: '@do', input: x })} ${JSON.stringify(x.p)} → ${x.e ? 'error: ' + x.e : x.k === 'q' ? JSON.stringify(x.r.v).slice(0, 300) : `${x.r.n} row(s)`}`)),
       ...(a.state === 'removed' ? [] : a.changes).map(([t, k, before, after]) => `Row      ${t} ${k}: ${rowDiff(rc.world.named(t, before), rc.world.named(t, after))}`),
       ...(a.effects.length ? await rc.effectRows(`action=${a.id}`) : []).map((e) => `${e.sent == null ? 'To send ' : 'Sent    '} ${e.kind} ${JSON.stringify(e.sent ?? e.want)}${e.sent != null && JSON.stringify(e.sent) !== JSON.stringify(e.want) ? `\n         ${e.want == null ? 'it should not have gone out' : `it should say ${JSON.stringify(e.want)}`}${e.squared !== undefined ? ', and that has been dealt with' : ''}` : ''}${e.note ? `\n         note: ${e.note}` : ''}`),
       ...versions.slice(0, -1).map((v, i) => { const n = versions[i + 1]; if (v.state === n.state && JSON.stringify(v.input) === JSON.stringify(n.input)) return null; const r = repairs.find((x) => x.rev === versions[i + 1].rev); return `Before repair ${r.rev}${r.by ? ` by ${r.by}` : ''}${r.reason ? ` (${r.reason})` : ''}: ${v.state === 'ok' ? '' : `[${v.state}] `}${v.input == null ? sentence(v) : JSON.stringify(v.input)}`; })].filter(Boolean).join('\n'));
@@ -219,9 +222,13 @@ const commands = {
 try {
   if (o.help || (!cmd && !o.version) || cmd === 'help') { console.log(HELP); process.exit(0); }
   if (cmd === 'version' || o.version) { console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version); process.exit(0); }
-  if (cmd !== 'demo' && !Object.hasOwn(commands, cmd)) throw new Error(`"${cmd}" is not a command. Run retcon --help.`);
+  if (!/^(demo|serve)$/.test(cmd) && !Object.hasOwn(commands, cmd)) throw new Error(`"${cmd}" is not a command. Run retcon --help.`);
   if (!where) throw new Error(given ? `${given.slice(4)} is not set.` : 'Which database? Give a file name or a postgres:// address.');
-  if (cmd === 'demo') {
+  if (cmd === 'serve') {
+    if (!/^postgres(ql)?:/.test(where)) throw new Error('Only a PostgreSQL server can be served like this. For SQLite, use retcon mcp, look and do.');
+    const { serve } = await import('./gate.js'), gate = await serve(where, { port: Number(o.port ?? 5433), programs: (o.programs ?? '').split(',').filter(Boolean) });
+    console.log(`Listening. Connect to 127.0.0.1:${gate.port} instead of ${new URL(where).host}, with the same user, password and database.\nThe name in ?application_name= is the name in the history. "Planner/monday" is Planner, in a conversation called monday.`);
+  } else if (cmd === 'demo') {
     const { existsSync } = await import('node:fs');
     if (existsSync(file)) throw new Error(`${file} already exists. Choose a new name.`);
     const { schema, handlers, live } = await import('../examples/company.js');

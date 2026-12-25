@@ -2,6 +2,8 @@ import { PgWorld } from '../pgworld.js';
 
 const NUMERIC = new Set([21, 23, 26, 700, 701]);
 const types = { getTypeParser: (oid) => (v) => (NUMERIC.has(oid) ? Number(v) : oid === 20 ? (Number.isSafeInteger(Number(v)) ? Number(v) : BigInt(v)) : oid === 16 ? v === 't' : oid === 114 || oid === 3802 ? JSON.parse(v) : oid === 17 ? Uint8Array.from(Buffer.from(v.slice(2), 'hex')) : v) };
+/** Turns the text of a value of this type into the value. */
+export const reader = types.getTypeParser;
 const given = (v) => (v instanceof Uint8Array ? Buffer.from(v) : typeof v === 'bigint' ? String(v) : v === undefined ? null : v);
 
 /** Raw access to PostgreSQL through node-postgres, with every value kept exactly as the server writes it. */
@@ -11,9 +13,11 @@ export async function openPg(url) {
   let pg;
   try { pg = (await import('pg')).default; } catch { throw new Error('PostgreSQL support needs the pg package: npm install pg'); }
   const client = new pg.Client({ connectionString: url, types });
+  const params = {};
+  client.connection.on('parameterStatus', (m) => { params[m.parameterName] = m.parameterValue; });
   client.on('error', (e) => { client.lost = e; });
   await client.connect();
-  await client.query("SET datestyle TO 'ISO, YMD'; SET intervalstyle TO 'postgres'; SET bytea_output TO 'hex'; SET extra_float_digits TO 1; SET application_name TO 'retcon'");
+  await client.query("SET datestyle TO 'ISO'; SET intervalstyle TO 'postgres'; SET bytea_output TO 'hex'; SET extra_float_digits TO 1; SET application_name TO 'retcon'");
   // Someone else got there first: nothing is wrong, start over.
   const lost = (e) => { throw /^(40001|40P01|55P03)$/.test(e.code ?? '') ? Object.assign(e, { again: true }) : e; };
   const all = async (sql, params) => {
@@ -23,7 +27,7 @@ export async function openPg(url) {
   };
   let aside = null;
   const raw = {
-    path: url, World: PgWorld, dialect: 'postgres', all,
+    path: url, World: PgWorld, dialect: 'postgres', all, client, params, get lost() { return client.lost; },
     /** Retcon's own statements are written once, with ? for values. */
     own(sql, params) { let i = 0; return all(sql.replaceAll('?', () => '$' + ++i), params); },
     exec: async (sql) => { await client.query(sql).catch(lost); },
@@ -41,7 +45,7 @@ export async function openPg(url) {
     async nest() {
       await raw.exec("SAVEPOINT whole; SET LOCAL retcon.mode = 'replay'");
       let open = true;
-      return { ...raw, locks: true, close: async () => { if (open) { open = false; await raw.exec('ROLLBACK TO whole; RELEASE whole'); } } };
+      return { ...raw, lost: null, locks: true, close: async () => { if (open) { open = false; await raw.exec('ROLLBACK TO whole; RELEASE whole'); } } };
     },
     close: async () => { if (aside) await (await aside).close(); await client.end(); },
   };

@@ -62,7 +62,7 @@ const fold = (n, title, rows, cols) => el('details', {}, el('summary', {}, el('s
 
 /** One decision that rested on something that has changed. */
 function open(h) {
-  const b = h.brief, d = b?.decision, a = actions.find((x) => x.id === h.id), sql = d?.input?.sql && spoken(d.input);
+  const b = h.brief, d = b?.decision, a = actions.find((x) => x.id === h.id), sql = (d?.input?.sql || d?.input?.steps) && spoken(d.input);
   const answer = (verdict, input) => guard(async () => { await call('decide', { id: h.id, verdict, input }); await load(); });
   const edit = (d || h.fields.length > 0) && editor({ id: 'h' + h.id, fields: h.fields, input: d?.input }, 'Do this instead', (say) => answer('replace', say));
   const lines = news(h);

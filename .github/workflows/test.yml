@@ -17,4 +17,5 @@ jobs:
         with: { node-version: 22 }
       - run: npm ci --ignore-scripts
       - run: npm test
+      - run: npm run test:pg
         env: { PG_URL: 'postgres://postgres:retcon@127.0.0.1/postgres' }

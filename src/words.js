@@ -4,8 +4,12 @@ import { words } from './sql.js';
 export const clip = (s, n = 100) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const values = (v) => clip(typeof v === 'string' ? v : JSON.stringify(v), 90);
 
-/** A statement with its values filled in, for reading only. */
-export function spoken({ sql, params } = {}) {
+/** Does this step of a transaction change anything? */
+const writes = (s) => /\b(insert|update|delete|merge)\b/i.test(s.sql ?? '');
+
+/** A statement with its values filled in, for reading only. Of a whole transaction, what it wrote. */
+export function spoken({ sql, params, steps } = {}) {
+  if (steps) return (steps.some(writes) ? steps.filter((s) => writes(s) && !s.fails) : steps.filter((s) => s.sql)).map(spoken).join('; ');
   if (typeof sql !== 'string' || !params || !Object.keys(params).length) return sql ?? '';
   const w = words(sql), say = (v) => (v == null ? 'NULL' : typeof v === 'string' ? `'${v.replaceAll("'", "''")}'` : typeof v === 'object' ? JSON.stringify(v) : String(v));
   let out = '', from = 0, n = 0;
@@ -24,7 +28,7 @@ export function sentence(a) {
   const i = a.input ?? {};
   // What somebody said about it then need not be true of what it was changed into.
   if (a.note && !(a.amended && a.name[0] === '@')) return clip(a.note);
-  if (a.name === '@look' || a.name === '@do') return clip(spoken(i), 160);
+  if (a.name === '@look' || a.name === '@do' || a.name === '@tx') return clip(spoken(i), 160);
   if (a.name === '@effect') return clip(`${i.kind}: ${JSON.stringify(i.payload)}`);
   if (a.name === '@outside') return a.changes?.length ? clip(`Changed outside Retcon: ${a.changes.map(([t, k]) => `${t} ${k}`).join(', ')}`) : 'Changed outside Retcon';
   return clip(`${a.name}${a.input == null ? '' : ' ' + JSON.stringify(a.input)}`);
@@ -75,8 +79,8 @@ export function report(plan, { rows = 20 } = {}) {
     out.push(`  #${e.id} ${e.actor ?? ''}: ${sentence({ ...e, note: e.note.before })}`);
     if (e.note.after && e.note.after !== e.note.before) out.push(`      now: ${clip(e.note.after)}`);
     if (e.because) out.push(...contrast(e.because.before, e.because.after).map((l) => '      ' + l));
-    if (e.newInput?.sql && spoken(e.newInput) !== spoken(e.input ?? {})) out.push(`      now: ${clip(spoken(e.newInput), 200)}`);
-    else if (e.newInput && !e.newInput.sql) out.push(`      now: ${clip(JSON.stringify(e.newInput.payload ?? e.newInput), 200)}`);
+    if ((e.newInput?.sql || e.newInput?.steps) && spoken(e.newInput) !== spoken(e.input ?? {})) out.push(`      now: ${clip(spoken(e.newInput), 200)}`);
+    else if (e.newInput && !e.newInput.sql && !e.newInput.steps) out.push(`      now: ${clip(JSON.stringify(e.newInput.payload ?? e.newInput), 200)}`);
     if (e.reason) out.push(`      ${e.reason}`);
   }
   if (moved.length > rows) out.push(`  and ${moved.length - rows} more (--limit shows more)`);
@@ -118,14 +122,14 @@ export function status(s) {
 /** What is different for an open question, in a few lines. */
 export function news(h, max = 5) {
   if (!h.brief) return h.because ? contrast(h.because.before, h.because.after, max) : [h.reason];
-  return h.brief.seen.flatMap((s) => (s.outcome ? [`an earlier step was taken out: ${sentence({ name: s.did.sql ? '@do' : '@effect', input: s.did })}`] : 'sawBefore' in s ? contrast(s.sawBefore, s.saw, max) : []));
+  return h.brief.seen.flatMap((s) => (s.outcome ? [`an earlier step was taken out: ${sentence({ name: s.did.sql || s.did.steps ? '@do' : '@effect', input: s.did })}`] : 'sawBefore' in s ? contrast(s.sawBefore, s.saw, max) : []));
 }
 
 /** What to ask an agent whose view of the world has changed. Works as a prompt for any model. */
 export function question(h) {
   const b = h.brief;
   if (!b) return `Action ${h.id} was repeated as it was, but what it relied on has changed.\n${h.reason ?? ''}\n${contrast(h.because?.before, h.because?.after, 12).join('\n')}`;
-  const steps = b.seen.map((s, i) => `${i + 1}. ${clip(s.did.sql ? spoken(s.did) : `${s.did.kind} ${JSON.stringify(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${JSON.stringify(s.saw ?? null)}${'sawBefore' in s ? `\n   what is different from what you saw then: ${contrast(s.sawBefore, s.saw, 12).join('; ')}` : ''}`}`);
+  const steps = b.seen.map((s, i) => `${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${JSON.stringify(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${JSON.stringify(s.saw ?? null)}${'sawBefore' in s ? `\n   what is different from what you saw then: ${contrast(s.sawBefore, s.saw, 12).join('; ')}` : ''}`}`);
   const d = b.decision;
   return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the corrected answers:', ...steps, '',
     `At this point you decided to: ${d.step === 'effect' ? `send this ${d.input.kind}: ${JSON.stringify(d.input.payload)}` : spoken(d.input)}`, '',
