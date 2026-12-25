@@ -246,7 +246,7 @@ test('after a repair: related questions first, honest letters, answers in the fo
   assert.deepEqual([bad.code, /does not work/.test(bad.err), all('SELECT day FROM location WHERE id=1')], [1, true, [['16 June']]]);
   assert.match((await run('amend', f, '1', RIGHT, '--apply')).out, /Still to do: 3 decisions/);
   const q = (await run('questions', f)).out;
-  assert.ok(q.indexOf('#6') < q.indexOf('mention nothing') && q.indexOf('#4') > q.indexOf('mention nothing'), q);
+  assert.ok(q.indexOf('#6') < q.indexOf('do not mention') && q.indexOf('#4') > q.indexOf('do not mention'), q);
   assert.doesNotMatch(q, /#5/, 'a step that failed is not a decision');
   assert.match((await run('letters', f)).out, /3 decision\(s\) are still open/);
   assert.match((await run('decide', f, 'unrelated', 'keep')).out, /Decided #4[^]*2 decisions/);
