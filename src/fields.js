@@ -90,6 +90,14 @@ function inStatement(input, cols) {
     if (f && !out.some((o) => o.no === no)) out.push({ name: x.t === '?' ? `?${no + 1}` : `$${no + 1}`, ...f, no });
   }
   else for (const [i, x] of w.entries()) if (/^[:@$]$/.test(x.t) && w[i - 1]?.t !== ':') { const f = slot(input, w.slice(i, i + 2)); if (f && !out.some((o) => o.no === f.no)) out.push({ name: w[i + 1].t, ...f }); }
+  // Any other value in the text has no name but itself: 'soy' in a list of VALUES, say.
+  const taken = new Set(out.map((x) => x.at)), bareOnes = new Map();
+  for (const [i, x] of w.entries()) {
+    if (!/^['\d]/.test(x.t) || /^[$?.]$/.test(w[i - 1]?.t) || (w[i - 1]?.end === x.at && /^[a-z]$/i.test(w[i - 1].t))) continue;
+    const f = slot(input, [x]);
+    if (f && !taken.has(f.at) && !taken.has(f.at - 1)) (bareOnes.get(x.t) ?? bareOnes.set(x.t, []).get(x.t)).push(f);
+  }
+  for (const [t, all] of bareOnes) for (const [n, f] of all.entries()) out.push({ name: all.length > 1 ? `${t}#${n + 1}` : t, ...f, nameless: true });
   return out.map(({ kind: k, ...x }) => (void k, x));
 }
 
@@ -117,6 +125,14 @@ export function fields(name, input, cols) {
   const box = name === '@effect' ? input?.payload : input;
   if (name === '@outside' || !plain(box)) return [];
   return Object.entries(box).map(([k, value]) => ({ name: k, value, set: (v) => (now) => { if (name === '@effect') now.payload = { ...now.payload, [k]: v }; else now[k] = v; } }));
+}
+
+/** "It said soy": the one place with that value, for those who do not know what it is called. */
+function byValue(has, k, { id }, step) {
+  if (!step || has.some((x) => bareName(x.name) === k)) return undefined;
+  const all = has.filter((x) => x.value != null && String(x.value) === k);
+  if (all.length > 1) throw new Error(`"${k}" is in ${all.length} places of action ${id}. Say which one: ${all.map((x) => `"${x.full ?? x.name}"`).join(', ')}.`);
+  return all[0];
 }
 
 /**
@@ -148,11 +164,11 @@ export function corrected(action, say, cols) {
   }
   const has = fields(name, input, cols), now = { ...input }, steps = [];
   for (const [k, v] of Object.entries(say)) {
-    const f = has.find((x) => x.name === k || x.full === k) ?? has.find((x) => x.name.toLowerCase() === k.toLowerCase());
+    const f = has.find((x) => x.name === k || x.full === k) ?? has.find((x) => x.name.toLowerCase() === k.toLowerCase()) ?? byValue(has, k, action, step);
     if (!f && !step) { now[k] = v; continue; }
     const many = f ? [] : has.filter((x) => bareName(x.name) === k);
     if (many.length) throw new Error(`"${k}" is in ${many.length} places of action ${id}. Say which one: ${many.map((x) => `"${x.name}" (now ${json(x.value)})`).join(', ')}.`);
-    if (!f) throw new Error(`Action ${id} was not given "${k}". ${has.length ? `It was given ${list(has.map((x) => x.name))}.` : 'None of its values has a name.'}${step && name !== '@effect' ? ` To change the statement itself, give ${name === '@tx' ? '{"3.sql": "…", "3.params": […]} for the third one, for example' : '{"sql": "…", "params": […]}'}.` : ''}`);
+    if (!f) throw new Error(`Action ${id} was not given "${k}". ${has.length ? `It was given ${list([...has.filter((x) => !x.nameless), ...has.filter((x) => x.nameless)].slice(0, 30).map((x) => x.name))}.` : 'None of its values has a name.'}${step && name !== '@effect' ? ` To change the statement itself, give ${name === '@tx' ? '{"3.sql": "…", "3.params": […]} for the third one, for example' : '{"sql": "…", "params": […]}'}.` : ''}`);
     steps.push([f.at ?? -1, f.set(v)]);
   }
   for (const [, set] of steps.sort((a, b) => b[0] - a[0])) set(now);

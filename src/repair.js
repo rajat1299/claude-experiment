@@ -124,6 +124,7 @@ function telling(seen) {
 
 /** A guess for sorting only: does this decision mention, or touch, anything that is different now? */
 function related(brief, changes, drift) {
+  if (brief.kept?.error || brief.kept?.rows.length) return true;
   if (brief.seen.some((s) => s.id === brief.decision.action && 'sawBefore' in s) || changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
   // Of a long answer only the first rows are kept. What is different further on cannot be compared, so it counts.
   if (brief.seen.some((s) => 'sawBefore' in s && [s.saw, s.sawBefore].some((r) => Array.isArray(r) && r.at(-1)?.['…']))) return true;
@@ -280,23 +281,33 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     }
   };
 
-  const execute = (a, old, job, input) => run(a, old, job, async (rec) => {
+  const execute = (a, old, job, input, dry = false) => run(a, old, job, async (rec) => {
     const fn = handlers[a.name];
     rec.memo = memoOf(old.ops);
     rec.memory = memory;
     try {
       const result = load(dump((await fn(rec.ctx, input)) ?? null));
-      return { keep: true, state: 'ok', result, error: null, changes: rec.changes, effects: rec.effects, pins: rec.pins };
+      return { keep: !dry, state: 'ok', result, error: null, changes: rec.changes, effects: rec.effects, pins: rec.pins };
     } catch (e) { return { keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec) }; }
   });
 
   /** No code to run: repeat the same statements on the new facts, and flag it. */
-  const repeat = (a, old, job) => run(a, old, job, async (rec) => {
+  const repeat = (a, old, job, input, dry = false) => run(a, old, job, async (rec) => {
     await rec.recheck(old.ops, { compare: false });
     const failed = rec.ops.find((o) => o.e && !old.ops.some((p) => p.sql === o.sql && p.e));
     if (failed) return { keep: false, state: 'failed', result: null, error: failed.e, changes: [], effects: old.effects, pins: clockOf(rec) };
-    return { keep: true, state: old.error ? 'failed' : 'ok', result: old.result, error: old.error, changes: rec.changes, effects: old.effects, pins: rec.pins };
+    return { keep: !dry, state: old.error ? 'failed' : 'ok', result: old.result, error: old.error, changes: rec.changes, effects: old.effects, pins: rec.pins };
   });
+
+  /** What it did when it was decided. An earlier repair may have repeated it since, while its question stayed open. */
+  const did = (old) => (old.held?.did ? fit(old.held.did) : old.changes);
+  /** What an action does to rows now that it did not do when it was decided, as rows that people can read. */
+  const instead = (old, now) => {
+    if (now.state === 'failed') return { error: now.error };
+    const by = (cs) => new Map(cs.map(([t, k, , x]) => [t + ' ' + k, [t, x]])), then = by(did(old)), here = by(now.changes), out = [];
+    for (const at of new Set([...then.keys(), ...here.keys()])) if (!same(then.get(at)?.[1], here.get(at)?.[1])) { const [t] = here.get(at) ?? then.get(at), names = (r) => (r ? world.named(t, r) : null); out.push({ at, then: then.has(at) ? names(then.get(at)[1]) : undefined, now: here.has(at) ? names(here.get(at)[1]) : undefined }); }
+    return { rows: out.slice(0, 30), more: Math.max(0, out.length - 30) };
+  };
 
   /** A change made outside Retcon has no reasons on record, only values. Keep the columns that person set; leave the others as the new history has them. */
   const merge = async (a, old, fixed) => {
@@ -419,6 +430,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
         const kept = load(await rc.meta('kept:' + a.id) ?? 'null');
         if (kept && same(kept.input, input) && differing(brief).every((x) => kept.knew.includes(x))) { brief = because = null; asked = true; return; }
         if (!rethink) { verdict = { verdict: 'hold' }; return; }
+        if (step && a.name !== '@effect') brief.kept = instead(old, await (handlers[a.name] ? execute : repeat)(a, old, job, input, true));
         const key = 'rethink' + dump(brief);
         const ask = { id: a.id, key, fn: () => rethink(brief) };
         if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });
@@ -479,7 +491,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
           if (handlers[a.name]) { now = await execute(a, old, job, input); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(a.name, handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
           else if (job?.type === 'insert' || job?.type === 'amend') throw new Error(`No handler named "${a.name}", so this action cannot be run.`);
           else { now = await repeat(a, old, job); outcome = 'held'; count.held++; reason = 'No code is registered for this action, so it was repeated as it was.'; }
-          if (verdict?.verdict === 'hold') { outcome = 'held'; count.held++; reason = 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
+          if (verdict?.verdict === 'hold') { if (step && a.name !== '@effect') brief.kept = instead(old, now); outcome = 'held'; count.held++; reason = 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
         }
       }
     }
@@ -511,7 +523,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
 
     const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.saved ?? now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], k === 'pins' ? old.had ?? old.pins : old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held' || !!job?.held || (asked && !!old.held) || (a.name === '@outside' && !!old.held);
-    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: a.name === '@outside' && outcome !== 'held' ? null : outcome === 'held' ? sorted(stillOpen(old.held, { reason, brief, because }), old.changes) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
+    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: a.name === '@outside' && outcome !== 'held' ? null : outcome === 'held' ? sorted(stillOpen(old.held, { reason, brief, because, did: did(old) }), [...old.changes, ...now.changes]) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
     const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, fails: a.state === 'ok' && now.state === 'failed', broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
       rows: { before: old.changes.length, after: now.changes.length }, effects: { before: wasEffects, after: now.effects } };
     entries.push(entry);

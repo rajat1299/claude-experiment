@@ -46,20 +46,28 @@ const table = (r) => (r?.v ? r.v.map((v) => Object.fromEntries(r.c.map((c, i) =>
 
 const row = (r) => clip(Object.entries(r).filter(([, v]) => v != null).map(([k, v]) => `${k}: ${typeof v === 'object' ? json(v) : v}`).join(', '), 240);
 
-/** Only what is different between two answers. Rows are matched by their first column, or by position when that repeats. */
+/** Only what is different between two answers. Rows are matched by their first column, or by what they say when that repeats. */
 export function contrast(before, after, max = 4) {
-  const a = table(before), b = table(after);
+  let a = table(before), b = table(after);
   if (!a || !b) return [`it saw ${seen(before)}`, `it would have seen ${seen(after)}`];
   // Only the first rows of a long answer are kept, and how the rest adds up.
   const rest = (t) => t.at(-1)?.['…'];
   if (rest(a) || rest(b)) { const d = contrast({ rows: a.filter((r) => !r['…']) }, { rows: b.filter((r) => !r['…']) }, max); return /^the same rows/.test(d[0]) ? [`one of the rows after the first ${Math.min(a.length, b.length) - 1} is different, or in another place`] : d; }
   const first = (r) => json(Object.values(r)[0]), unique = (t) => new Set(t.map(first)).size === t.length;
   const keyed = unique(a) && unique(b) && a.length + b.length > 2, id = (r, i) => (keyed ? first(r) : i);
+  if (!keyed) { // what is in both answers is no news, wherever it stands
+    const left = (x, y) => { const n = new Map(); for (const r of y) n.set(json(r), (n.get(json(r)) ?? 0) + 1); return x.filter((r) => { const k = json(r), c = n.get(k) ?? 0; n.set(k, c - 1); return c < 1; }); };
+    [a, b] = [left(a, b), left(b, a)];
+    // One row less or more, and nothing says which of the others belong together.
+    if (a.length !== b.length) { const all = [...a.map((r) => `no longer there: ${row(r)}`), ...b.map((r) => `now also there: ${row(r)}`)]; return all.length > max ? [...all.slice(0, max), `and ${all.length - max} more differences`] : all; }
+  }
   const was = new Map(a.map((r, i) => [id(r, i), r])), now = new Map(b.map((r, i) => [id(r, i), r])), out = [];
+  // A number says little without the name that goes with it.
+  const called = (r) => { const c = keyed && Object.keys(r).slice(1).find((x) => /^(name|title|label)$/i.test(x) && typeof r[x] === 'string'); return c ? ` (${clip(r[c], 30)})` : ''; };
   for (const [k, r] of was) {
     const n = now.get(k);
     if (!n) out.push(`no longer there: ${row(r)}`);
-    else for (const c of Object.keys(r)) if (json(r[c]) !== json(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}, ` : ''}${c}: ${values(r[c] ?? 'empty')} → ${values(n[c] ?? 'empty')}`);
+    else for (const c of Object.keys(r)) if (json(r[c]) !== json(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}${called(r)}, ` : ''}${c}: ${values(r[c] ?? 'empty')} → ${values(n[c] ?? 'empty')}`);
   }
   for (const [k, r] of now) if (!was.has(k)) out.push(`now also there: ${row(r)}`);
   if (!out.length) out.push('the same rows in another order');
@@ -67,12 +75,12 @@ export function contrast(before, after, max = 4) {
 }
 
 /** A repair, as a short report. */
-export function report(plan, { rows = 20 } = {}) {
+export function report(plan, { rows = 20, done = false } = {}) {
   const s = plan.summary, out = [];
   const same = s.untouched + (s.stands ?? 0) + (s.adjusted ?? 0);
   out.push(`${s.actions} actions from that point on. ${same} not affected.`);
   for (const e of plan.broken) out.push('', `The new version of #${e.id} fails: ${e.error}`);
-  for (const [k, w] of [['removed', 'taken out'], ['inserted', 'added'], ['changed', 'would have gone differently'], ['dropped', 'would not have been done'], ['held', 'need a decision']]) if (s[k]) out.push(`  ${s[k]} ${w}`);
+  for (const [k, w] of [['removed', 'taken out'], ['inserted', 'added'], ['changed', done ? 'went differently' : 'would have gone differently'], ['dropped', done ? 'no longer done' : 'would not have been done'], ['held', 'need a decision']]) if (s[k]) out.push(`  ${s[k]} ${w}`);
   const moved = plan.entries.filter((e) => ['changed', 'dropped', 'held', 'inserted'].includes(e.outcome));
   // The ones that look connected to the change come first.
   moved.sort((a, b) => (a.related === false) - (b.related === false));
@@ -90,7 +98,7 @@ export function report(plan, { rows = 20 } = {}) {
   }
   if (moved.length > rows) out.push(`  and ${moved.length - rows} more (--limit shows more)`);
   const d = plan.rows;
-  out.push('', d.length ? `Rows that end up different today (${d.length})` : 'No row ends up different today.');
+  out.push('', d.length ? `Rows that ${done ? 'are different now' : 'end up different today'} (${d.length})` : `No row ${done ? 'is different now' : 'ends up different today'}.`);
   for (const r of d.slice(0, rows)) out.push(`  ${r.table} ${r.key}: ${!r.before ? 'appears ' + values(r.after) : !r.after ? 'goes away' : r.columns.map((c) => `${c} ${values(r.before[c] ?? 'empty')} → ${values(r.after[c] ?? 'empty')}`).join(', ')}`);
   if (d.length > rows) out.push(`  and ${d.length - rows} more (--limit shows more)`);
   const o = plan.outside.filter((x) => x.type !== 'cancel' && x.type !== 'waiting'), soon = plan.outside.length - o.length;
@@ -124,23 +132,37 @@ export function status(s) {
   return (todo.length ? `Still to do: ${todo.join(', ')}.` : 'Nothing left to put right.') + (s.waiting ? ` ${n(s.waiting, 'message is', 'messages are')} waiting to be sent.` : '');
 }
 
+/** What a decision does to rows now, where that is not what it did when it was made. */
+export const kept = (b, max = 12) => {
+  const { rows, error, more = 0 } = b?.kept ?? {};
+  if (error) return [`it fails now: ${error}`];
+  const out = (rows ?? []).map(({ at, then, now }) => (now === undefined ? `${at}: it no longer writes this row` : now === null ? `${at}: goes away` : then ? `${at}: ${Object.keys(now).filter((c) => json(then[c]) !== json(now[c])).map((c) => `${c} ${values(then[c] ?? 'empty')} → ${values(now[c] ?? 'empty')}`).join(', ')}` : `${at}: also writes ${row(now)}`));
+  return out.length + more > max ? [...out.slice(0, max), `and ${out.length + more - max} more rows`] : out;
+};
+
 /** What is different for an open question, in a few lines. */
 export function news(h, max = 5) {
+  return [...changed(h, max), ...kept(h.brief, 3).map((l) => 'if it stands, ' + l)];
+}
+function changed(h, max) {
   if (h.brief?.seen.some((s) => s.id === h.id) && !h.brief.seen.some((s) => s.id === h.id && 'sawBefore' in s)) return ['its own reads are the same as before; only something earlier in the conversation is different'];
   if (!h.brief) return h.because ? contrast(h.because.before, h.because.after, max) : [h.reason];
   return h.brief.seen.flatMap((s) => (s.outcome ? [`${clip(sentence({ name: s.did.sql || s.did.steps ? '@do' : '@effect', input: s.did }))}: ${s.outcome[0].toLowerCase()}${s.outcome.slice(1)}`] : s.back ? [`${clip(spoken(s.did))}: this had been taken out, and is back`] : 'sawBefore' in s ? contrast(s.sawBefore, s.saw, max) : []));
 }
 
 /** What to ask an agent whose view of the world has changed. Works as a prompt for any model. */
-export function question(h) {
+export function question(h, command) {
   const b = h.brief;
   if (!b) return `Action ${h.id} was repeated as it was, but what it relied on has changed.\n${h.reason ?? ''}\n${contrast(h.because?.before, h.because?.after, 12).join('\n')}`;
   const mine = (s) => s.id === b.decision.action && s.part != null, own = b.seen.findIndex(mine);
-  const steps = b.seen.map((s, i) => `${own > 0 && i === 0 ? 'Earlier in the same conversation:\n' : ''}${i === own ? 'Right before this decision, in the same transaction:\n' : ''}${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${json(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer now: ${json(s.saw ?? null)}${s.back ? '\n   this step had been taken out of history when you last decided, and is back' : ''}${'sawBefore' in s ? `\n   what is different from what you saw then: ${contrast(s.sawBefore, s.saw, 12).join('; ')}` : ''}`}`);
-  const d = b.decision;
-  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the corrected answers:', ...steps, '',
-    `At this point you decided to: ${d.step === 'effect' ? `send this ${d.input.kind}: ${json(d.input.payload)}` : spoken(d.input)}`, '',
+  const steps = b.seen.map((s, i) => `${own > 0 && i === 0 ? 'Earlier in the same conversation:\n' : ''}${i === own ? 'Right before this decision, in the same transaction:\n' : ''}${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${json(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer: ${json(s.saw ?? null)}${s.back ? '\n   this step had been taken out of history when you last decided, and is back' : ''}${'sawBefore' in s ? `\n   what is different from what you saw then:${contrast(s.sawBefore, s.saw, 12).map((l) => '\n     ' + l).join('')}` : ''}`}`);
+  const d = b.decision, sql = d.step !== 'effect', effect = kept(b);
+  // In a transaction every statement goes by its number, and what it only looked at is already in the list above.
+  const did = d.input?.steps ? d.input.steps.flatMap((s, i) => (s.sql && !/^\s*(select|set|show|table|values)\b/i.test(s.sql) ? [`\n  statement ${i + 1}: ${spoken(s).trim()}`] : [])).join('') : ' ' + spoken(d.input).trim();
+  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the answers as they should have been at that moment:', ...steps, '',
+    `At this point you decided to${sql ? ' do this:' + did : ` send this ${d.input.kind}: ${json(d.input.payload)}`}`, '',
+    ...(sql && b.kept ? [effect.length ? `As it stands, it does this now, which is not what it did then:${effect.map((l) => '\n  ' + l).join('')}` : 'As it stands, it has the same effect as it had then.', ''] : []),
     'Knowing what you know now, would you still do exactly that?',
-    'Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…same shape as the original, or only the values that change…},"reason":"…"}.',
-    `The original input was: ${json(d.input)}`].join('\n');
+    ...(command ? [`Answer with one of these. With --preview, drop and a new input only show what would happen.`, `  ${command} keep`, `  ${command} drop`, `  ${command} '{…}' --reason "…"`] : ['Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…},"reason":"…"}.']),
+    !sql ? `In the braces, give only what changes. The original was: ${json(d.input)}` : `In the braces, give only what changes: a value by its column's name, like {"grams":40}, or by what it says now, like {"merlin":"kestrel"}, or ${d.input?.steps ? 'a whole statement by its number, like {"2.sql":"UPDATE …"}' : 'a whole new statement, {"sql":"UPDATE …"}'}.`].join('\n');
 }

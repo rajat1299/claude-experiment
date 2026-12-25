@@ -1,0 +1,16 @@
+CREATE TABLE child(id serial PRIMARY KEY, name text NOT NULL UNIQUE, class text NOT NULL, parent text);
+CREATE TABLE allergy(child_id int REFERENCES child(id), allergen text NOT NULL, how_bad text, PRIMARY KEY(child_id, allergen));
+CREATE TABLE dish(id serial PRIMARY KEY, name text NOT NULL UNIQUE, vegetarian boolean NOT NULL);
+CREATE TABLE ingredient(dish_id int REFERENCES dish(id), name text, grams_per_child int NOT NULL, PRIMARY KEY(dish_id, name));
+CREATE TABLE contains(ingredient text, allergen text, PRIMARY KEY(ingredient, allergen));
+CREATE TABLE menu(day date PRIMARY KEY, dish_id int NOT NULL REFERENCES dish(id));
+CREATE TABLE swap(day date REFERENCES menu(day), child_id int REFERENCES child(id), dish_id int NOT NULL REFERENCES dish(id), why text, PRIMARY KEY(day, child_id));
+CREATE TABLE stock(ingredient text PRIMARY KEY, grams int NOT NULL);
+CREATE TABLE shopping(ingredient text PRIMARY KEY, grams int NOT NULL, why text);
+CREATE TABLE letter(id serial PRIMARY KEY, child_id int REFERENCES child(id), body text NOT NULL);
+CREATE TABLE helper(day date PRIMARY KEY, name text NOT NULL, job text);
+INSERT INTO child(name,class,parent) VALUES('Ada','Owls','Mina'),('Ben','Owls','Tom'),('Chidi','Owls','Ngozi'),('Dora','Foxes','Elif'),('Emil','Foxes','Jonas'),('Farah','Foxes','Samir'),('Gus','Hares','Priya'),('Hana','Hares','Kenji'),('Ivo','Hares','Marta');
+INSERT INTO dish(name,vegetarian) VALUES('Lentil soup with bread',true),('Fish pie',false),('Falafel wrap',true),('Tofu fried rice',true),('Pasta with tomato',true),('Chicken and potatoes',false),('Bean chilli with rice',true),('Hummus plate with carrots',true);
+INSERT INTO ingredient VALUES(1,'lentils',80),(1,'bread',60),(2,'cod',100),(2,'potatoes',150),(2,'milk',50),(3,'chickpeas',90),(3,'flatbread',70),(3,'tahini',20),(4,'tofu',90),(4,'rice',80),(4,'soy sauce',10),(4,'peas',40),(5,'pasta',90),(5,'tomatoes',120),(6,'chicken',110),(6,'potatoes',180),(7,'beans',100),(7,'rice',70),(7,'tomatoes',80),(8,'chickpeas',80),(8,'tahini',25),(8,'carrots',100);
+INSERT INTO contains VALUES('bread','wheat'),('cod','fish'),('milk','milk'),('flatbread','wheat'),('tahini','sesame'),('tofu','soy'),('soy sauce','soy'),('soy sauce','wheat'),('pasta','wheat');
+INSERT INTO stock VALUES('lentils',2000),('rice',900),('potatoes',500),('chickpeas',300),('tomatoes',200),('pasta',1000),('beans',0),('peas',500);

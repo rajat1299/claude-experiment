@@ -351,11 +351,12 @@ export class Retcon {
     return corrected(now.name === '@outside' ? { ...(await this.action(id, 0)), input: now.input } : now, say, columnsOf(this.world));
   }
 
-  /** Answer a held decision: `{ verdict: 'keep' }`, `{ verdict: 'drop' }` or `{ verdict: 'replace', input }`. */
-  async decide(id, { verdict, input, reason = null, by = null } = {}) {
+  /** Answer a held decision: `{ verdict: 'keep' }`, `{ verdict: 'drop' }` or `{ verdict: 'replace', input }`. With `preview` it only resolves to the plan. */
+  async decide(id, { verdict, input, reason = null, by = null, preview = false } = {}) {
     const open = (await this.waiting()).find((h) => h.id === Number(id));
     if (!open) throw new Error(`Action ${id} is not waiting for a decision.`);
     if (verdict === 'keep') {
+      if (preview) return null;
       await this.db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]);
       await this.meta('kept:' + Number(id), dump({ input: (await this.action(id)).input, knew: differing(open.brief) }));
       return null;
@@ -369,6 +370,7 @@ export class Retcon {
     }
     for (let tries = 0; ; tries++) {
       const plan = await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } });
+      if (preview) return { plan };
       // Several agents may be answering at once.
       try { return Object.assign(await plan.apply({ by, reason }), { plan }); } catch (e) { await plan.discard(); if (!e.stale || tries > 20) throw e; }
     }

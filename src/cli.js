@@ -33,13 +33,15 @@ Change the past (these only show what would happen; add --apply to make it real)
   retcon amend app.db 42 '{"sql": "UPDATE …"}'    put another statement in its place
   retcon distrust app.db --actor "Pricing agent" [--since 42]
   retcon repairs app.db                  repairs made so far
-  retcon back app.db 3                   undo repair 3 and any repairs after it
+  retcon back app.db 3 --apply           undo repair 3 and any repairs after it
 
 Afterwards
   retcon questions app.db [42] [--actor A]        decisions to make again; with a number, everything about one
   retcon decide app.db 42 [43 …] keep             it still stands
-  retcon decide app.db 42 drop                    it should not have been done. Answers count at once; back undoes them
-  retcon decide app.db 42 '{"price": 389}'        do it with this value, or '{"sql": "…"}' for something else
+  retcon decide app.db 42 drop                    it should not have been done. Answers count at once; back undoes them,
+                                         and --preview only shows what would happen
+  retcon decide app.db 42 '{"price": 389}'        do it with this value, or '{"sql": "…"}' for something else.
+                                         '{"2.sql": "…"}' replaces the second statement of several, and - reads it from stdin
                                          (what was done by code needs --code to be done differently)
   retcon decide app.db unrelated keep             keep every decision that mentions nothing that changed
   retcon letters app.db [--with "command"]   messages that went out and no longer match what should have been said;
@@ -71,7 +73,7 @@ Options
 
 const OPTIONS = { allowPositionals: true, options: {
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
-  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
+  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
 const { values: o, positionals: [cmd, given, ...rest] } = parsed;
@@ -82,7 +84,7 @@ const file = where !== given ? given : given?.replace(/^(postgres(?:ql)?:\/\/[^:
 
 const print = (v, text) => console.log(o.json ? json(v, 2) : text);
 const id = (s) => { const n = Number(s); if (!Number.isInteger(n) || n < 1) throw new Error(`"${s ?? ''}" is not an action number.`); return n; };
-const fromJson = (s, what) => { try { return JSON.parse(s); } catch { throw new Error(`${what} must be valid JSON.`); } };
+const fromJson = (s, what) => { try { return JSON.parse(s === '-' ? readFileSync(0, 'utf8') : s); } catch { throw new Error(`${what} must be valid JSON.`); } };
 const stamp = (ts) => new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
 
 const date = (s) => { const t = Date.parse(s); if (Number.isNaN(t)) throw new Error(`"${s}" is not a date. Write it like 2026-12-24 or 2026-12-24T18:30.`); return t; };
@@ -111,8 +113,8 @@ async function change(rc, what) {
   const lost = plan.entries.some((e) => /^No code is registered/.test(e.reason ?? '')) ? '\nSome of these actions were done by code. Add --code with the file that exports it, and they run again instead of waiting for you.' : '';
   if (o.apply) {
     if (broken.length) { await plan.discard(); throw new Error(`Nothing was changed, because the new version of action ${broken[0].id} fails: ${broken[0].error}`); }
-    const text = report(plan, { rows: LIMIT }), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
-    print({ applied: done, rows, outside, status: s }, `${text}\n${rest}${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev}\n${status(s)}${hints(s)}`);
+    const text = report(plan, { rows: LIMIT, done: true }), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
+    print({ applied: done, rows, outside, status: s }, `${text}\n${rest}${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev} --apply\n${status(s)}${hints(s)}`);
   } else {
     print({ summary, rows, outside, entries: plan.entries }, `${report(plan, { rows: LIMIT })}\n${rest}${lost}\nNothing has been changed. Add --apply to make it real.`);
     await plan.discard();
@@ -199,7 +201,7 @@ const commands = {
   async settle(rc) { if (!rest[0]) throw new Error(`Which one? retcon letters ${file} shows an id at the end of each line.`); if (!(await rc.amends()).some((e) => e.id === rest[0])) throw new Error(`Nothing open has the id ${rest[0]}.`); await rc.settle(rest[0], o.note); print({ settled: rest[0] }, 'Marked as dealt with.'); },
   async questions(rc) {
     const h = (await rc.held()).filter((x) => (!o.actor || x.actor?.toLowerCase() === o.actor.toLowerCase()) && (!rest[0] || x.id === id(rest[0])));
-    if (rest[0] || !h.length) return print(h, h.map(question).join('') || (rest[0] ? `Action ${rest[0]} is not waiting for a decision.` : 'No decisions are waiting.'));
+    if (rest[0] || !h.length) return print(h, h.map((x) => question(x, `retcon decide ${file} ${x.id}`)).join('') || (rest[0] ? `Action ${rest[0]} is not waiting for a decision.` : 'No decisions are waiting.'));
     const done = new Map();
     for (const x of h) done.set(x.id, await rc.action(x.id));
     const show = (x) => `#${x.id}  ${x.actor}: ${sentence(done.get(x.id))}`, far = h.filter((x) => x.brief?.related === false), near = h.filter((x) => !far.includes(x));
@@ -218,6 +220,12 @@ const commands = {
     // Nothing is decided unless all of them can be.
     const odd = ids.filter((n) => !before.some((h) => h.id === n));
     if (odd.length) throw new Error(`Nothing was decided, because ${odd.map((n) => '#' + n).join(', ')} ${odd.length === 1 ? 'is' : 'are'} not waiting for a decision.`);
+    if (o.preview) {
+      if (verdict.verdict === 'keep' || ids.length > 1) throw new Error('Keeping changes nothing, so there is nothing to preview. Otherwise, preview one at a time.');
+      const { plan } = await rc.decide(ids[0], { ...verdict, preview: true });
+      print({ rows: plan.rows, summary: plan.summary }, `${report(plan, { rows: LIMIT })}\n\nNothing has been changed. Leave out --preview to answer.`);
+      return plan.discard();
+    }
     const notes = [], done = [], gone = [], texts = [], revs = [];
     for (const n of ids) {
       // The answer to an earlier one can settle a later one.
@@ -226,17 +234,22 @@ const commands = {
       done.push(n);
       const now = await rc.action(n);
       notes.push(...(now.state === 'failed' ? [`Note: #${n} does not go through any more: ${now.error}`] : []), ...forgotten(rc, was.name, was.input, now.input).map((x) => x.trim()));
-      if (r) { texts.push(report(r.plan, { rows: LIMIT })); revs.push(r.rev); }
+      if (r) { texts.push(report(r.plan, { rows: LIMIT, done: true })); revs.push(r.rev); }
     }
     const s = await rc.status(), more = (await rc.held()).filter((h) => !before.some((b) => b.id === h.id)).length;
-    print({ decided: done, settledByOthers: gone, repairs: revs, status: s }, [...texts, `Decided ${done.length > 8 ? done.length : done.map((n) => '#' + n).join(', ')}.${gone.length ? ` ${gone.map((n) => '#' + n).join(', ')} no longer needed an answer after that.` : ''}${more ? ` That puts ${more} more decision(s) in question.` : ''}${revs.length ? ` To undo it: retcon back ${file} ${revs[0]}` : ''}`, ...notes, status(s) + hints(s)].join('\n'));
+    print({ decided: done, settledByOthers: gone, repairs: revs, status: s }, [...texts, `Decided ${done.length > 8 ? done.length : done.map((n) => '#' + n).join(', ')}.${gone.length ? ` ${gone.map((n) => '#' + n).join(', ')} no longer needed an answer after that.` : ''}${more ? ` That puts ${more} more decision(s) in question.` : ''}${revs.length ? ` To undo it: retcon back ${file} ${revs[0]} --apply` : ''}`, ...notes, status(s) + hints(s)].join('\n'));
   },
   async mcp(rc) { const { serve } = await import('./mcp.js'); await serve(rc, { actor: o.as ?? 'agent', task: o.task ?? null, allowRepair: !!o['allow-repair'] }); return true; },
   async studio(rc) { const { studio } = await import('./studio.js'); await studio(rc, { file, port: Number(o.port ?? 0) }); return true; },
 };
 
 try {
-  if (o.help || (!cmd && !o.version) || cmd === 'help') { console.log(HELP); process.exit(0); }
+  if (o.help || (!cmd && !o.version) || cmd === 'help') {
+    // Only what is said about one command: its lines, and those below that belong to them.
+    const about = cmd === 'help' ? given : cmd, lines = HELP.split('\n'), mine = lines.filter((l, i) => { while (/^ {30,}/.test(lines[i])) i--; return about && lines[i].startsWith(`  retcon ${about} `); });
+    console.log(mine.length ? `${mine.join('\n')}\n\nretcon --help shows everything.` : HELP);
+    process.exit(0);
+  }
   if (cmd === 'version' || o.version) { console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version); process.exit(0); }
   if (!/^(demo|serve)$/.test(cmd) && !Object.hasOwn(commands, cmd)) throw new Error(`"${cmd}" is not a command. Run retcon --help.`);
   if (!where) throw new Error(given ? `${given.slice(4)} is not set.` : 'Which database? Give a file name or a postgres:// address.');

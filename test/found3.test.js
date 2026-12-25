@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/index.js';
+import { contrast, question } from '../src/words.js';
 
 const make = (schema) => { let t = 1.7e12; return open(':memory:', { schema, clock: () => (t += 1000) }); };
 const repair = async (rc, change, opts) => (await rc.plan(change, opts)).apply();
@@ -81,4 +82,33 @@ test('an open question shows what is so now, not what was so when it was asked',
   assert.deepEqual((await rc.held())[0].brief.seen.map((x) => [x.saw, x.sawBefore]), [[[{ grams: 470 }], [{ grams: 450 }]]]);
   await repair(rc, { amend: { 1: await rc.correct(1, { grams: 450 }) } });
   assert.deepEqual(await rc.held(), [], 'back to what it saw, so there is nothing to ask');
+});
+
+test('a value without a name is corrected by what it says, and a question says what the decision does now', async () => {
+  const rc = await make("CREATE TABLE child(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO child VALUES(1,'Ben'),(2,'Farah'); CREATE TABLE allergy(child INT, to_what TEXT, PRIMARY KEY(child, to_what)) WITHOUT ROWID; CREATE TABLE dish(day TEXT PRIMARY KEY, name TEXT, has TEXT); INSERT INTO dish VALUES('Wed','soup','wheat'),('Thu','hummus','sesame'); CREATE TABLE swap(day TEXT, child INT, why TEXT, PRIMARY KEY(day, child)) WITHOUT ROWID; CREATE TABLE letter(id INTEGER PRIMARY KEY, child INT, says TEXT)");
+  const desk = await rc.session({ actor: 'Desk' }), menu = await rc.session({ actor: 'Menu' });
+  await desk.do("INSERT INTO allergy SELECT c.id, v.column2 FROM (VALUES('Ben','wheat'),('Farah','soy')) v JOIN child c ON c.name=v.column1");
+  await menu.look('SELECT c.id, c.name, a.to_what FROM allergy a JOIN child c ON c.id=a.child ORDER BY 1');
+  await menu.do("INSERT INTO swap SELECT d.day, a.child, 'cannot have wheat' FROM dish d JOIN allergy a ON a.to_what=d.has");
+  await menu.do("INSERT INTO letter(child, says) VALUES(1,'Ben gets rice on Wednesday')");
+  await assert.rejects(rc.correct(1, { fish: 'milk' }), /'wheat'.*'soy'/s);
+  await assert.rejects(rc.correct(3, { 'cannot have milk': 'x' }), /was not given/);
+  await repair(rc, { amend: { 1: await rc.correct(1, { soy: 'sesame' }) } });
+  const held = await rc.held();
+  assert.deepEqual(held.map((h) => [h.id, h.brief.related]), [[3, true], [4, false]]);
+  assert.deepEqual(held[0].brief.kept.rows, [{ at: 'swap ["Thu",2]', now: { day: 'Thu', child: 2, why: 'cannot have wheat' } }]);
+  assert.match(question(held[0]), /does this now, which is not what it did then:\n {2}swap \["Thu",2\]: also writes day: Thu, child: 2, why: cannot have wheat/);
+  assert.match(question(held[0]), /id 2 \(Farah\), to_what: soy → sesame/);
+  assert.match(question(held[1]), /the same effect as it had then/);
+  // Whoever is asked during the repair is told the same.
+  const asked = [];
+  await repair(rc, { back: 1 });
+  await repair(rc, { amend: { 1: await rc.correct(1, { soy: 'sesame' }) } }, { rethink: (b) => { asked.push(b.kept?.rows.map((r) => r.at)); return { verdict: 'keep' }; } });
+  assert.deepEqual(asked, [['swap ["Thu",2]'], []]);
+});
+
+test('two long answers are compared by what is in them, not by where it stands', () => {
+  const rows = (l) => l.map(([t, x]) => ({ t, x }));
+  assert.deepEqual(contrast(rows([['a', 1], ['a', 2], ['b', 1], ['b', 2]]), rows([['a', 1], ['a', 2], ['a', 3], ['b', 1], ['b', 2]])), ['now also there: t: a, x: 3']);
+  assert.deepEqual(contrast(rows([['a', 1], ['a', 2]]), rows([['a', 2], ['a', 1]])), ['the same rows in another order']);
 });
