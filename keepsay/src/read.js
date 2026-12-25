@@ -341,32 +341,40 @@ function flatten(img, map, w, h, k, x0 = 0, y0 = 0, warp = null) {
       r[y * W + x] = bilinear(img, (H[0] * cx + H[1] * cy + H[2]) / d + (1 - v) * C[0] + v * C[2] + (1 - u) * R[0] + u * R[2], (H[3] * cx + H[4] * cy + H[5]) / d + (1 - v) * C[1] + v * C[3] + (1 - u) * R[1] + u * R[3]);
     }
   } else {
-  const cols = Array.from({ length: W }, (_, x) => { const cx = (x + 0.5) / k - pad + PAD - MARGIN + x0; return { cx, ...map.col(cx) }; });
-  for (let y = 0; y < Hh; y++) {
-    const cy = (y + 0.5) / k - pad + PAD - MARGIN + y0, { v, l0, l1, r0, r1 } = map.row(cy);
-    for (let x = 0; x < W; x++) {
-      const { cx, u, t0, t1, b0, b1 } = cols[x], d = H[6] * cx + H[7] * cy + 1;
-      r[y * W + x] = bilinear(img, (H[0] * cx + H[1] * cy + H[2]) / d + (1 - v) * t0 + v * b0 + (1 - u) * l0 + u * r0, (H[3] * cx + H[4] * cy + H[5]) / d + (1 - v) * t1 + v * b1 + (1 - u) * l1 + u * r1);
+    const cols = Array.from({ length: W }, (_, x) => { const cx = (x + 0.5) / k - pad + PAD - MARGIN + x0; return { cx, ...map.col(cx) }; });
+    const cx = Float64Array.from(cols, (c) => c.cx), [U, T0, T1, B0, B1] = ['u', 't0', 't1', 'b0', 'b1'].map((n) => Float64Array.from(cols, (c) => c[n]));
+    const { data, width: iw, height: ih } = img;
+    for (let y = 0; y < Hh; y++) {
+      const cy = (y + 0.5) / k - pad + PAD - MARGIN + y0, { v, l0, l1, r0, r1 } = map.row(cy);
+      const hx = H[1] * cy + H[2], hy = H[4] * cy + H[5], hd = H[7] * cy + 1;
+      for (let x = 0, i = y * W; x < W; x++, i++) {
+        const c = cx[x], u = U[x], d = 1 / (H[6] * c + hd);
+        const px = (H[0] * c + hx) * d + (1 - v) * T0[x] + v * B0[x] + (1 - u) * l0 + u * r0, py = (H[3] * c + hy) * d + (1 - v) * T1[x] + v * B1[x] + (1 - u) * l1 + u * r1;
+        if (!(px >= 0 && py >= 0 && px < iw - 1 && py < ih - 1)) { r[i] = -1; continue; }
+        const ix = px | 0, iy = py | 0, fx = px - ix, fy = py - iy, j = iy * iw + ix;
+        r[i] = (data[j] * (1 - fx) + data[j + 1] * fx) * (1 - fy) + (data[j + iw] * (1 - fx) + data[j + iw + 1] * fx) * fy;
+      }
     }
   }
-  }
+  // only bother with the part the photo shows
+  let xa = W, xb = -1, ya = Hh, yb = -1;
+  for (let y = 0; y < Hh; y++) { let a = y * W, b = a + W - 1; while (a <= b && r[a] < 0) a++; if (a > b) continue; while (r[b] < 0) b--; xa = Math.min(xa, a - y * W); xb = Math.max(xb, b - y * W); ya = Math.min(ya, y); yb = y; }
   const P = new Float32Array(W * Hh), G = new Float32Array(W * Hh);
-  for (let y = 1; y < Hh - 1; y++) for (let x = 1; x < W - 1; x++) {
-    const i = y * W + x;
-    if (r[i] < 0 || r[i - W - 1] < 0 || r[i + W + 1] < 0 || r[i - W + 1] < 0 || r[i + W - 1] < 0) continue;
+  for (let y = Math.max(1, ya); y < Math.min(Hh - 1, yb); y++) for (let x = Math.max(1, xa), i = y * W + x; x < Math.min(W - 1, xb); x++, i++) {
     const a = r[i - W - 1], c = r[i - W + 1], f = r[i + W - 1], l = r[i + W + 1];
+    if (r[i] < 0 || a < 0 || l < 0 || c < 0 || f < 0) continue;
     const gx = c + 2 * r[i + 1] + l - a - 2 * r[i - 1] - f, gy = f + 2 * r[i + W] + l - a - 2 * r[i - W] - c;
     P[i] = gx * gy; G[i] = (gx * gx + gy * gy) / 2;
   }
   // a soft window about one cell wide
-  const win = [], R = Math.floor(k / 2);
-  let sw = 0;
-  for (let i = -R; i <= R; i++) { const v = Math.cos((i / (R + 0.8)) * Math.PI / 2) ** 2; win.push(v); sw += v; }
+  const R = Math.floor(k / 2), win = Float32Array.from({ length: 2 * R + 1 }, (_, i) => Math.cos(((i - R) / (R + 0.8)) * Math.PI / 2) ** 2);
+  const sw = win.reduce((p, c) => p + c, 0), t = new Float32Array(W * Hh);
+  for (let i = 0; i <= 2 * R; i++) win[i] /= sw;
   const smooth = (a) => {
-    const t = new Float32Array(W * Hh);
-    for (let y = 0; y < Hh; y++) for (let x = R; x < W - R; x++) { let s = 0; for (let i = -R; i <= R; i++) s += win[i + R] * a[y * W + x + i]; t[y * W + x] = s / sw; }
+    t.fill(0);
+    for (let y = ya; y <= yb; y++) for (let i = -R; i <= R; i++) { const q = win[i + R]; for (let p = y * W + Math.max(R, xa), e = y * W + Math.min(W - R, xb + 1); p < e; p++) t[p] += q * a[p + i]; }
     a.fill(0);
-    for (let y = R; y < Hh - R; y++) for (let x = 0; x < W; x++) { let s = 0; for (let i = -R; i <= R; i++) s += win[i + R] * t[(y + i) * W + x]; a[y * W + x] = s / sw; }
+    for (let y = Math.max(R, ya); y < Math.min(Hh - R, yb + 1); y++) for (let i = -R; i <= R; i++) { const q = win[i + R], o = i * W; for (let p = y * W + xa, e = y * W + xb + 1; p < e; p++) a[p] += q * t[p + o]; }
   };
   smooth(P); smooth(G);
   const sample = [];
@@ -650,16 +658,17 @@ function locate(img, tex) {
   for (const p of P.slice(0, 5)) { const s = place(img, p); if (s && (!seed || s.z > seed.z)) seed = s; if (seed?.z > 6.8) break; }
   if (!seed || seed.z < 5.6) return null;
   const { grid } = seed, { w, h } = grid, known = knownOf(grid.id), o = PAD - MARGIN;
+  const Q = 4; // coarse is enough for finding the way
   let H = seed.H, had = 0;
   for (let it = 0; it < 9; it++) {
-    const F = flatten(img, flatMap(H), w, h, 6), T = track(F, w, h, known);
+    const F = flatten(img, flatMap(H), w, h, Q), T = track(F, w, h, known);
     if (!T) return null;
     const pts = [];
     let far = 0;
     T.B.forEach((b, i) => {
       if (b.p < 0.3) return;
       const x = (i % T.nx) * STEP + STEP / 2 + 0.5 + o, y = Math.floor(i / T.nx) * STEP + STEP / 2 + 0.5 + o;
-      pts.push([x, y, ...apply(H, x + b.dx / 6, y + b.dy / 6), b.p]); far = Math.max(far, Math.abs(b.dx), Math.abs(b.dy));
+      pts.push([x, y, ...apply(H, x + b.dx / Q, y + b.dy / Q), b.p]); far = Math.max(far, Math.abs(b.dx), Math.abs(b.dy));
     });
     if (pts.length < 4) return null;
     const next = fitMap(pts, pts.length < 14);
@@ -682,14 +691,22 @@ function settle(img, { corners, grid, rot, map }) {
     const T = track(F, w, h, known);
     if (!T) break;
     const C = collect(F, T, w, h, known), d = decode(grid.id, C.llr);
+    const stuck = out && C.seen < out.C.seen + 0.02;
     if (!out || (d?.layers || 0) > (out.d?.layers || 0) || (!d?.layers && C.seen > out.C.seen)) out = { C, d, T };
     // every group came back, or this picture simply is not going to improve
-    if (d && d.layers && d.groups.every(Boolean)) break;
+    if ((d && d.layers && d.groups.every(Boolean)) || (stuck && C.seen < 0.45)) break;
     warp = toWarp(F, T, warp);
   }
   if (!out) return { ok: false, why: 'blurry', corners, cellPx, grid, seen: 0 };
   const { C, d, T } = out;
-  const info = { corners, cellPx, grid, rot, seen: C.seen, llr: C.llr, trust: C, bend: T };
+  // how dark each cell looks, to show the reader what has been seen so far
+  const shade = new Uint8Array(w * h), o = PAD - MARGIN;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) { const [u, v] = apply(map.H, x + o + (i + 0.5) / 3, y + o + (j + 0.5) / 3); s += Math.max(0, bilinear(img, u, v)); }
+    shade[y * w + x] = s / 9;
+  }
+  const info = { corners, cellPx, grid, rot, seen: C.seen, llr: C.llr, trust: C, bend: T, shade };
   if (!d || !d.layers) return { ok: false, why: C.seen < 0.45 ? 'too-damaged' : 'blurry', ...info, seconds: d?.seconds };
   return { ok: true, ...info, ...d };
 }

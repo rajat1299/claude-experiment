@@ -42,3 +42,11 @@ test('refuses a voice that cannot fit', () => {
   assert.throws(() => encode(5, voice(4000), ''));
   assert.ok(maxSeconds(0, 8) > maxSeconds(0, 16));
 });
+
+test('the written example still reads, and still writes the same strokes', async () => {
+  const { readFileSync } = await import('node:fs'), ex = JSON.parse(readFileSync(new URL('./example.json', import.meta.url)));
+  const cells = ex.rows.join('').split('').map((c) => (c === '/' ? 1 : 0));
+  assert.deepEqual([...encode(ex.grid, Uint16Array.from(ex.voice), ex.caption).cells], cells);
+  const d = decode(ex.grid, Float32Array.from(cells, (c) => (c ? -4 : 4)));
+  assert.equal(d.text, ex.caption); assert.deepEqual([...d.codes], ex.voice);
+});

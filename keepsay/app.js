@@ -1,6 +1,7 @@
 import { GRIDS, plan, maxSeconds, cellFrames } from './src/layout.js';
 import { PAD } from './src/engrave.js';
 import { makePDF } from './src/pdf.js';
+import { keepReader } from './src/keep.js';
 
 const $ = (id) => document.getElementById(id);
 const RATE = 24000, HOP = 1920;
@@ -74,7 +75,7 @@ function glower(canvas, get) {
 }
 
 // ---- pictures ----
-const greyOf = (im) => { const n = im.width * im.height, d = im.data, g = new Uint8ClampedArray(n); for (let i = 0; i < n; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2]; return { gray: new Uint8Array(g.buffer), width: im.width, height: im.height }; };
+const greyOf = (im) => { const n = im.width * im.height, d = im.data, g = new Uint8ClampedArray(n); for (let i = 0; i < n; i++) g[i] = d[i * 4 + 3] < 128 ? 205 : 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2]; return { gray: new Uint8Array(g.buffer), width: im.width, height: im.height }; };
 const grab = (c) => greyOf(c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height));
 // Each print keeps its full-size sheet out of sight; the page shows a copy drawn at a
 // whole or half number of screen dots per stroke, because anything else ripples or goes grey.
@@ -89,7 +90,7 @@ function redraw(c, resize = true) {
     box.style.width = c.width / devicePixelRatio + 'px';
   }
   if (!s.width || !s.height) return;
-  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(s, 0, 0, c.width, c.height);
+  const g = c.getContext('2d'); g.clearRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(s, 0, 0, c.width, c.height);
 }
 addEventListener('resize', () => { for (const c of sheets.keys()) redraw(c); });
 const show = (c, image, id) => { const s = sheetOf(c); c.dataset.cells = GRIDS[id].w + 2 * PAD; put(s, image); redraw(c); };
@@ -118,7 +119,7 @@ const sample = async (name) => {
   return { pic, codes: new Uint16Array(codes) };
 };
 const WHY = {
-  'no-frame': 'No Keepsay picture found in that photo. Get the whole print in, with its black border.',
+  'no-frame': 'No Keepsay picture found in that photo. Move closer so the strokes show, and hold still.',
   'no-strokes': 'There’s a picture, but its strokes can’t be made out. Move closer or hold steadier.',
   blurry: 'Found it, but it’s too blurry to read. Move closer, or tap the print to focus.',
   'too-damaged': 'Found it, but too much is missing or unclear to hear the voice. Try a sharper photo in even light.',
@@ -177,25 +178,27 @@ let ruin, clean, reading, stale = false, seed = 7, corner = 0;
   $('fresh').addEventListener('click', () => { if (clean) { show(view, clean, 1); damaged(); } });
   $('tear').addEventListener('click', () => {
     // rip along a ragged line and let the ground show through
-    const W = cv.width, H = cv.height, a = Math.PI / 4 + corner++ * 3 * Math.PI / 2 + (rnd() - 0.5) * 0.5, d = W * (0.42 + rnd() * 0.12), nx = Math.cos(a), ny = Math.sin(a), pts = [];
+    const W = cv.width, H = cv.height, a = Math.PI / 4 + corner++ * 5 * Math.PI / 4 + (rnd() - 0.5) * 0.5, d = W * (corner % 2 ? 0.42 : 0.33) + rnd() * 0.08 * W, nx = Math.cos(a), ny = Math.sin(a), pts = [];
     let j = 0;
     for (let t = -W; t <= W; t += 14) { j = j * 0.93 + (rnd() - 0.5) * 34; pts.push([W / 2 + nx * (d + j) - ny * t * 1.3, H / 2 + ny * (d + j) + nx * t * 1.3]); }
     const cut = (o) => { g.beginPath(); pts.forEach(([x, y], i) => g[i ? 'lineTo' : 'moveTo'](x + nx * o, y + ny * o)); g.lineTo(pts.at(-1)[0] + nx * 4 * W, pts.at(-1)[1] + ny * 4 * W); g.lineTo(pts[0][0] + nx * 4 * W, pts[0][1] + ny * 4 * W); g.closePath(); };
-    g.fillStyle = '#fffdf6'; cut(0); g.fill();
-    g.globalCompositeOperation = 'source-over'; g.fillStyle = '#ffd51e'; cut(16); g.fill();
+    g.save(); g.fillStyle = '#fffdf6'; g.globalCompositeOperation = 'source-atop'; cut(0); g.fill();
+    g.globalCompositeOperation = 'destination-out'; cut(16); g.fill(); g.restore();
     damaged();
   });
   $('spill').addEventListener('click', () => {
     const W = cv.width, x = W * (0.2 + rnd() * 0.6), y = cv.height * (0.2 + rnd() * 0.6), r = W * (0.2 + rnd() * 0.08), blob = (R, wob) => { g.beginPath(); const p = [rnd() * 6, rnd() * 6, rnd() * 6]; for (let i = 0; i <= 90; i++) { const a = i / 90 * Math.PI * 2, q = R * (1 + wob * (Math.sin(2 * a + p[0]) + 0.6 * Math.sin(3 * a + p[1]) + 0.35 * Math.sin(5 * a + p[2]))); g.lineTo(x + q * Math.cos(a), y + q * Math.sin(a)); } g.closePath(); };
+    const paper = document.createElement('canvas'); paper.width = W; paper.height = cv.height; paper.getContext('2d').drawImage(cv, 0, 0);
     g.save(); g.globalCompositeOperation = 'multiply';
-    blob(r, 0.09); g.fillStyle = 'rgba(92,52,20,.93)'; g.fill(); g.lineWidth = 16; g.strokeStyle = 'rgba(70,34,8,.75)'; g.stroke();
+    blob(r, 0.09); g.fillStyle = 'rgba(134,82,38,.82)'; g.fill(); g.lineWidth = 16; g.strokeStyle = 'rgba(70,34,8,.75)'; g.stroke();
     for (let i = 0; i < 9; i++) { const a = rnd() * 7, q = r * (1.15 + rnd() * 0.7); g.beginPath(); g.arc(x + q * Math.cos(a), y + q * Math.sin(a), 8 + rnd() * 34, 0, 7); g.fill(); }
+    g.globalCompositeOperation = 'destination-in'; g.drawImage(paper, 0, 0); // coffee stays on the paper
     g.restore(); damaged();
   });
   let pen = null;
   const at = (e) => { const r = view.getBoundingClientRect(); return [(e.clientX - r.left) * cv.width / r.width, (e.clientY - r.top) * cv.height / r.height]; };
   view.addEventListener('pointerdown', (e) => { if (!clean) return; view.setPointerCapture(e.pointerId); pen = at(e); });
-  view.addEventListener('pointermove', (e) => { if (!pen) return; const p = at(e); g.strokeStyle = '#1b2a8f'; g.lineWidth = 26; g.lineCap = 'round'; g.beginPath(); g.moveTo(...pen); g.lineTo(...p); g.stroke(); pen = p; redraw(view, false); });
+  view.addEventListener('pointermove', (e) => { if (!pen) return; const p = at(e); g.globalCompositeOperation = 'source-atop'; g.strokeStyle = '#1b2a8f'; g.lineWidth = 26; g.lineCap = 'round'; g.beginPath(); g.moveTo(...pen); g.lineTo(...p); g.stroke(); pen = p; redraw(view, false); });
   for (const t of ['pointerup', 'pointercancel']) view.addEventListener(t, () => { if (pen) { pen = null; damaged(); } });
   speaker($('ruinPlay'), say, async (note) => {
     const r = reading ? await reading : ruin;
@@ -301,7 +304,7 @@ let pic, voice, made;
 
   // ---- take it away ----
   const saver = window.claude ? window.claude.use('downloads') : Promise.resolve({ save: async ({ filename, data }) => { const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); } });
-  saver.then((s) => { if (!s) for (const b of ['savePdf', 'savePng']) $(b).hidden = true; });
+  saver.then((s) => { if (!s) for (const b of ['savePdf', 'savePng', 'keep']) $(b).hidden = true; });
   const save = (button, name, build) => $(button).addEventListener('click', async () => {
     const b = $(button), label = b.textContent; b.disabled = true; b.textContent = 'Preparing…';
     try { const data = await build(); await (await saver).save({ filename: name, data }); } catch (e) { console.error(e); $('madeSay').textContent = 'It wasn’t saved. Press the button again if you still want it.'; } finally { b.disabled = false; b.textContent = label; }
@@ -314,8 +317,12 @@ let pic, voice, made;
     const px = image.width / (GRIDS[made.job.id].w + 2 * PAD);
     return makePDF({ rgb, width: image.width, height: image.height, inchesW: image.width / px * cell, inchesH: image.height / px * cell, lines: [
       `This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice${made.job.text ? ': ' + made.job.text : ''}. The strokes that draw it lean left or right, and the leans are the recording.`,
-      'To hear it, photograph the whole picture and open the photo with a Keepsay reader. How it works is written in FORMAT.md in the Keepsay source.',
+      'To hear it, photograph the whole picture and open the photo with the Keepsay reader (keepsay-reader.html).',
       'Print at 100% size. Keep the black border when you trim it.'] });
+  });
+  $('keep').addEventListener('click', async () => {
+    const b = $('keep'), say = $('keepSay'); b.disabled = true;
+    try { const data = await keepReader(document.baseURI, (a, n) => { say.textContent = `Gathering ${Math.min(100, Math.round(a / n * 100))}%`; }); await (await saver).save({ filename: 'keepsay-reader.html', data }); say.textContent = 'Saved as keepsay-reader.html. Open it once to be sure.'; } catch (e) { console.error(e); say.textContent = 'It wasn’t saved. Press the button again if you still want it.'; } finally { b.disabled = false; }
   });
   $('show').addEventListener('click', () => {
     // one stroke must cover a whole number of screen dots or the screen itself blurs it
@@ -334,40 +341,59 @@ let found;
     const k = Math.min(1, 3600 / Math.max(w, h));
     cv.width = w * k; cv.height = h * k;
     cv.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, cv.width, cv.height);
-    const r = await ask('read', grab(cv));
-    return r;
+    return ask('read', { ...grab(cv), add: true });
   }
+  const pct = (v) => Math.round(v * 100) + '%';
   const report = (r) => {
     found = r.ok ? r : null; btn.hidden = !r.ok; cv.hidden = false; $('viewHint').hidden = true; outline(r, 1);
-    say.textContent = r.ok ? `${r.text ? `“${r.text}” ` : ''}${spoke(r)}${r.layers < 16 ? ' Some of the detail is gone.' : ''}` : WHY[r.why] || WHY['no-frame'];
+    assemble(r.part);
+    const whole = !r.part || r.part.photos < 2 ? '' : `${r.part.photos} photos together. `;
+    say.textContent = !r.part || (r.seen < 0.03 && !r.ok) ? WHY[r.why] || WHY['no-frame']
+      : !r.ok ? `${whole}That’s ${pct(r.part.share)} of the picture, not enough to hear it yet. Add a photo of another part.`
+      : `${r.text ? `“${r.text}” ` : ''}${whole}${r.part.all ? spoke(r) : `${r.seconds.toFixed(1)} seconds of voice.`}${r.part.all ? '' : ` ${pct(r.part.share)} of the picture seen so far. Another photo would bring back more detail.`}`;
   };
+  /** The picture as far as it has been seen, put together from every photo so far. */
+  const assemble = (p) => {
+    const c = $('sofar'); $('sofarBox').hidden = !p || (p.photos < 2 && p.all);
+    if (!p) return;
+    c.width = p.w; c.height = p.h;
+    const im = new ImageData(p.w, p.h);
+    p.shade.forEach((v, i) => { const o = i * 4, t = Math.max(0, Math.min(255, (v - 40) * 1.5)); im.data[o] = v ? t : 255; im.data[o + 1] = v ? t : 213; im.data[o + 2] = v ? t : 30; im.data[o + 3] = 255; });
+    c.getContext('2d').putImageData(im, 0, 0);
+  };
+  const forget = () => { ask('clear'); found = null; $('sofarBox').hidden = true; btn.hidden = true; };
+  $('over').addEventListener('click', () => { halt(); stop(); forget(); say.textContent = ''; cv.hidden = true; $('viewHint').hidden = false; });
   $('shot').addEventListener('change', async (e) => {
-    const f = e.target.files[0]; e.target.value = '';
-    if (!f) return;
-    halt(); stop(); say.textContent = 'Looking for strokes…'; btn.hidden = true;
-    try { const b = await createImageBitmap(f); report(await look(b, b.width, b.height)); } catch (err) { console.error(err); say.textContent = 'This browser can’t open that photo. Try a JPEG or PNG.'; }
+    const files = [...e.target.files]; e.target.value = '';
+    halt(); stop(); if (found?.part?.all) forget(); btn.hidden = true;
+    for (const [i, f] of files.entries()) {
+      say.textContent = files.length > 1 ? `Looking for strokes in photo ${i + 1} of ${files.length}…` : 'Looking for strokes…';
+      try { const b = await createImageBitmap(f); report(await look(b, b.width, b.height)); } catch (err) { console.error(err); say.textContent = 'This browser can’t open that photo. Try a JPEG or PNG.'; }
+    }
   });
   let cam;
   const halt = () => { cam?.getTracks().forEach((t) => t.stop()); cam = null; vid.hidden = true; $('cam').textContent = 'Use the camera'; };
   $('cam').addEventListener('click', async () => {
     if (cam) { halt(); say.textContent = ''; return; }
-    stop(); sound(); btn.hidden = true;
+    stop(); sound(); if (found?.part?.all) forget();
     try { cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 3840 }, height: { ideal: 2160 } } }); } catch { $('cam').hidden = true; say.textContent = 'The live camera isn’t available here. Take a photo and choose it instead.'; return; }
     vid.srcObject = cam; vid.hidden = false; cv.hidden = true; $('viewHint').hidden = true; $('cam').textContent = 'Stop the camera'; await vid.play();
-    say.textContent = 'Fill the frame with the print and hold still.';
+    say.textContent = 'Fill the frame with the print. If it’s big, move slowly across it.';
     while (cam) {
       const r = await look(vid, vid.videoWidth, vid.videoHeight);
       if (!cam) break;
-      if (r.ok) { halt(); report(r); btn.click(); break; }
-      say.textContent = r.why === 'no-frame' ? 'Fill the frame with the print and hold still.' : WHY[r.why];
-      await new Promise((ok) => setTimeout(ok, 120));
+      if (r.ok && r.part.all) { halt(); report(r); btn.click(); break; }
+      assemble(r.part);
+      if (r.ok) { found = r; btn.hidden = false; }
+      say.textContent = !r.part ? 'Fill the frame with the print. If it’s big, move slowly across it.' : `${pct(r.part.share)} of the picture seen. ${r.ok ? 'You can listen now, or keep moving to bring back more detail.' : 'Keep moving across it.'}`;
+      await new Promise((ok) => setTimeout(ok, 60));
     }
   });
   speaker(btn, say, async (note) => { const before = say.textContent; found.pcm ||= (await ask('speak', { codes: found.codes, layers: found.layers }, note)).pcm; say.textContent = before; return found.pcm; });
 
   // a ready-made bad photo, so there is something to try without a printer
   const ex = $('again'); ex.hidden = false;
-  ex.addEventListener('click', async () => { halt(); stop(); btn.hidden = true; say.textContent = 'Looking for strokes…'; try { const b = await createImageBitmap(await (await fetch('samples/photo.jpg')).blob()); report(await look(b, b.width, b.height)); } catch (e) { console.error(e); say.textContent = 'The example didn’t load. Try again.'; } });
+  ex.addEventListener('click', async () => { halt(); stop(); forget(); say.textContent = 'Looking for strokes…'; try { const b = await createImageBitmap(await (await fetch('samples/photo.jpg')).blob()); report(await look(b, b.width, b.height)); } catch (e) { console.error(e); say.textContent = 'The example didn’t load. Try again.'; } });
 }
 
 // ---- how it works ----

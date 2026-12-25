@@ -59,6 +59,7 @@ label{font-weight:600;font-size:15px;display:grid;gap:6px}label.tick{grid-templa
 #made{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);gap:clamp(24px,5vw,80px);margin-top:48px;align-items:center}
 #made .words{display:grid;gap:18px}
 [hidden]{display:none!important}
+figure{margin:0;display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px 16px;align-items:start}#sofar{width:120px;grid-row:span 2;image-rendering:auto}#over{justify-self:start}
 #view{position:relative;background:light-dark(#efeee9,#201f1d);min-height:300px;display:grid;place-items:center;overflow:hidden}
 #view canvas,#view video{max-height:72vh;width:auto;max-width:100%}
 .how{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(28px,4vw,64px) clamp(28px,5vw,80px);margin-top:36px}
@@ -143,9 +144,11 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
 <section class="band" id="read" style="padding-top:0"><div class="in two">
   <div class="words">
     <h2>Read one</h2>
-    <p>Take a photo of a print. Fill the frame with it, keep it sharp, and don’t worry about the angle, a bend in the paper or which way is up.</p>
-    <div class="row"><span class="btn">Photo of a print<input type="file" id="shot" accept="image/*" aria-label="Choose or take a photo of a print"></span><button id="cam">Use the camera</button></div>
+    <p>Take a photo of a print. Keep it sharp, and don’t worry about the angle, a bend in the paper or which way is up.</p>
+    <p>If it’s big, or in pieces, take several close-ups. They add up, in any order.</p>
+    <div class="row"><span class="btn">Photos of a print<input type="file" id="shot" accept="image/*" multiple aria-label="Choose or take photos of a print"></span><button id="cam">Use the camera</button></div>
     <div class="status" id="readSay" role="status"></div>
+    <figure id="sofarBox" hidden><canvas id="sofar" role="img" aria-label="The parts of the picture seen so far"></canvas><figcaption class="small">What’s been seen so far. Yellow is still missing.</figcaption><button id="over">Start over</button></figure>
     <div class="row"><button class="main" id="readPlay" hidden>Hear it</button><button id="again" hidden>Try an example photo</button></div>
   </div>
   <div class="print" id="view"><p class="small" id="viewHint">The photo appears here</p><canvas id="photo" hidden></canvas><video id="vid" playsinline muted hidden></video></div>
@@ -163,10 +166,12 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
     <div><h3>What it survives</h3><table id="hurt"></table><p class="small">Simulated photos, not real ones. Every photo that passed gave back the voice exactly, bit for bit.</p></div>
     <div><h3>What fits</h3><table id="fits"></table><p class="small">“All the detail” is what the examples above use. “Longest” still sounds like the person, more roughly.</p></div>
     <div><h3>What it can’t do</h3>
-      <p>It’s for a few sentences, not a conversation. Music and noisy rooms come out badly. A photo of a print that’s far away or out of focus won’t read. Small prints need a good printer.</p>
+      <p>It’s for a few sentences, not a conversation. Music and noisy rooms come out badly. A photo that’s far away or out of focus won’t read, so move closer and take several. Small prints need a good printer.</p>
       <p>Treat it as a keepsake. If a recording matters to you, keep the file and copies of the file too.</p></div>
     <div><h3>If this page disappears</h3>
-      <p>The way strokes become sound is written down in full, and the reader can be kept as a folder that works offline. The PDF says so on the sheet, in case someone finds the print without knowing what it is.</p>
+      <p>Save the reader. It’s a single file of about 100 MB with the voice model inside, and it opens in a browser with no internet. Put it wherever the family photos live.</p>
+      <div class="row"><button id="keep">Save the reader</button></div><div class="small" id="keepSay" role="status"></div>
+      <p>The way strokes become numbers is also written down in full. To check it, a second reader was built from that document alone, and it read a damaged picture without a single mistake.</p>
       <p>Paper pictures that hold sound go back decades, including Xerox’s DataGlyphs and Olympus’s ScanTalk. This one makes the picture and the sound the same ink.</p></div>
   </div>
 </div></section>

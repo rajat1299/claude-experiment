@@ -1,0 +1,42 @@
+# Keepsay
+
+A printed picture that holds a voice. The picture is drawn with thousands of tiny diagonal strokes. How thick a stroke is draws the photo; which way it leans is a bit of a recording. Photograph the print and it speaks. There's no link, no server and no file behind it.
+
+- A 4 × 6 inch print holds about 15 seconds in full detail, or about 32 seconds with a rougher sound.
+- Tears, stains and scribbles cost a little detail everywhere instead of a word somewhere. When too much is gone it says so. It never makes up a voice.
+- Close-ups and torn pieces add up, in any order.
+- Making and reading both happen in the browser. Nothing is uploaded.
+
+It's a keepsake, not a backup. Keep the original recording too.
+
+## Run it
+
+The page needs two things that aren't in the repository because they're big: the runtime (15 MB) and the voice model (140 MB).
+
+    npm pack onnxruntime-web@1.31.1       # copy dist/ort.wasm.min.mjs and dist/ort-wasm-simd-threaded.{mjs,wasm} into vendor/
+    python tools/slim_models.py encoder_model_fp16.onnx decoder_model_q4f16.onnx models
+    python tools/pack_models.py models
+    python -m http.server                 # then open /index.html
+
+The two ONNX files come from `onnx-community/kyutai-mimi-ONNX` on Hugging Face (revision 992dd4d5). `slim_models.py` keeps the first 16 of Mimi's 32 layers and prints checksums.
+
+    npm test
+
+## What's here
+
+| | |
+|---|---|
+| `FORMAT.md` | the written format, enough to build another reader from |
+| `src/code.js`, `src/layout.js` | error correction, and which stroke carries what |
+| `src/engrave.js`, `src/pdf.js` | drawing the picture, and a print-size PDF |
+| `src/lattice.js`, `src/read.js`, `src/pile.js` | finding strokes in a photo, reading them, adding photos together |
+| `src/voice.js`, `worker.js` | voice to numbers and back |
+| `index.html`, `app.js` | the page |
+| `reader.html`, `src/keep.js` | a small reader, and folding it into one file that works offline |
+| `tools/` | a deliberately bad camera, and the scripts that test the reader against it |
+
+## Credits
+
+Voice model: Mimi by Kyutai, CC BY 4.0. Runtime: ONNX Runtime Web, MIT. The pictures and recordings in `samples/` are credited at the bottom of the page.
+
+Ideas that came first: Xerox's DataGlyphs drew pictures with leaning strokes that carry data, and Olympus's ScanTalk put sound on paper in the 1990s. HeardForever and TinyVoice put voices in QR codes.
