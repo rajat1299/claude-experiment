@@ -23,6 +23,7 @@ Start
                                          explain what is in the database today. The log is what PostgreSQL writes with
                                          log_statement = 'all' (text, csv or json), or JSON, one object on each line:
                                          {"at": "2026-12-24T18:30", "actor": "Planner", "session": "p1", "sql": "…", "params": []}
+                                         and, if you have them, "task" (what the session was for) and "note" (why this)
                                          and for a message that was sent {…, "kind": "email", "payload": {…}}
                                          Several: --log a --log b. --database shop if a log is about more than one,
                                          --since if it begins before the backup was made
@@ -57,7 +58,8 @@ Afterwards
                                          (what was done by code needs --code to be done differently)
                                          --also '[{"kind": "email", "payload": {…}}]' adds something nobody did then
   retcon decide app.db unrelated keep             keep every decision that mentions nothing that changed
-  retcon letters app.db [--with "command"]   messages that went out and no longer match what should have been said;
+  retcon letters app.db [--with "command"]   messages that went out and no longer match what should have been said, and
+                                         those that never went out and should have;
                                          the command gets each as JSON, and those it succeeds for are settled
   retcon settle app.db <id> [--note …]   mark one as dealt with
   retcon happened app.db dose walk       rows of these tables say what was done in the world (a dose given). Where a repair
@@ -249,7 +251,7 @@ const commands = {
     for (const x of h) done.set(x.id, await rc.action(x.id));
     const show = (x) => `#${x.id}  ${x.actor}: ${sentence(done.get(x.id))}`, far = h.filter((x) => x.brief?.related === false), near = h.filter((x) => !far.includes(x));
     print(h, [...near.map((x) => [show(x), ...news(x).map((l) => '      ' + l)].join('\n')),
-      far.length && `\nThese came after the change but mention nothing that is different. To keep them all: retcon decide ${file} unrelated keep\n${far.map(show).join('\n')}`,
+      far.length && `\nThese came after the change but do not mention what is different. If they do not rest on it either, keep them all: retcon decide ${file} unrelated keep\n${far.map(show).join('\n')}`,
       far.length > 4 && `\nIs ${[...new Set(far.map((x) => x.actor))].join(' or ')} an ordinary program, where one transaction has nothing to do with the next? Say so with --programs ${[...new Set(far.map((x) => x.actor))].join(',')} and it is never asked about these again.`,
       `\nAnswer with: retcon decide ${file} ${near[0]?.id ?? far[0].id}${code} keep, or drop, or a new input. Everything about one: retcon questions ${file} ${near[0]?.id ?? far[0].id}`].filter(Boolean).join('\n'));
   },

@@ -36,10 +36,11 @@ test('a week at the shelter without Retcon, from Monday\'s backup and a log: cor
 test('what the log does not explain becomes one last step', async (t) => {
   const at = folder(t), make = async (name, ...more) => { const rc = await open(at(name), { schema: 'CREATE TABLE jar(name TEXT PRIMARY KEY, n INTEGER); CREATE TABLE note(text TEXT); INSERT INTO jar VALUES(\'a\',1),(\'b\',2)' }); for (const s of more) await rc.raw.exec(s); await rc.close(); };
   await make('old.db');
-  await make('now.db', "UPDATE jar SET n=5 WHERE name='a'", "DELETE FROM jar WHERE name='b'", "INSERT INTO jar VALUES('c',9)", "INSERT INTO note VALUES('hello')");
+  await make('now.db', "UPDATE jar SET n=5 WHERE name='a'", "DELETE FROM jar WHERE name='b'", "INSERT INTO jar VALUES('c',9)", "INSERT INTO note VALUES('hello')", 'CREATE TABLE audit(x)');
   const log = readLog(JSON.stringify([{ sql: "UPDATE jar SET n=4 WHERE name='a'", actor: 'Cook' }, { sql: 'BEGIN' }, { sql: 'DELETE FROM jar' }, { sql: 'ROLLBACK' }, { sql: 'VACUUM' }, { sql: 'INSERT INTO nowhere VALUES(1)' }, { sql: "INSERT INTO jar VALUES('a',1)", error: 'UNIQUE' }]));
   const r = await rebuild(at('new.db'), { from: at('old.db'), log, now: at('now.db') }), said = rebuilt(r, 'new.db', 'now.db');
   assert.match(said, /2 steps from the log[^]*1 went another way[^]*INSERT INTO nowhere[^]*VACUUM \(1\)[^]*4 rows[^]*jar a: n 4 → 5[^]*jar b: is gone today[^]*jar c: is there today/);
+  assert.match(said, /now.db also has audit, which/);
   const last = (await r.rc.history({ limit: 1 }))[0];
   assert.equal(last.actor, 'not in the log');
   assert.deepEqual(r.rc.raw.all('SELECT * FROM jar').rows, [['a', 5], ['c', 9]]);

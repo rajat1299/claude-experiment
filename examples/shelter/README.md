@@ -58,7 +58,7 @@ Every row is what it is in shelter.db today, so the log explains all of it.
 $ retcon amend new.db 1 '{"weight_kg": 42}' --ask ./people --apply
 ```
 
-After that `new.db` is, row by row, the week with the right weight, with the same 34 questions. This came out of watching the agents above do it by hand.
+After that `new.db` is, row by row, the week with the right weight, with the same 34 questions. This came out of watching the agents above do it by hand. We then gave a fifteenth agent the backup, the audit log and Retcon's help text. It had the right week in 71 seconds, at the first go, with 34 questions.
 
 ## What they all said by themselves
 

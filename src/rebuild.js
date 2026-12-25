@@ -10,8 +10,8 @@ import { join } from 'node:path';
 import { same } from './codec.js';
 import { open, openNode, openPg } from './index.js';
 import { SETTING } from './recorder.js';
-import { TOKEN, words } from './sql.js';
-import { near } from './words.js';
+import { TOKEN, insertParts, words } from './sql.js';
+import { moment, near } from './words.js';
 
 const isPg = (where) => /^postgres(ql)?:\/\//.test(where), q = (n) => `"${n.replaceAll('"', '""')}"`;
 
@@ -125,7 +125,7 @@ function* entries(log) {
       if (tx.steps.length === 1 && !tx.steps[0].verb) yield { ...tx, steps: null, ...tx.steps[0] }; else if (tx.steps.length) yield { ...tx, sql: null };
     } else if (!tx) yield { ...x, what: kind };
     else if (kind === 'mark') { const w = words(x.sql), t = w.filter((y) => y.t !== ';').at(-1).t; tx.steps.push({ verb: w[0].low === 'rollback' ? 'ROLLBACK TO' : w[0].low.toUpperCase(), name: t[0] === '"' ? t.slice(1, -1).replaceAll('""', '"') : t.toLowerCase() }); }
-    else if (kind === 'data' || /^\s*(re)?set\b/i.test(x.sql)) tx.steps.push({ sql: x.sql, params: x.params, ...(x.fails && { fails: true }) });
+    else if (kind === 'data' || /^\s*(re)?set\b/i.test(x.sql)) tx.steps.push({ sql: x.sql, params: x.params, i: x.i, numbers: x.numbers, ...(x.fails && { fails: true }) });
     else yield { ...x, what: kind };
   }
 }
@@ -152,40 +152,88 @@ async function look(rc, sql) {
   try { return await rc.world.inspect(sql); } catch (e) { return { error: e.message, writes: [] }; } finally { await rc.raw.exec('ROLLBACK'); }
 }
 
+const KEY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
 /**
- * Where the database makes up a key by itself (gen_random_uuid), doing an INSERT again gives another one, and whatever the log
- * says about that row later finds nothing. So the row is looked for in the database as it is now, by everything else in it.
+ * Doing an INSERT again gives other keys than it gave then, and whatever the log says about that row later finds nothing.
+ * Numbers were handed out in the order of the statements, also to transactions that came to nothing. Those can be counted.
+ * What the database made up (gen_random_uuid) can only be recognised: by everything else in the row as it is now, and by who
+ * mentions that key first.
  */
 class Keys {
-  static async on(rc, now) {
-    const raw = await openPg(now), other = Object.create(rc.world, { raw: { value: raw } });
-    return Object.assign(new Keys(), { rc, other, free: new Map(), close: () => raw.close() });
+  static async on(rc, now, log) {
+    const raw = now == null ? null : await openPg(now), keys = Object.assign(new Keys(), { rc, raw, free: new Map(), first: new Map(), used: new Set(), whose: new Map() }), next = new Map();
+    keys.other = raw && Object.create(rc.world, { raw: { value: raw } });
+    for (const [i, x] of log.entries()) {
+      x.i = i;
+      if (!x.sql) continue;
+      for (const [k] of `${x.sql} ${JSON.stringify(x.params ?? [])}`.matchAll(KEY)) if (!keys.first.has(k.toLowerCase())) keys.first.set(k.toLowerCase(), x);
+      // A text that only one INSERT ever wrote says which row is whose.
+      if (Array.isArray(x.params) && /\binsert\b/i.test(x.sql)) for (const v of x.params) if (typeof v === 'string' && v.length > 5) keys.whose.set(v, keys.whose.has(v) ? null : i);
+      const p = insertParts(x.sql, x.params), t = p && rc.world.find(p.table), given = p?.cols ?? t?.cols.slice(0, p.width());
+      for (const [c, seq] of t?.made ?? []) {
+        if (!seq || given.includes(c)) continue;
+        if (!next.has(seq)) next.set(seq, (([n, called]) => Number(n) + (called ? 1 : 0))((await rc.raw.all(`SELECT last_value, is_called FROM ${seq}`)).rows[0]));
+        // ponytail: counts by one, and gives up on INSERT … SELECT. Then rows go by what else is in them.
+        const from = next.get(seq), n = p.kind === 'values' ? p.count() : NaN;
+        next.set(seq, from + n);
+        if (n) ((x.numbers ??= {})[c] ??= []).push(...Array.from({ length: n }, (_, k) => String(from + k)));
+      }
+    }
+    return keys;
   }
 
-  async find(steps, at) {
-    const { rc, other, free } = this, { raw, world } = rc, chance = (t) => t?.made?.filter(([, seq]) => !seq).map(([c]) => c) ?? [], pins = {};
-    const ins = steps.filter((s) => s.sql && /\binsert\b/i.test(s.sql) && !s.fails), reach = [];
+  /** The values that each inserted row should get, by table, in order. */
+  async find(steps, x) {
+    const { rc, free, first, used, whose } = this, { raw, world } = rc, pins = {}, made = (n) => world.tables.get(n)?.made ?? [], inserted = [];
+    const ins = steps.filter((s) => /\binsert\b/i.test(s.sql ?? '')), reach = [];
     for (const s of ins) reach.push(...(await look(rc, s.sql)).writes);
-    if (!reach.some((n) => chance(world.tables.get(n)).length)) return undefined;
+    if (!reach.some((n) => made(n).length)) return undefined;
     // Try it, see which rows come, and take it back. A sequence does not go back by itself.
-    const { rows: seqs } = await raw.all('SELECT format(\'%I.%I\', schemaname, sequencename), start_value::text, last_value::text FROM pg_sequences'), inserted = [];
+    const { rows: seqs } = await raw.all('SELECT format(\'%I.%I\', schemaname, sequencename), start_value::text, last_value::text FROM pg_sequences');
     await raw.exec('BEGIN');
     try {
-      for (const s of steps) if (s.sql) { await raw.exec('SAVEPOINT one'); await raw.all(s.sql, s.params).catch(() => raw.exec('ROLLBACK TO one')); }
-      await world.drain(null, new Map(), inserted);
+      for (const s of steps) {
+        const rows = [], t = s.numbers && world.find(insertParts(s.sql).table);
+        for (const [c, seq] of t?.made ?? []) if (seq && s.numbers[c]) await raw.all('SELECT setval($1::regclass, $2::bigint, false)', [seq, s.numbers[c][0]]);
+        if (s.verb) await raw.exec(`${s.verb} "u_${s.name.replaceAll('"', '""')}"`);
+        else { await raw.exec('SAVEPOINT one'); await raw.all(s.sql, s.params).catch(() => raw.exec('ROLLBACK TO one')); await world.drain(null, new Map(), rows); }
+        inserted.push(...rows.map(([t, img]) => [t, img, s]));
+      }
     } finally { await raw.exec('ROLLBACK'); }
     for (const [name, start, last] of seqs) await raw.all('SELECT setval($1::regclass, $2::bigint, $3::boolean)', [name, last ?? start, last != null]);
-    for (const [name, img] of inserted) {
-      const t = world.tables.get(name), mine = chance(t);
-      if (!mine.length) { (pins[name] ??= []).push({}); continue; }
-      if (!free.has(name)) { const here = new Set((await world.grab(t)).map((r) => world.keyOf(t, r))); free.set(name, (await other.grab(t).catch(() => [])).filter((r) => !here.has(world.keyOf(t, r)))); }
-      const list = free.get(name), stamps = new Set(t.stamps.filter((_, i) => i % 2 === 0)), then = at && new Date(at).toISOString(), counted = t.made.filter(([, seq]) => seq).map(([c]) => c);
-      const alike = (r) => r.reduce((n, v, i) => n + (mine.includes(t.cols[i]) || v == null ? 0 : stamps.has(t.cols[i]) ? (then && near(v, then) ? 2 : 0) : v === img[i] ? (counted.includes(t.cols[i]) ? 4 : 1) : 0), 0);
-      const best = list.map((r) => [alike(r), r]).reduce((a, b) => (b[0] > a[0] ? b : a), [0, null])[1];
+    for (const [name, img, s] of inserted) {
+      const t = world.tables.get(name), numbers = {}, random = [], pin = {};
+      const mine = s.sql && world.find(insertParts(s.sql)?.table ?? '')?.name === name;
+      for (const [c, seq] of t.made) if (seq) numbers[c] = mine ? s.numbers?.[c]?.shift() ?? null : null; else random.push(c);
+      (pins[name] ??= []).push(pin);
+      if (!t.made.length) continue;
+      if (this.other && !free.has(name)) { const here = new Set((await world.grab(t)).map((r) => world.keyOf(t, r))); free.set(name, (await this.other.grab(t).catch(() => [])).filter((r) => !here.has(world.keyOf(t, r)))); }
+      const list = free.get(name) ?? [], times = new Set(t.stamps.filter((_, i) => i % 2 === 0)), at = x.at ?? null;
+      /** 0 if somebody spoke of it before it was there, and more if this one spoke of it first. */
+      const spoken = (k) => { const m = first.get(String(k).toLowerCase()); return !m ? 0 : m.i <= s.i ? -100 : m.session === x.session ? 2 : 0; };
+      const soon = (v) => { const gap = at == null ? NaN : Math.abs(moment(v) - at); return gap < 5 ? 3 : gap < 2000 ? 1 : 0; };
+      const text = (a, b) => (a === b ? (a.length > 3 ? 2 : 1) : whose.get(a) != null && whose.get(a) !== s.i ? -5 : b?.length > 5 && a.includes(b) ? 1.5 : 0);
+      const alike = (r) => t.cols.reduce((n, c, i) => n + (random.includes(c) ? spoken(r[i]) : c in numbers ? (numbers[c] == null ? 0 : r[i] === numbers[c] ? 6 : -20) : r[i] == null ? 0 : times.has(c) ? soon(r[i]) : text(r[i], img[i])), 0);
+      let best = null, most = 0;
+      for (const r of list) { const n = alike(r); if (n > most) [best, most] = [r, n]; }
+      if (random.length === 1) {
+        // A row that is gone by now can still be known by its key, because somebody spoke of it.
+        const known = new Set(list.map((r) => String(r[t.cols.indexOf(random[0])]).toLowerCase())), rest = t.cols.filter((c, i) => img[i] != null && !random.includes(c) && !(c in numbers)).length;
+        for (const [k, m] of first) if (!known.has(k) && !used.has(k) && m.i > s.i && m.session === x.session && m.sql.toLowerCase().includes((t.rel ?? t.name).toLowerCase()) && rest + 1 > most) { best = null; most = rest + 1; pin[random[0]] = k; break; }
+      }
       if (best) list.splice(list.indexOf(best), 1);
-      (pins[name] ??= []).push(best ? Object.fromEntries(mine.map((c) => [c, best[t.cols.indexOf(c)]])) : {});
+      for (const c of random) { if (best) pin[c] = best[t.cols.indexOf(c)]; if (pin[c]) used.add(String(pin[c]).toLowerCase()); }
+      for (const [c, n] of Object.entries(numbers)) { const v = best?.[t.cols.indexOf(c)] ?? n; if (v != null) pin[c] = v; }
     }
     return pins;
+  }
+
+  /** The next number is the one that comes next there. */
+  async close() {
+    const seqs = this.raw ? (await this.raw.all("SELECT format('%I.%I', schemaname, sequencename), last_value::text FROM pg_sequences WHERE last_value IS NOT NULL AND sequencename !~ '^_retcon_'")).rows : [];
+    for (const [name, last] of seqs) await this.rc.raw.all('SELECT setval(to_regclass($1), $2::bigint)', [name, last]);
+    await this.raw?.close();
   }
 }
 
@@ -198,9 +246,9 @@ export async function rebuild(where, { from, log, now = null, onStep = null }) {
 async function again(rc, { log, now, onStep }) {
   const out = { done: 0, failed: [], skipped: new Map(), rc }, talks = new Map();
   rc.raw.past = true;
-  const keys = now != null && isPg(now) ? await Keys.on(rc, now) : null;
   const sent = (id) => rc.db('UPDATE _retcon_effects SET sent=want WHERE action=?', [id]);
   const sorted = log.every((x) => x.at != null) ? log.map((x, i) => [x, i]).sort(([a, i], [b, j]) => a.at - b.at || i - j).map(([x]) => x) : log;
+  const keys = rc.raw.dialect === 'postgres' ? await Keys.on(rc, now, sorted) : null;
   for (const x of entries(sorted)) {
     const opts = { actor: x.actor, session: x.session, note: x.note, ...(x.at != null && { ts: x.at }) };
     if (x.task != null && x.session && !talks.has(x.session)) { talks.set(x.session, true); await rc.meta('task:' + x.session, typeof x.task === 'string' ? x.task : JSON.stringify(x.task)); }
@@ -212,13 +260,14 @@ async function again(rc, { log, now, onStep }) {
       else {
         // A table that cannot be watched is no reason to leave out the rest of a transaction.
         const steps = [], infos = [];
-        for (const y of x.steps ?? [{ sql: x.sql, params: x.params }]) {
+        for (const y of x.steps ?? [{ sql: x.sql, params: x.params, i: x.i, numbers: x.numbers }]) {
           const info = y.sql && await look(rc, y.sql), no = /^Retcon (?:cannot watch|is not watching) \S+/.exec(info?.error ?? '')?.[0];
           if (no) { skip(`what goes to ${no.split(' ').at(-1).replace(/,$/, '')}, which Retcon cannot watch`); continue; }
           steps.push(y); infos.push(info);
         }
         if (!steps.some((y) => y.sql && !SETTING.test(y.sql))) continue;
-        const pins = await keys?.find(steps, x.at);
+        const pins = await keys?.find(steps, x);
+        for (const y of steps) { delete y.i; delete y.numbers; }
         if (x.steps) await rc.act('@tx', { steps }, { ...opts, pins });
         else await rc.act(infos[0].error || infos[0].writes.length || infos[0].opaque ? '@do' : '@look', steps[0], { ...opts, pins });
       }
@@ -247,11 +296,14 @@ async function again(rc, { log, now, onStep }) {
 /** `differs`: rows that are not what they are in `now`, as [table, key, here, there]. `close`: how many differ only by a moment. `unknown`: tables that could not be compared. */
 // ponytail: reads whole tables into memory. Compare a range of keys at a time when somebody has one that does not fit.
 async function compare(world, now) {
-  const dir = isPg(now) ? null : mkdtempSync(join(tmpdir(), 'retcon-')), out = { differs: [], close: 0, unknown: [] };
+  const dir = isPg(now) ? null : mkdtempSync(join(tmpdir(), 'retcon-')), out = { differs: [], close: 0, unknown: [], missing: [] };
   // A file is copied first: opening one can change it.
   if (dir) await copy(now, join(dir, 'now.db'));
   const raw = dir ? openNode(join(dir, 'now.db')) : await openPg(now), other = Object.create(world, { raw: { value: raw } });
   try {
+    const { rows: names } = await raw.all(dir ? "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'" : "SELECT relname FROM pg_class WHERE relkind = 'r' AND relnamespace::regnamespace::text !~ '^(pg_|information_schema)'");
+    const here = new Set([...world.tables.values()].map((t) => t.rel ?? t.name).concat([...world.unwatched.keys()].map((n) => n.split('.').at(-1))));
+    out.missing = names.map(([n]) => n).filter((n) => !/^_retcon_/.test(n) && !here.has(n));
     for (const t of world.tables.values()) {
       let theirs;
       try { theirs = new Map((await other.grab(t)).map((r) => [world.keyOf(t, r), r])); } catch (e) { out.unknown.push(`${t.name} (${e.message})`); continue; }

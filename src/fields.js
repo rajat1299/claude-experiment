@@ -199,7 +199,7 @@ export function corrected(action, say, cols) {
     to.set(f, v);
   }
   // Back to front, so that places further on in a statement stay right.
-  for (const [f, v] of [...to].sort(([a], [b]) => (b.at ?? -1) - (a.at ?? -1))) f.set(v)(now);
+  for (const [f, v] of [...to].sort(([a], [b]) => (b.at ?? -1) - (a.at ?? -1))) f.set(typeof f.value === 'number' && typeof v === 'string' && /^-?\d{1,15}(\.\d+)?$/.test(v) ? Number(v) : v)(now); // a number stays one
   return now;
 }
 
