@@ -77,15 +77,15 @@ function glower(canvas, get) {
 const greyOf = (im) => { const n = im.width * im.height, d = im.data, g = new Uint8ClampedArray(n); for (let i = 0; i < n; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2]; return { gray: new Uint8Array(g.buffer), width: im.width, height: im.height }; };
 const grab = (c) => greyOf(c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height));
 // Each print keeps its full-size sheet out of sight; the page shows a copy drawn at a
-// whole number of screen dots per stroke, because anything else ripples or goes grey.
+// whole or half number of screen dots per stroke, because anything else ripples or goes grey.
 const sheets = new Map();
 const sheetOf = (c) => { if (!sheets.has(c)) sheets.set(c, document.createElement('canvas')); return sheets.get(c); };
 function redraw(c, resize = true) {
   const s = sheetOf(c), box = c.parentElement, room = box.parentElement;
   if (resize) {
     const col = getComputedStyle(room).gridTemplateColumns.split(' ').map(parseFloat), cells = +c.dataset.cells;
-    const k = Math.max(1, Math.floor(devicePixelRatio * (col.length > 1 ? col[[...room.children].indexOf(box)] : room.clientWidth) / cells)) || 1;
-    c.width = cells * k; c.height = Math.round(c.width * s.height / s.width) || 1;
+    const k = Math.max(1, Math.floor(2 * devicePixelRatio * (col.length > 1 ? col[[...room.children].indexOf(box)] : room.clientWidth) / cells) / 2) || 1;
+    c.width = Math.round(cells * k); c.height = Math.round(c.width * s.height / s.width) || 1;
     box.style.width = c.width / devicePixelRatio + 'px';
   }
   if (!s.width || !s.height) return;
@@ -130,10 +130,11 @@ let hero;
 {
   const cv = $('hero'), print = $('heroPrint'), loupe = $('loupe'), lc = loupe.firstElementChild;
   const { w, h } = GRIDS[1]; sheetOf(cv).width = (w + 2 * PAD) * 6; sheetOf(cv).height = (h + 2 * PAD) * 6; cv.dataset.cells = w + 2 * PAD; redraw(cv);
-  sample('speech').then(async ({ pic, codes }) => { show(cv, (await ask('engrave', { id: 1, codes, text: 'Inaugural address, 1961', ...toCells(pic, 1), px: 6 })).image, 1); })
+  const ready = sample('speech').then(async ({ pic, codes }) => { show(cv, (await ask('engrave', { id: 1, codes, text: 'Inaugural address, 1961', ...toCells(pic, 1), px: 6 })).image, 1); })
     .catch((e) => { console.error(e); $('heroSay').textContent = 'The example didn’t load. Reload the page to try again.'; });
   speaker($('heroPlay'), $('heroSay'), async (note) => {
     $('heroSay').textContent = 'Looking at the picture…';
+    await ready;
     hero ||= await ask('read', grab(sheetOf(cv)));
     if (!hero.ok) { const y = WHY[hero.why]; hero = null; $('heroSay').textContent = y; return null; }
     hero.pcm ||= (await ask('speak', { codes: hero.codes, layers: hero.layers }, note)).pcm;
