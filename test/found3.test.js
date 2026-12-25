@@ -141,3 +141,14 @@ test('a few words of a long text can be corrected, and what differs in it is sho
   await plan.apply();
   assert.deepEqual(all(rc, 'SELECT body FROM letter ORDER BY id'), [[right], [right], ['Your portrait goes to the hall']]);
 });
+
+test("an agent that looked at Retcon's own notes is not asked about those", async () => {
+  const rc = await make(OWLS), s = await rc.session({ actor: 'S' }), t = await rc.session({ actor: 'T' });
+  await s.do("UPDATE owl SET grams=411 WHERE id=1");
+  await t.look('SELECT * FROM _retcon_log');
+  await t.look('SELECT name FROM owl');
+  await t.do("UPDATE owl SET name='Fir' WHERE id=2");
+  const plan = await rc.plan({ amend: { 1: await rc.correct(1, { grams: 412 }) } });
+  assert.equal(plan.summary.held ?? 0, 0);
+  await plan.apply();
+});

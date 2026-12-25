@@ -185,6 +185,8 @@ export class Recorder {
       if (old.k === 's') { const { k, ...m } = old; void k; await this.mark(m); continue; }
       let e;
       try { if (old.k === 'q') await this.query(old.sql, old.p); else await this.exec(old.sql, old.p); } catch (err) { e = err.message; }
+      // Some agents look at Retcon's own notes. Those tell what was done, and are not something that can have been different.
+      if (old.k === 'q' && /_retcon_/i.test(old.sql) && !this.reached.some((t) => this.world.tables.has(t))) { this.ops[this.ops.length - 1] = old; continue; }
       const now = this.ops.at(-1), was = ids || !old.r ? old.r : { ...old.r, id: now.r?.id };
       if (now.r?.v && old.r?.v) now.r = short(narrow(now.r, old.r.c), old.sql);
       if (!compare || (e === old.e && now.r?.more === old.r?.more && (now.r?.more && !/\border\s+by\b/i.test(old.sql) || this.world.sameAnswer(old.sql, now.r, was, same)))) continue;

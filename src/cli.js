@@ -43,6 +43,7 @@ Afterwards
                                          and --preview only shows what would happen
   retcon decide app.db 42 '{"price": 389}'        do it with this value, or '{"sql": "…"}' for something else.
                                          '{"2.sql": "…"}' replaces the second statement of several, and - reads it from stdin
+                                         several numbers can get the same: 30 31 32 '{"Friday": "Saturday"}'
                                          (what was done by code needs --code to be done differently)
   retcon decide app.db unrelated keep             keep every decision that mentions nothing that changed
   retcon letters app.db [--with "command"]   messages that went out and no longer match what should have been said;
@@ -144,7 +145,7 @@ async function meant(rc, t, word) {
 const commands = {
   async look(rc) { console.log(json(await (await me(rc)).look(rest[0] ?? '', params()), 1)); },
   async do(rc) { const r = await (await me(rc)).do(rest[0] ?? '', params(), { note: o.why ?? null }); console.log(json({ action: rc.last, ...(Array.isArray(r) ? { rows: r } : r) })); },
-  async send(rc) { const r = await (await me(rc)).effect(rest[0], fromJson(rest[1], 'The message'), { note: o.why ?? null }); console.log(json({ action: rc.last, ...r })); },
+  async send(rc) { const r = await (await me(rc)).effect(rest[0], fromJson(rest[1], 'The message'), { note: o.why ?? null }); console.log(json({ action: rc.last, ...r, ...(r?.queued && { goesOut: `with retcon deliver ${file} ${r.queued} --with "command"` }) })); },
   async init(rc) { print({ watching: [...rc.world.tables.keys()], notWatching: Object.fromEntries(rc.world.unwatched) }, `Watching ${rc.world.tables.size} table(s): ${[...rc.world.tables.keys()].join(', ')}.\n${[...rc.world.unwatched].map(([n, why]) => `Not watching ${n}, because ${why}.\n`).join('')}${(rc.world.warnings ?? []).map((w) => `Note: ${w}\n`).join('')}Changes from any program are recorded from now on. To record what agents read as well, give them: retcon mcp ${file} --as "Agent name"`); },
   async log(rc) { const h = await rc.history({ limit: LIMIT, actor: o.actor, session: o.session, since: o.since && date(o.since), text: o.find }); print(h, (h.length === LIMIT ? `Only the last ${LIMIT}. --limit shows more, --find looks for something in all of them.\n` : '') + h.map((a) => `${String(a.id).padStart(6)}  ${stamp(a.ts)}  ${(a.actor ?? '').padEnd(18).slice(0, 18)}  ${mark(a)}${sentence(a)}`).join('\n') || (o.find || o.actor || o.session || o.since ? 'Nothing on record matches that.' : 'Nothing has been recorded yet.')); },
   async show(rc) {
@@ -219,12 +220,13 @@ const commands = {
     const given = ['keep', 'drop'].includes(answer) ? { verdict: answer } : fromJson(answer, 'The new input');
     const verdict = given?.verdict ? given : { verdict: 'replace', input: given };
     const before = await rc.held(), ids = which[0] === 'unrelated' ? before.filter((h) => h.brief?.related === false).map((h) => h.id) : which.map(id);
-    if (ids.length > 1 && verdict.verdict === 'replace') throw new Error('A new input can only be for one action.');
+    if (ids.length > 1 && verdict.verdict === 'replace' && ['sql', 'steps', 'payload'].some((k) => k in Object(verdict.input))) throw new Error('A whole new input can only be for one action. For several, give the values or words that change.');
     // Nothing is decided unless all of them can be.
     const odd = ids.filter((n) => !before.some((h) => h.id === n));
     if (odd.length) throw new Error(`Nothing was decided, because ${odd.map((n) => '#' + n).join(', ')} ${odd.length === 1 ? 'is' : 'are'} not waiting for a decision.`);
+    if (ids.length > 1 && verdict.verdict === 'replace') for (const n of ids) await rc.correct(n, verdict.input);
     if (o.preview) {
-      if (verdict.verdict === 'keep' || ids.length > 1) throw new Error('Keeping changes nothing, so there is nothing to preview. Otherwise, preview one at a time.');
+      if (verdict.verdict === 'keep' || ids.length > 1) throw new Error(ids.length > 1 ? 'Preview one at a time, please.' : 'Keeping changes nothing, so there is nothing to preview.');
       const { plan } = await rc.decide(ids[0], { ...verdict, preview: true });
       print({ rows: plan.rows, summary: plan.summary }, `${report(plan, { rows: LIMIT })}\n\nNothing has been changed. Leave out --preview to answer.`);
       return plan.discard();

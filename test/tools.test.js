@@ -306,3 +306,15 @@ test('history can be shortened, except for what is still open', async () => {
   await desk.do('UPDATE owl SET grams=1 WHERE id=1');
   assert.deepEqual(await left(), [6, 7]);
 });
+
+test('several questions can get the same few words, and none does if one of them cannot', async () => {
+  const { f, all } = await film();
+  await run('deliver', f, 'email', '--with', 'cat');
+  await run('amend', f, '1', '{"16 June":"26 June"}', '--apply');
+  assert.match((await run('decide', f, '3', '6', '{"Harbour":"Port"}')).err, /Action 3 was not given "Harbour"/);
+  assert.match((await run('decide', f, '3', '6', RIGHT)).err, /only be for one action/);
+  assert.match((await run('status', f)).out, /3 decisions/);
+  assert.match((await run('decide', f, '3', '6', '{"16 June":"26 June"}')).out, /Decided #3, #6/);
+  assert.match((await run('letters', f)).out, /Harbour on 16 June[^]*Harbour on 26 June/);
+  assert.deepEqual(all('SELECT day FROM shoot'), [['26 June'], ['1 July']]);
+});

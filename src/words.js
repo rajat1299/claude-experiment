@@ -97,14 +97,14 @@ export function report(plan, { rows = 20, done = false } = {}) {
   if (moved.length) out.push('', 'What goes differently');
   const far = moved.findIndex((e) => e.related === false);
   // Many decisions of one conversation see the same difference. It is told once.
-  const told = new Set(), once = (text) => !told.has(text) && !!told.add(text);
+  const told = new Set(), from = new Map(), once = (text) => !told.has(text) && !!told.add(text);
   for (const [i, e] of moved.slice(0, rows).entries()) {
     if (i === far) out.push('', `  ${moved.length - far} more came later in the same conversation, but mention nothing that is different:`);
     out.push(`  #${e.id} ${e.actor ?? ''}: ${sentence({ ...e, note: e.note.before })}`);
     if (e.note.after && e.note.after !== e.note.before) out.push(`      now: ${clip(e.note.after)}`);
     if (e.about) out.push(`      where it says: …${e.about}`);
     const lines = e.because ? contrast(e.because.before, e.because.after).map((l) => '      ' + l) : [];
-    if (e.related !== false || once(lines.join('\n'))) { out.push(...lines); told.add(lines.join('\n')); }
+    if (lines.length && once(lines.join('\n'))) { out.push(...lines); from.set(lines.join('\n'), e.id); } else if (lines.length && e.related !== false) out.push(`      the same difference as #${from.get(lines.join('\n'))}`);
     if ((e.newInput?.sql || e.newInput?.steps) && spoken(e.newInput) !== spoken(e.input ?? {})) {
       const was = spoken(e.input ?? {}), now = spoken(e.newInput);
       out.push(`      now: ${clip(now, 200)}`);
@@ -178,7 +178,7 @@ export function question(h, command) {
   const d = b.decision, sql = d.step !== 'effect', effect = kept(b);
   // In a transaction every statement goes by its number, and what it only looked at is already in the list above.
   const did = d.input?.steps ? d.input.steps.flatMap((s, i) => (s.sql && !/^\s*(select|set|show|table|values)\b/i.test(s.sql) ? [`\n  statement ${i + 1} of ${d.input.steps.length}: ${spoken(s).trim()}`] : [])).join('') : ' ' + spoken(d.input).trim();
-  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the answers as they should have been at that moment:', ...(command && steps.length > 3 ? ['In short, this is different now:', ...news(h).map((l) => '  ' + l), ''] : []), ...steps, '',
+  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected.' + (command && steps.length > 3 ? ` In short, this is different now:${news(h).map((l) => '\n  ' + l).join('')}\n\n` : ' ') + 'This is what you looked at, with the answers as they should have been at that moment:', ...steps, '',
     `At this point you decided to${sql ? ' do this:' + did : ` send this ${d.input.kind}: ${json(d.input.payload)}`}`, '',
     ...(sql && b.kept ? [effect.length ? `As it stands, it does this now, which is not what it did then:${effect.map((l) => '\n  ' + l).join('')}` : 'Done again as it is, it writes exactly what it wrote then. If any of that is wrong now, it stays wrong.', ''] : []),
     'Knowing what you know now, would you still do exactly that?',

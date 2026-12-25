@@ -18,7 +18,7 @@ In [the recorded rescue](examples/rescue), ten real agents took 86 actions betwe
 
 ## Try it
 
-**It has been tried on agents that did not know about it.** Five Claude agents ran a school kitchen with plain `psql`, and one child's allergy had been read wrongly before they began. [What happened, and what Retcon made of it](examples/kitchen/README.md). Then six agents [moved a museum](examples/museum/README.md), four of them at the same time, and one word was wrong from the start.
+**It has been tried on agents that did not know about it.** Five Claude agents ran a school kitchen with plain `psql`, and one child's allergy had been read wrongly before they began. [What happened, and what Retcon made of it](examples/kitchen/README.md). Then six agents [moved a museum](examples/museum/README.md), four of them at the same time, and one word was wrong from the start. And when a [choir](examples/choir/README.md) had planned its tour around the wrong day, another agent found the mistake and put it right with the help text as its only manual.
 
 The [demo page](https://claude.ai/artifact/4vtpgCs3729H2HtMNzK9PR) runs all of this in your browser. On your own machine you need Node 22.16 or newer. SQLite is built in, so there is nothing else to install.
 
