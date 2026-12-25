@@ -9,7 +9,7 @@ export function readPGM(f) {
   return { width: +t[1], height: +t[2], data: b.subarray(p) };
 }
 export const writePGM = (f, im) => writeFileSync(f, Buffer.concat([Buffer.from(`P5\n${im.width} ${im.height}\n255\n`), Buffer.from(im.data.buffer, im.data.byteOffset, im.data.byteLength)]));
-export function randomVoice(seconds, seed) { const r = prng(seed), T = Math.round(seconds * 12.5); return Uint16Array.from({ length: 32 * T }, () => r(2048)); }
+export function randomVoice(seconds, seed) { const r = prng(seed), T = Math.round(seconds * 12.5); return Uint16Array.from({ length: 16 * T }, () => r(2048)); }
 export function fitPhoto(im, w, h) {
   const f = Math.min(im.width / w, im.height / h), ox = (im.width - w * f) / 2, oy = (im.height - h * f) / 2, g = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {

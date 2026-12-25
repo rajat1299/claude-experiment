@@ -17,14 +17,14 @@ export const GRIDS = [
 
 export const FRAME_RATE = 12.5;      // code frames per second of voice
 export const LAYER_BITS = 11;
+export const LAYERS = 16;
 /** Voice layers, most important first. `rate` is the most a group may be squeezed. */
 export const GROUPS = [
   { from: 0, to: 4, rate: 0.40 },
   { from: 4, to: 8, rate: 0.52 },
   { from: 8, to: 16, rate: 0.66 },
-  { from: 16, to: 32, rate: 0.78 },
 ];
-const COMFORT = [0.30, 0.42, 0.58, 0.72]; // rates to aim for before adding another group
+const COMFORT = [0.30, 0.42, 0.58]; // rates to aim for before adding another group
 const HEAD_K = 136, HEAD_N = 408, HEAD_REP = 6;
 const UNIT = 32; // group sizes are counted in this many strokes
 
@@ -55,7 +55,7 @@ export function plan(id, frames, metaBytes) {
   const need = (rates, n) => { let s = 0; for (let g = 0; g < n; g++) s += K[g] / rates[g]; return s; };
   const least = GROUPS.map((g) => g.rate);
   let n = 0;
-  for (let k = 1; k <= 4; k++) if (need(k === 1 ? least : COMFORT, k) <= room) n = k;
+  for (let k = 1; k <= GROUPS.length; k++) if (need(k === 1 ? least : COMFORT, k) <= room) n = k;
   if (!n) return null;
   if (n === 1 && need(least, 2) <= room) n = 2;
   // share whatever room is left in proportion
@@ -77,11 +77,11 @@ export function maxSeconds(id, layers = 16, meta = 40) {
 }
 
 /**
- * codes: Uint16Array(32 * frames), layer by layer. Returns one bit per cell.
+ * codes: Uint16Array(16 * frames), layer by layer. Returns one bit per cell.
  */
 export function encode(id, codes, text = '') {
   const map = gridMap(id);
-  const frames = codes.length / 32;
+  const frames = codes.length / LAYERS;
   if (!Number.isInteger(frames) || frames < 1 || frames > 4095) throw new Error('bad voice length');
   let meta = new TextEncoder().encode(text);
   if (meta.length > 255) throw new Error('text too long');
@@ -93,13 +93,14 @@ export function encode(id, codes, text = '') {
   putBits(head, frames, 12);
   putBits(head, meta.length, 8);
   for (const n of p.N) putBits(head, n, 16);
+  putBits(head, 0, 16);             // room for a fourth group
   putBits(head, 0, 16);             // reserved
   putBits(head, crc32(head), 32);
 
   const stream = [];
   const h = ldpcEncode(Uint8Array.from(head), HEAD_N - HEAD_K);
   for (let r = 0; r < HEAD_REP; r++) for (const b of h) stream.push(b);
-  for (let g = 0; g < 4; g++) {
+  for (let g = 0; g < GROUPS.length; g++) {
     if (!p.N[g]) continue;
     const bits = [];
     if (g === 0) for (const b of meta) putBits(bits, b, 8);
@@ -128,7 +129,7 @@ export function readHeader(id, llr) {
   const { bits } = ldpcDecode(l, HEAD_K, 80);
   if (getBits(bits, HEAD_K - 32, 32) !== crc32(bits.subarray(0, HEAD_K - 32))) return null;
   if (getBits(bits, 0, 4) !== 1) return null;
-  const N = [0, 1, 2, 3].map((g) => getBits(bits, 24 + 16 * g, 16));
+  const N = GROUPS.map((_, g) => g).map((g) => getBits(bits, 24 + 16 * g, 16));
   return { frames: getBits(bits, 4, 12), meta: getBits(bits, 16, 8), N };
 }
 
@@ -137,11 +138,11 @@ export function decode(id, llr) {
   const head = readHeader(id, llr);
   if (!head || !head.frames) return null;
   const { order } = gridMap(id);
-  const codes = new Uint16Array(32 * head.frames);
+  const codes = new Uint16Array(LAYERS * head.frames);
   let at = HEAD_N * HEAD_REP, layers = 0, text = '';
   const groups = [];
   let broken = false;
-  for (let g = 0; g < 4 && head.N[g]; g++) {
+  for (let g = 0; g < GROUPS.length && head.N[g]; g++) {
     const n = head.N[g] * UNIT, K = msgBits(g, head.frames, head.meta);
     if (at + n > order.length || n <= K) return null;
     const l = new Float32Array(n);
@@ -164,5 +165,17 @@ export function decode(id, llr) {
     }
     layers = GROUPS[g].to;
   }
-  return { frames: head.frames, seconds: head.frames / FRAME_RATE, codes, layers, text, groups };
+  return { frames: head.frames, meta: head.meta, N: head.N, seconds: head.frames / FRAME_RATE, codes, layers, text, groups };
+}
+
+/** For showing off: which moment of the voice each stroke carries (-1 for the rest). */
+export function cellFrames(id, frames, metaBytes, N) {
+  const { order, w, h } = gridMap(id), out = new Int16Array(w * h).fill(-1);
+  let at = HEAD_N * HEAD_REP;
+  for (let g = 0; g < GROUPS.length && N[g]; g++) {
+    const skip = g === 0 ? metaBytes * 8 : 0, n = (GROUPS[g].to - GROUPS[g].from) * frames * LAYER_BITS;
+    for (let i = 0; i < n; i++) out[order[at + skip + i]] = Math.floor(i / LAYER_BITS) % frames;
+    at += N[g] * UNIT;
+  }
+  return out;
 }

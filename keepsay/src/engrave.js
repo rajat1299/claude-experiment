@@ -72,3 +72,19 @@ export function paint(cells, ink, w, h, px) {
   }
   return { data, width: W, height: H };
 }
+
+/**
+ * A pale wash of the photo's own colours to print under the strokes, one RGB per
+ * cell. Kept light so the strokes stay the darkest thing on the page.
+ */
+export function washMap(rgb, w, h, strength = 1) {
+  const out = new Uint8ClampedArray(w * h * 3);
+  for (let i = 0; i < w * h; i++) {
+    const r = rgb[i * 3], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2], top = Math.max(r, g, b, 24), sat = (top - Math.min(r, g, b)) / top;
+    let c = [r, g, b].map((v) => 1 - strength * Math.min(1, sat * 1.25) / Math.max(sat, 0.01) * (1 - v / top) * 0.75);
+    const luma = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+    if (luma < 0.78) { const k = (1 - 0.78) / (1 - luma); c = c.map((v) => 1 - (1 - v) * k); }
+    for (let k = 0; k < 3; k++) out[i * 3 + k] = 255 * c[k];
+  }
+  return out;
+}

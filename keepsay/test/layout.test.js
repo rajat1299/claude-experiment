@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { encode, decode, plan, maxSeconds, GRIDS } from '../src/layout.js';
 import { prng } from '../src/code.js';
 
-const voice = (frames, seed = 1) => { const r = prng(seed); return Uint16Array.from({ length: 32 * frames }, () => r(2048)); };
+const voice = (frames, seed = 1) => { const r = prng(seed); return Uint16Array.from({ length: 16 * frames }, () => r(2048)); };
 const llr = (cells, lost = 0, flip = 0, seed = 9) => {
   const r = prng(seed), u = () => r(1e6) / 1e6;
   return Float32Array.from(cells, (b) => (u() < lost ? 0 : (b ? -1 : 1) * (u() < flip ? -1 : 1) * 3));
@@ -40,5 +40,5 @@ test('survives 6% wrong strokes', () => {
 test('refuses a voice that cannot fit', () => {
   assert.equal(plan(5, 4000, 0), null);
   assert.throws(() => encode(5, voice(4000), ''));
-  assert.ok(maxSeconds(0, 16) > maxSeconds(0, 32));
+  assert.ok(maxSeconds(0, 8) > maxSeconds(0, 16));
 });
