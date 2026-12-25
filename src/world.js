@@ -225,10 +225,10 @@ export class World {
   async drain(tables, net = new Map(), inserted = null, moves = null) {
     for (const name of tables) {
       const t = this.tables.get(name), shadow = '_retcon_c_' + name;
-      if (!this.raw.all(`SELECT 1 FROM ${q(shadow)} LIMIT 1`).rows.length) continue;
       // Narrower than the table right after a column was added.
       const w = t.width ??= (this.raw.all(`PRAGMA table_info(${q(shadow)})`).rows.length - 2) / 2, side = (x) => Array.from({ length: w }, (_, i) => x + i);
       const rows = this.grab({ name: shadow, cols: ['seq', 'op', ...side('o'), ...side('n')], loose: t.loose.filter((i) => i < w).flatMap((i) => [2 + i, 2 + w + i]) }, 'ORDER BY seq');
+      if (!rows.length) continue;
       this.raw.all(`DELETE FROM ${q(shadow)}`);
       const steps = new Map(), maybe = [];
       const go = (img, from, to) => {
@@ -296,7 +296,8 @@ export class World {
     const at = !t?.auto ? -1 : parts.cols ? parts.cols.findIndex((c) => c.toLowerCase() === t.auto.toLowerCase() || NAMES.test(c)) : t.auto === 'rowid' ? -1 : t.cols.indexOf(t.auto);
     const left = t?.auto && parts.kind !== 'default' ? parts.auto(at) : [true]; // for each row, or for all: is the id left to the database?
     const free = (k) => left[parts?.kind === 'values' ? k : 0] ?? true;
-    if (rec.freshId) raw.exec('SAVEPOINT insertion');
+    const redo = rec.freshId && tops.size > 0;
+    if (redo) raw.exec('SAVEPOINT insertion');
     let out, plan;
     const go = async (text) => {
       const given = raw.all(text, params), n = raw.all('SELECT changes()').rows[0][0], inserted = [];
@@ -318,7 +319,7 @@ export class World {
       // OR FAIL keeps the rows that came before the one that failed.
       e.net = await this.drain(writes);
       throw e;
-    } finally { if (rec.freshId) try { raw.exec('RELEASE insertion'); } catch { /* RAISE(ROLLBACK) took it along */ } }
+    } finally { if (redo) try { raw.exec('RELEASE insertion'); } catch { /* RAISE(ROLLBACK) took it along */ } }
     for (const [name, list] of plan.pins) (rec.pins[name] ??= []).push(...list);
     const { net, inserted, cols, rows } = out, moved = new Map(plan.moves.map(([name, from, to]) => [name + '\0' + from, to]));
     if (moved.size) {

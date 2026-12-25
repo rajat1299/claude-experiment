@@ -126,7 +126,7 @@ All of this happens in a copy (SQLite) or in a transaction that is rolled back (
 
 ### Is that right?
 
-The tests make random histories full of awkward things (triggers, cascades, unique values, failed actions, automatic ids, aggregates, upserts, writes from outside) and change them at random. After every repair the result must equal what you get from a second, much simpler program that runs the whole edited history from the start: every row, every message, every outcome. `npm test` does this about 600 times on SQLite. With `PG_URL` set it does the same on PostgreSQL, and also runs repairs while four other programs write at full speed and checks that none of their work is lost.
+The tests make random histories full of awkward things (triggers, cascades, unique values, failed actions, automatic ids, aggregates, upserts, writes from outside) and change them at random. After every repair the result must equal what you get from a second, much simpler program that runs the whole edited history from the start: every row, every message, every outcome. `npm test` does this about 600 times on SQLite. With `PG_URL` set it does the same on PostgreSQL, and also runs repairs while four other programs write at full speed and checks that none of their work is lost. The files `test/found*.test.js` hold the cases that did get past an earlier version, found by agents whose only job was to break it.
 
 ### Speed
 
@@ -134,10 +134,10 @@ Measured with `npm run bench` on a 4-core cloud machine. Each action is a small 
 
 | | SQLite, 5,000 actions | PostgreSQL, 2,000 actions |
 |---|---|---|
-| One action, with nothing watching | 0.03 ms | 0.6 ms |
-| One action through Retcon | 0.6 ms | 4.3 ms |
-| Working out a repair of the 11th action | 0.3 s | 0.5 s |
-| The same by running everything again | 1.0 s | 7.3 s |
+| One action, with nothing watching | 0.03 ms | 0.7 ms |
+| One action through Retcon | 0.8 ms | 4.8 ms |
+| Working out a repair of the 11th action | 0.4 s | 0.5 s |
+| The same by running everything again | 1.7 s | 7.3 s |
 
 That repair had to look at 6 of the 4,990 later actions on SQLite, and 1 of 1,990 on PostgreSQL. With real agents the time that matters is the thinking, and those are exactly the actions nobody has to think about again. The recording cost is real, though: this is made for agents, which take seconds to act, and not for a hot path.
 
@@ -148,10 +148,11 @@ That repair had to look at 6 of the 4,990 later actions on SQLite, and 1 of 1,99
 * **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, which keeps this small.
 * **It questions a whole conversation at a time.** Once an agent has seen something that is different now, any later decision in the same session might rest on it. Retcon sorts them by whether they mention what changed, but that is a guess to help you, so it asks about all of them.
 * **Recording is in order.** Actions through Retcon run one at a time. Other programs are not held up except briefly, when a repair has lost the race to them three times.
-* **Schema changes:** history carries on across new tables and added columns. Dropping, renaming or retyping a column, or changing a trigger, ends the stretch that can be repaired. Earlier actions can still be read.
-* PostgreSQL: every watched table needs a primary key, and statements that use `random()`, `nextval()` or read tables Retcon does not watch are refused. SQLite: one computer, one file.
+* **Schema changes:** history carries on across new tables and added columns. Dropping, renaming or retyping a column, or changing a trigger, a view or a function, ends the stretch that can be repaired. Earlier actions can still be read.
+* **PostgreSQL:** every watched table needs a primary key. Statements that use `random()`, `nextval()` or `SKIP LOCKED`, or that read tables Retcon does not watch, are refused. Writes made with `session_replication_role = replica`, as some copying tools do, are not seen by any trigger, so not by Retcon either.
+* **SQLite:** one computer, one file. `VACUUM` ends the stretch that can be repaired if you have tables without a primary key, because it gives their rows new numbers. `changes()` is refused; `exec()` reports the same number.
 * History is kept forever for now. There is no pruning.
-* This is a young prototype, made in two days. Try it on a copy first.
+* **Nobody has reviewed its security.** Do not give it to people or agents you do not trust, and do not point it at a database that matters yet. It is a young prototype, made in two days. Try it on a copy first.
 
 ## Related work
 
