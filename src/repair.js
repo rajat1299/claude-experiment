@@ -309,8 +309,8 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       clash = 'It does not fit with what is there now.';
       for (const c of out.splice(0)) if (await world.fits([c])) out.push(c);
     }
-    // Generated columns work themselves out again.
-    for (const c of out) { const t = world.tables.get(c[0]); if (c[3] && t.stored && t.stored.length < t.cols.length) c[3] = await world.row(c[0], c[3]); }
+    // Generated columns work themselves out again, and a corrected value is written the way the database writes it.
+    for (const c of out) { const t = world.tables.get(c[0]); if (c[3] && ((t.stored && t.stored.length < t.cols.length) || fixed?.[`${c[0]} ${c[1]}`])) c[3] = await world.row(c[0], c[3]); }
     const reads = new Reads();
     reads.changes(world, [...did, ...out]);
     return { rec: { reads, ops: [] }, state: 'ok', result: null, error: null, changes: out.filter(([, , b, c]) => !same(b, c)), effects: [], pins: {}, clash };
@@ -388,6 +388,10 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
             diff = await rec.recheck(old.ops);
             if (diff) return { keep: false };
             const failed = a.state === 'failed';
+            if (failed && world.deferred?.length) { // it may have failed at the very end, where no statement shows it
+              const end = await world.settle(rec).then(() => null, (e) => { if (e.again) throw e; return e.message; });
+              if (end !== old.error) { diff = { sql: old.ops.at(-1)?.sql, params: old.ops.at(-1)?.p, tables: rec.reads.names(), before: { error: old.error }, after: end ? { error: end } : null }; return { keep: false }; }
+            }
             return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec) : rec.pins };
           });
           if (diff) { because = { sql: diff.sql, params: diff.params, before: diff.before, after: diff.after, from: drift.sources(diff) }; now = null; } else count.rechecked++;
@@ -565,8 +569,11 @@ export class Repair {
   async write(db, by, reason) {
     const { rc, summary } = this;
     const changes = [...this.drift.rows.values()].map((d) => [d.table, d.key, d.old, d.now]), tables = new Set(changes.map((c) => c[0]));
+    // From here on nobody else may write these rows: what they wrote would be put back.
+    if (tables.size && rc.raw.nest) await rc.raw.exec(rc.world.calming(tables, 'EXCLUSIVE'));
     const known = new Set((await rc.world.brokenLinks(tables)).map(dump));
-    await rc.world.force(changes, { open: true });
+    // Somebody may have added a row that this one collides with, a moment too late to be seen here.
+    try { await rc.world.force(changes, { open: true }); } catch (e) { if (await rc.world.behind?.(e)) e.again = true; throw e; }
     await rc.world.together?.(changes);
     const bad = (await rc.world.brokenLinks(tables)).filter((b) => !known.has(dump(b)));
     if (bad.length) throw new Error(`This would leave ${bad.length} row(s) pointing at nothing, starting with ${bad[0].table} → ${bad[0].parent}.`);

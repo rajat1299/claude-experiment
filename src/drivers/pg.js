@@ -34,7 +34,7 @@ export async function openPg(url) {
       const f = await openPg(url), end = f.close;
       f.locks = true;
       f.close = async () => { try { await f.exec('ROLLBACK'); } finally { await end(); } };
-      try { await f.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; ${calm} SET LOCAL lock_timeout = '5s'; SET LOCAL retcon.mode = 'replay'`); } catch (e) { await f.close(); throw e; }
+      try { await f.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; ${calm} SET LOCAL lock_timeout = '700ms'; SET LOCAL retcon.mode = 'replay'`); } catch (e) { await f.close(); throw e; }
       return f;
     },
     /** The same, but inside the transaction that is already open here. */

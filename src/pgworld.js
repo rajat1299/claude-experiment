@@ -70,6 +70,11 @@ BEGIN
   FOR i IN 0 .. TG_NARGS / 2 - 1 LOOP
     v := mine->>TG_ARGV[i * 2];
     CONTINUE WHEN v IS NULL OR v IS NOT DISTINCT FROM was->>TG_ARGV[i * 2];
+    IF TG_ARGV[i * 2 + 1] LIKE 'time w%' THEN
+      IF v::timetz = now()::time::timetz OR v::timetz = now()::timetz THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], CASE WHEN TG_ARGV[i * 2 + 1] LIKE '%without%' THEN to_jsonb(at::time) ELSE to_jsonb(at::timetz) END); END IF;
+      CONTINUE;
+    END IF;
+    IF TG_ARGV[i * 2 + 1] <> 'date' AND v = to_jsonb(jsonb_populate_record(NEW, jsonb_build_object(TG_ARGV[i * 2], now())))->>TG_ARGV[i * 2] THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at); CONTINUE; END IF;
     IF TG_ARGV[i * 2 + 1] = 'timestamp with time zone' AND v::timestamptz = now() THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at);
     ELSIF TG_ARGV[i * 2 + 1] = 'timestamp without time zone' AND v::timestamp = now()::timestamp THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at::timestamp);
     ELSIF TG_ARGV[i * 2 + 1] = 'timestamp without time zone' AND v::timestamp = now() AT TIME ZONE 'UTC' THEN fix := fix || jsonb_build_object(TG_ARGV[i * 2], at AT TIME ZONE 'UTC');
@@ -98,7 +103,7 @@ export function unrow(s) {
   }
   return out;
 }
-const row = (img) => '(' + img.map((v) => (v == null ? '' : '"' + v.replaceAll('\\', '\\\\').replaceAll('"', '""') + '"')).join(',') + ')';
+const row = (img) => '(' + img.map((v) => (v == null ? '' : '"' + (typeof v === 'string' ? v : typeof v === 'object' ? JSON.stringify(v) : String(v)).replaceAll('\\', '\\\\').replaceAll('"', '""') + '"')).join(',') + ')';
 
 const md5 = (args) => createHash('md5').update(args.map((a) => a + '\0').join('')).digest('hex');
 /** Is this a call with one argument? */
@@ -106,7 +111,7 @@ const lone = (sql, from) => { let depth = 0, n = 1; for (const w of words(sql.sl
 
 /** Postgres, seen the same way as World sees SQLite. Rows are arrays of text in column order. */
 export class PgWorld {
-  constructor(raw) { this.raw = raw; this.tables = new Map(); this.touched = new Map(); this.triggers = []; }
+  constructor(raw) { this.raw = raw; this.tables = new Map(); this.touched = new Map(); this.triggers = []; this.claimed = new Map(); }
 
   async loadSchema() {
     const { raw } = this;
@@ -119,7 +124,7 @@ export class PgWorld {
     // Defaults that come out differently each time.
     this.moody ??= new RegExp(`\\b(${(await raw.all("SELECT DISTINCT proname FROM pg_proc WHERE provolatile='v' AND pronamespace='pg_catalog'::regnamespace AND proname ~ '^\\w+$'")).rows.map((x) => x[0]).join('|')}|uuid_generate_\\w+|now|transaction_timestamp|statement_timestamp)\\(|\\b(CURRENT_|LOCALTIME)`);
     const rels = (await this.utc(`SELECT c.oid::int, CASE WHEN n.nspname=current_schema() THEN c.relname ELSE n.nspname||'.'||c.relname END, n.nspname, c.relname, c.relkind,
-        (SELECT json_agg(json_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attgenerated, a.attidentity, pg_get_expr(d.adbin,d.adrelid), pg_get_serial_sequence(quote_ident(n.nspname)||'.'||quote_ident(c.relname), a.attname), format_type(a.atttypid,NULL), NOT a.attnotnull, CASE WHEN a.atthasmissing THEN (a.attmissingval::text::text[])[1] END, (SELECT quote_ident(sn.nspname)||'.'||quote_ident(s.relname) FROM pg_depend x JOIN pg_class s ON s.oid=x.refobjid AND s.relkind='S' JOIN pg_namespace sn ON sn.oid=s.relnamespace WHERE x.classid='pg_attrdef'::regclass AND x.objid=d.oid AND x.refclassid='pg_class'::regclass LIMIT 1)) ORDER BY a.attnum)
+        (SELECT json_agg(json_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attgenerated, a.attidentity, coalesce(pg_get_expr(d.adbin,d.adrelid), (SELECT y.typdefault FROM pg_type y WHERE y.oid=a.atttypid AND y.typtype='d')), pg_get_serial_sequence(quote_ident(n.nspname)||'.'||quote_ident(c.relname), a.attname), format_type(a.atttypid,NULL), NOT a.attnotnull, CASE WHEN a.atthasmissing THEN (a.attmissingval::text::text[])[1] END, (SELECT quote_ident(sn.nspname)||'.'||quote_ident(s.relname) FROM pg_depend x JOIN pg_class s ON s.oid=x.refobjid AND s.relkind='S' JOIN pg_namespace sn ON sn.oid=s.relnamespace WHERE x.classid='pg_attrdef'::regclass AND x.objid=d.oid AND x.refclassid='pg_class'::regclass LIMIT 1)) ORDER BY a.attnum)
            FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
         (SELECT json_agg((SELECT a.attname FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum=k) ORDER BY o) FROM pg_index i, unnest(i.indkey) WITH ORDINALITY u(k,o) WHERE i.indrelid=c.oid AND i.indisprimary),
         (SELECT json_agg(p.relid::oid::int) FROM pg_partition_tree(c.oid) p WHERE c.relkind='p' AND p.isleaf),
@@ -131,6 +136,15 @@ export class PgWorld {
       WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND c.relname !~ '^_retcon_'
         AND NOT EXISTS(SELECT 1 FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')
       ORDER BY 2`)).rows;
+    // The database's own functions that can answer differently each time.
+    const named = (rows) => (rows.length ? new RegExp(`\\b(${rows.map((r) => r[0].replace(/[^\w]/g, '.')).join('|')})\\\\?"?\\s*\\(`, 'i') : null);
+    const own = (await raw.all("SELECT DISTINCT p.proname, p.provolatile='v' AND (l.lanname NOT IN ('sql','plpgsql') OR p.prosrc ~* '\\m(random|gen_random|nextval|clock_timestamp|uuid_generate|timeofday)') FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.provolatile<>'i' AND p.prokind IN ('f','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.proname !~ '^_retcon_' AND p.prorettype<>'trigger'::regtype")).rows;
+    this.own = named(own);
+    // Of those, the ones that make something up. The others work it out from what they read, and do so again.
+    const fancy = named(own.filter((r) => r[1]));
+    const always = new Set((await raw.all("SELECT tgrelid::int FROM pg_trigger WHERE tgenabled IN ('A','R') AND NOT tgisinternal AND tgname !~ '^[ ~]?_retcon_'")).rows.map((r) => r[0]));
+    // Triggers that make something up themselves. Defaults that do are taken care of, but nobody can see inside a function.
+    this.warnings = (await raw.all("SELECT t.tgrelid::regclass::text, t.tgname, (regexp_match(p.prosrc, '\\m(nextval|clock_timestamp|statement_timestamp|timeofday|random|gen_random_uuid)\\s*\\(', 'i'))[1] FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid WHERE NOT t.tgisinternal AND t.tgname !~ '^[ ~]?_retcon_' AND p.prosrc ~* '\\m(nextval|clock_timestamp|statement_timestamp|timeofday|random|gen_random_uuid)\\s*\\('")).rows.map(([t, name, f]) => `The trigger ${name} on ${t} uses ${f}(). When a repair does an action over, that gives another value than the first time.`);
     const byOid = new Map();
     // Without a primary key rows cannot be told apart.
     this.unwatched = new Map();
@@ -138,18 +152,19 @@ export class PgWorld {
     for (const [oid, name, schema, rel, kind, cols, pk, , busy, unique, loose, part, checks] of rels) {
       if (kind === 'p') continue;
       if (!pk) { this.unwatched.set(name, 'it has no primary key to tell its rows apart'); continue; }
+      if (always.has(oid)) { this.unwatched.set(name, 'it has a trigger that is enabled as ALWAYS or REPLICA, which would also run while a repair puts rows in place'); continue; }
       const names = cols.map((c) => c[0]);
       const t = {
-        name, schema, rel, oid, full: `${q(schema)}.${q(rel)}`, cols: names, types: cols.map((c) => c[1]), fills: cols.map((c) => [c[7] && !c[2] && !c[3] && !c[4], c[8]]), base: cols.map((c) => c[6]),
+        name, schema, rel, oid, full: `${q(schema)}.${q(rel)}`, cols: names, types: cols.map((c) => c[1]), fills: cols.map((c) => [c[7] && !c[2] && !c[3] && !c[4], c[8]]), base: cols.map((c) => c[6]), said: cols.map((c) => c[4]),
         stored: names.filter((_, i) => !cols[i][2]), key: (pk ?? []).map((c) => names.indexOf(c)), busy,
         // Columns the database fills in by itself: [column, sequence or '' for a random value].
-        made: cols.filter((c) => c[3] || (!c[2] && this.moody.test(c[4] ?? '') && !NOW.test(c[4]))).map((c) => [c[0], c[3] ? c[5] : /^nextval\('[^']*'::regclass\)(::\w+)?$/.test(c[4]) ? c[9] ?? '' : '']),
+        made: cols.filter((c) => c[3] || (!c[2] && (this.moody.test(c[4] ?? '') || fancy?.test(c[4] ?? '')) && !NOW.test(c[4]))).map((c) => [c[0], c[3] ? c[5] : /^nextval\('[^']*'::regclass\)(::\w+)?$/.test(c[4]) ? c[9] ?? '' : '']),
         part, checks,
       };
       t.unique = (unique ?? []).map((u) => u && u.map((c) => names.indexOf(c)));
       t.plain = (i) => PLAIN.has(t.base[i]) && !loose?.includes(names[i]);
       t.auto = t.key.length === 1 && t.made.some(([c, s]) => s && c === names[t.key[0]]) ? names[t.key[0]] : null;
-      t.stamps = names.flatMap((c, i) => (/^(timestamp|date)/.test(t.base[i]) && !cols[i][2] ? [c, t.base[i]] : []));
+      t.stamps = names.flatMap((c, i) => (/^(time|date)/.test(t.base[i]) && !cols[i][2] ? [c, t.base[i]] : []));
       this.tables.set(name, t);
       byOid.set(oid, name);
       this.byName.set(schema + '\0' + rel, [name]);
@@ -162,8 +177,8 @@ export class PgWorld {
     this.fks = links.filter(([c, p, , , , , top]) => top && whole.has(c) && whole.has(p)).map(([c, p, , , from, to]) => ({ child: whole.get(c), parent: whole.get(p), from, to }));
     // Checks that wait until the end of a transaction.
     this.deferred = (await raw.all("SELECT DISTINCT n.nspname, c.conname FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE c.condeferred")).rows.map(([a, b]) => `${q(a)}.${q(b)}`);
-    const own = (await raw.all("SELECT DISTINCT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.provolatile<>'i' AND p.prokind IN ('f','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.proname !~ '^_retcon_' AND p.prorettype<>'trigger'::regtype")).rows.map((r) => r[0].replace(/[^\w]/g, '.'));
-    this.own = own.length ? new RegExp(`\\b(${own.join('|')})\\\\?"?\\s*\\(`, 'i') : null;
+    this.prompt = (await raw.all("SELECT DISTINCT n.nspname, c.conname FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE c.condeferrable AND NOT c.condeferred")).rows.map(([a, b]) => `${q(a)}.${q(b)}`);
+    this.redefer = 'SET CONSTRAINTS ALL DEFERRED;' + (this.prompt.length ? ` SET CONSTRAINTS ${this.prompt.join(', ')} IMMEDIATE;` : '');
     for (const t of this.tables.values()) t.busy ||= !!t.checks && !!this.own?.test(t.checks);
   }
 
@@ -181,13 +196,17 @@ export class PgWorld {
 
   /** What old rows and old statements depend on: columns in order, and code that runs by itself. */
   async shape() {
-    const code = (await this.raw.all(`SELECT 'trigger', n.nspname||'.'||c.relname, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE NOT t.tgisinternal AND t.tgname !~ '^[ ~]?_retcon_'
+    const code = (await this.raw.all(`SELECT 'trigger', n.nspname||'.'||c.relname, pg_get_triggerdef(t.oid)||' '||t.tgenabled::text FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE NOT t.tgisinternal AND t.tgname !~ '^[ ~]?_retcon_'
       UNION ALL SELECT 'view', schemaname||'.'||viewname, definition FROM pg_views WHERE schemaname NOT IN ('pg_catalog','information_schema')
       UNION ALL SELECT 'function', p.oid::regprocedure::text, md5(pg_get_functiondef(p.oid)) FROM pg_proc p WHERE p.oid >= 16384 AND p.prokind IN ('f','p') AND p.proname !~ '^_retcon_' AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid='pg_proc'::regclass AND x.objid=p.oid AND x.deptype='e') ORDER BY 1,2,3`)).rows;
-    return { tables: Object.fromEntries([...this.tables.values()].map((t) => [t.name, { cols: t.cols, types: t.types, key: t.key }])), code: code.map(([k, on, def]) => [k, this.byName.get(on.replace('.', '\0'))?.[0] ?? on, def]) };
+    // What a row must be like, and which columns say so.
+    const rules = Map.groupBy((await this.raw.all(`SELECT conrelid::int, pg_get_constraintdef(c.oid), (SELECT json_agg(a.attname) FROM pg_attribute a WHERE a.attrelid=conrelid AND a.attnum=ANY(conkey)) FROM pg_constraint c WHERE contype IN ('c','f','u','x') AND conrelid<>0
+      UNION ALL SELECT indrelid::int, pg_get_indexdef(indexrelid), (SELECT json_agg(a.attname) FROM pg_attribute a WHERE a.attrelid=indrelid AND a.attnum=ANY(indkey)) FROM pg_index WHERE indisunique AND NOT indisprimary AND indexrelid>=16384 AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid=indexrelid)
+      UNION ALL SELECT inhrelid::int, 'part of '||inhparent::regclass||' '||coalesce(pg_get_expr((SELECT relpartbound FROM pg_class WHERE oid=inhrelid), inhrelid),''), NULL FROM pg_inherits ORDER BY 1,2`)).rows, (r) => r[0]);
+    return { tables: Object.fromEntries([...this.tables.values()].map((t) => [t.name, { cols: t.cols, types: t.types, key: t.key, fills: t.fills.map(([free], i) => [free, t.said[i]]), rules: (rules.get(t.oid) ?? []).map((r) => r.slice(1)) }])), code: code.map(([k, on, def]) => [k, this.byName.get(on.replace('.', '\0'))?.[0] ?? on, def]) };
   }
   async capturing(names) {
-    const on = new Set((await this.raw.all("SELECT tgrelid::int FROM pg_trigger WHERE tgname='_retcon_c' AND tgenabled <> 'D'")).rows.map((r) => r[0]));
+    const on = new Set((await this.raw.all("SELECT tgrelid::int FROM pg_trigger WHERE tgname=' _retcon_c' AND tgenabled <> 'D'")).rows.map((r) => r[0]));
     return names.every((n) => on.has(this.tables.get(n).oid));
   }
   async fill(t, i) { const [free, d] = t.fills[i]; return d ?? (free ? null : undefined); }
@@ -199,13 +218,14 @@ export class PgWorld {
 
   async fingerprint() {
     return (await this.raw.all(`SELECT md5(string_agg(x, '|' ORDER BY x)) FROM (
-      SELECT concat_ws(' ',c.oid,c.relname,a.attnum,a.attname,a.atttypid,a.atttypmod,a.attidentity,a.atthasdef) AS x FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
+      SELECT concat_ws(' ',c.oid,c.relname,a.attnum,a.attname,a.atttypid,a.atttypmod,a.attidentity,a.attnotnull,(SELECT d.xmin FROM pg_attrdef d WHERE d.adrelid=c.oid AND d.adnum=a.attnum)) AS x FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
         WHERE c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND c.relname !~ '^_retcon_'
-      UNION ALL SELECT 'k'||oid::text FROM pg_constraint WHERE contype IN ('f','p') AND connamespace<>'pg_catalog'::regnamespace AND conrelid::regclass::text !~ '_retcon_'
+      UNION ALL SELECT 'k'||oid::text FROM pg_constraint WHERE contype IN ('f','p','c','u','x') AND connamespace<>'pg_catalog'::regnamespace AND conrelid::regclass::text !~ '_retcon_'
       UNION ALL SELECT 'i'||indexrelid::text FROM pg_index WHERE indexrelid >= 16384 AND indisunique AND indrelid::regclass::text !~ '_retcon_'
       UNION ALL SELECT 'f'||oid||' '||xmin::text FROM pg_proc WHERE oid >= 16384 AND proname !~ '^_retcon_'
       UNION ALL SELECT 'v'||oid||' '||xmin::text FROM pg_rewrite WHERE oid >= 16384
-      UNION ALL SELECT 't'||oid::text FROM pg_trigger WHERE NOT tgisinternal AND tgname !~ '^[ ~]?_retcon_') y`)).rows[0][0] ?? 'empty';
+      UNION ALL SELECT 'h'||inhrelid||' '||inhparent FROM pg_inherits
+      UNION ALL SELECT 't'||oid||tgenabled::text||' '||xmin::text FROM pg_trigger WHERE NOT tgisinternal AND tgname !~ '^[ ~]?_retcon_') y`)).rows[0][0] ?? 'empty';
   }
   version() { return this.fingerprint(); }
 
@@ -217,7 +237,7 @@ export class PgWorld {
     for (const t of this.tables.values()) {
       const on = `ON ${t.full}`, make = (name, when, f, args) => ({ name, args, sql: `CREATE OR REPLACE TRIGGER ${q(name)} ${when} EXECUTE FUNCTION ${home}.${f}(${args.map(lit).join(',')})` });
       const want = [
-        make('_retcon_c', `AFTER INSERT OR UPDATE OR DELETE ${on} FOR EACH ROW`, '_retcon_capture', [t.name]),
+        make(' _retcon_c', `AFTER INSERT OR UPDATE OR DELETE ${on} FOR EACH ROW`, '_retcon_capture', [t.name]),
         make('_retcon_t', `BEFORE TRUNCATE ${on} FOR EACH STATEMENT`, '_retcon_capture', [t.name]),
         t.made.length && make(' _retcon_auto', `BEFORE INSERT ${on} FOR EACH ROW WHEN (current_setting('retcon.mode', true) IN ('live','replay'))`, '_retcon_auto', [t.name, ...t.made.flat()]),
         t.stamps.length && make('~_retcon_then', `BEFORE INSERT OR UPDATE ${on} FOR EACH ROW WHEN (current_setting('retcon.mode', true) = 'replay')`, '_retcon_then', t.stamps),
@@ -257,16 +277,16 @@ export class PgWorld {
 
   // Transactions. The lock comes first because the snapshot is taken by the first statement after it.
   async begin(calm = []) {
-    this.claimed = 0;
-    await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
+    this.claimed = new Map();
+    await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE; SET LOCAL lock_timeout = '700ms'; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
   }
   /**
    * Normally nobody waits: if another program changes the same row at the same moment, Retcon starts over.
    * After losing that race a few times it asks for a short quiet moment on the tables involved, and gives up before the server would suspect a deadlock.
    */
-  calming(names) {
+  calming(names, mode = 'SHARE ROW EXCLUSIVE') {
     const list = [...names].filter((n) => this.tables.has(n)).sort().map((n) => this.tables.get(n).full);
-    return list.length ? `SET LOCAL lock_timeout = '700ms'; LOCK TABLE ${list.join(', ')} IN SHARE ROW EXCLUSIVE MODE; SET LOCAL lock_timeout = '5s';` : '';
+    return list.length ? `SET LOCAL lock_timeout = '700ms'; LOCK TABLE ${list.join(', ')} IN ${mode} MODE; SET LOCAL lock_timeout = '700ms';` : '';
   }
   commit() { return this.raw.exec('COMMIT'); }
   rollback() { return this.raw.exec('ROLLBACK'); }
@@ -275,10 +295,14 @@ export class PgWorld {
   /** Have the checks and triggers that wait for the end of the transaction run now, as part of the action. */
   async settle(rec) {
     if (!this.deferred.length) return;
-    await this.raw.exec('SET CONSTRAINTS ALL IMMEDIATE');
+    const before = await this.scans(), far = async () => { for (const [oid, n] of await this.scans()) { const t = [...this.tables.values()].find((x) => x.oid === oid); if (t && n > (before.get(oid) ?? 0)) rec.reads.whole(t.name); } };
+    await this.raw.exec(this.redefer + ' SAVEPOINT late');
+    try { await this.raw.exec('SET CONSTRAINTS ALL IMMEDIATE'); } catch (e) { if (!e.again) { await this.raw.exec('ROLLBACK TO late; RELEASE late'); await far(); } throw e; }
+    await this.raw.exec('RELEASE late');
+    await far();
     rec.add(await this.drain());
     await this.madeBy(rec);
-    await this.raw.exec(`SET CONSTRAINTS ${this.deferred.join(', ')} DEFERRED`);
+    await this.raw.exec(this.redefer);
   }
   undo() { return this.raw.exec('ROLLBACK TO step; RELEASE step'); }
   async rewrite(fn, calm) {
@@ -371,10 +395,17 @@ export class PgWorld {
       if (e.again) throw e;
       await raw.exec('ROLLBACK TO one; RELEASE one');
       // It ran into a row that another program added just now, and that is not in the history yet. Then that came first.
-      if (!raw.locks && /^23(505|P01)$/.test(e.code) && Number((await (await raw.side()).all('SELECT count(*) FROM _retcon_changes')).rows[0][0]) > this.claimed) e.again = true;
+      if (!raw.locks && await this.behind(e)) e.again = true;
       else await far();
       throw e;
     }
+  }
+
+  /** Is this a clash with something that another program added to the same table since this transaction began? */
+  async behind(e) {
+    if (!/^23(505|P01)$/.test(e.code)) return false;
+    const mine = this.byName.get(e.schema + '\0' + e.table) ?? [], { rows } = await (await this.raw.side()).all('SELECT tbl, count(*)::int FROM _retcon_changes GROUP BY 1');
+    return rows.some(([t, n]) => mine.includes(t) && n > (this.claimed.get(t) ?? 0));
   }
 
   read(sql, params, { info, reach }) { return this.guarded(info, sql, params, reach); }
@@ -406,18 +437,20 @@ export class PgWorld {
 
   async drain(outside, net = new Map(), inserted = null, moves = null) {
     const { rows } = await this.raw.all('WITH d AS (DELETE FROM _retcon_changes RETURNING *) SELECT tbl, op, o, n FROM d ORDER BY seq');
-    if (outside) this.claimed += rows.length;
+    if (outside) this.count(rows);
     return this.net(rows, net, inserted, moves);
   }
 
   /** What other programs did, one transaction at a time, in the order in which they finished: [{ at, net, moves }]. When there are many, neighbours are taken together. */
   async others() {
     const { rows } = await this.raw.all('WITH d AS (DELETE FROM _retcon_changes RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8 FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq'), out = [];
-    this.claimed += rows.length;
+    this.count(rows);
     const by = [...Map.groupBy(rows, (r) => r[4]).values()], size = Math.ceil(by.length / 20);
     for (let i = 0; i < by.length; i += size) { const moves = [], some = by.slice(i, i + size).flat(); out.push({ at: Math.round(some.at(-1)[5]), net: this.net(some, new Map(), null, moves), moves }); }
     return out;
   }
+
+  count(rows) { for (const [t] of rows) this.claimed.set(t, (this.claimed.get(t) ?? 0) + 1); }
 
   net(rows, net, inserted, moves) {
     const put = (name, img, before, after) => {
@@ -462,7 +495,7 @@ export class PgWorld {
     const out = [];
     for (const l of this.fks) {
       if (![...l.child.has, ...l.parent.has].some((n) => tables.has(n))) continue;
-      const { rows } = await this.raw.all(`SELECT c.tableoid::int, (c.*)::text FROM ${l.child.full} c WHERE ${l.from.map((x) => `c.${q(x)} IS NOT NULL`).join(' AND ')} AND NOT EXISTS (SELECT 1 FROM ${l.parent.full} p WHERE ${l.from.map((x, i) => `p.${q(l.to[i])} = c.${q(x)}`).join(' AND ')}) LIMIT 20`);
+      const { rows } = await this.raw.all(`SELECT c.tableoid::int, (c.*)::text FROM ${l.child.full} c WHERE ${l.from.map((x) => `c.${q(x)} IS NOT NULL`).join(' AND ')} AND NOT EXISTS (SELECT 1 FROM ${l.parent.full} p WHERE ${l.from.map((x, i) => `p.${q(l.to[i])} = c.${q(x)}`).join(' AND ')})`);
       for (const [oid, r] of rows) { const t = [...this.tables.values()].find((x) => x.oid === oid); out.push({ table: t?.name ?? l.child.name, rowid: t && l.child.has.length === 1 ? this.keyOf(t, unrow(r)) : r, parent: l.parent.name }); }
     }
     return out;
@@ -481,7 +514,8 @@ export class PgWorld {
       if (up) await this.raw.all(`SELECT 1 ${match(l.parent, 'p', l.to)} FOR KEY SHARE OF p`, up);
       if (down) for (const [r] of (await (await this.raw.side()).all(`SELECT (c.*)::text ${match(l.child, 'c', l.from)}`, down)).rows) {
         const img = unrow(r);
-        if (!mine.has(l.child + '\0' + this.keyOf(this.tables.get(l.child), img)) && !(await this.row(l.child, img))) throw moved();
+        const here = await this.row(l.child, img), p = at(l.child, l.from);
+        if (!mine.has(l.child + '\0' + this.keyOf(this.tables.get(l.child), img)) && !(here && p.every((i) => here[i] === img[i]))) throw moved();
       }
     }
   }

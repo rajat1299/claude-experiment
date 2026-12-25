@@ -92,6 +92,11 @@ export class Retcon {
   async grown(was, now) {
     const { world } = this, old = Object.keys(was.tables), starts = (a, b) => a.every((x, i) => dump(x) === dump(b[i]));
     if (!old.every((n) => now.tables[n] && starts(was.tables[n].cols, now.tables[n].cols) && starts(was.tables[n].types, now.tables[n].types) && dump(was.tables[n].key) === dump(now.tables[n].key))) return false;
+    // Other defaults or other rules for the columns that were there already: what was done then would come out differently.
+    for (const n of old) {
+      const a = was.tables[n], b = now.tables[n], had = new Set((a.rules ?? []).map(dump)), has = new Set((b.rules ?? []).map(dump));
+      if (!starts(a.fills ?? [], b.fills ?? []) || [...had].some((r) => !has.has(r)) || (b.rules ?? []).some((r) => !had.has(dump(r)) && (r[1] ?? a.cols).some((c) => a.cols.includes(c)))) return false;
+    }
     const had = new Set(was.code.map(dump)), has = new Set(now.code.map(dump));
     if (was.code.some((c) => !has.has(dump(c))) || now.code.some((c) => c[0] === 'trigger' && !had.has(dump(c)) && was.tables[c[1]])) return false;
     if (!(await world.capturing(old))) return false;
@@ -221,7 +226,9 @@ export class Retcon {
     const others = await this.world.others(tables);
     for (const { net, moves } of others) {
       // Somebody gave a row another key. Remember which one it was.
-      for (const [t, from, to] of moves) { const a = net.get(t + '\0' + from), b = net.get(t + '\0' + to); if (a && !a[3] && b && !b[2] && b[3]) b[4] = from; }
+      const first = new Map();
+      for (const [t, from, to] of moves) { first.set(t + '\0' + to, first.get(t + '\0' + from) ?? from); first.delete(t + '\0' + from); }
+      for (const [to, from] of first) { const b = net.get(to), a = net.get(b?.[0] + '\0' + from); if (a?.[2] && !a[3] && b && !b[2] && b[3]) b[4] = from; }
     }
     await this.writeOutside(...others.map(({ net, at }) => [net, this.clock === Date.now ? at : this.clock()]));
     return true;
