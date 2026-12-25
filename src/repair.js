@@ -203,8 +203,11 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   const line = (await db(`SELECT ${LIGHT} FROM _retcon_log WHERE ended IS NULL AND pos >= ? ORDER BY pos`, [first]))
     .map((r) => ({ id: r[0], rev: r[1], pos: r[2], ts: r[3], actor: r[4], session: r[5], name: r[6], state: r[7], reads: load(r[8]) })).map((a) => ({ ...a, tables: a.reads.map((r) => r.t ?? r) }));
   for (const i of inserts) line.splice(line.findIndex((a) => a.pos > i.pos) < 0 ? line.length : line.findIndex((a) => a.pos > i.pos), 0, i);
-  const changesOf = async (a) => (a.inserted ? [] : load((await db('SELECT changes FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev]))[0][0]));
-  const full = async (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, ['error', 'code', 'note'].includes(c) ? rows[0][i] : load(rows[0][i])])))(
+  // Rows written down before a column was added are given that column, as the database did with the rows that were there.
+  const fit = (changes) => changes.map(([t, k, b, c]) => [t, k, rc.widen(t, b), rc.widen(t, c)]);
+  const changesOf = async (a) => (a.inserted ? [] : fit(load((await db('SELECT changes FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev]))[0][0])));
+  const full = async (a) => { const old = await row(a); return { ...old, changes: fit(old.changes) }; };
+  const row = async (a) => (a.inserted ? { input: a.input, ops: [], changes: [], pins: {}, effects: [], result: null, error: null } : (({ cols, rows }) => Object.fromEntries(cols.map((c, i) => [c, ['error', 'code', 'note'].includes(c) ? rows[0][i] : load(rows[0][i])])))(
     await world.raw.own('SELECT input,ops,changes,pins,effects,result,error,code,note,held FROM _retcon_log WHERE id=? AND rev=?', [a.id, a.rev])));
 
   const ids = await world.ids();
@@ -221,7 +224,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     // First try with only the tables it used last time; if it reaches further, bring everything up to date and start over.
     for (const wide of [false, true]) {
       if (wide) await pending.flush(); else await pending.flush(a.tables);
-      const rec = new Recorder(world, a, { pins: old.pins, freshId: ids.fresh });
+      const rec = new Recorder(world, a, { pins: old.pins, freshId: ids.fresh, width: world.raw.dialect === 'postgres' ? null : (t) => rc.widthAt(t, a.pos) });
       const saved = ids.save();
       let reachedPast = false;
       rec.guard = ({ tables, opaque }) => { if (opaque ? pending.tables.size : pending.has(tables)) { reachedPast = true; throw new Error('retcon: table not ready'); } };

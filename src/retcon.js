@@ -38,22 +38,76 @@ export class Retcon {
     this.world = new this.raw.World(this.raw);
     await this.world.loadSchema();
     if (await this.meta('installed') !== await this.world.fingerprint()) await this.install();
+    this.added = JSON.parse(await this.meta('added') ?? '{}');
     this.schemaVersion = await this.world.version();
   }
 
-  /** Start watching. A schema change ends the stretch of history that can be repaired, because old rows no longer fit. */
+  /** Start watching. New tables and added columns carry on the same history. Any other schema change ends the stretch that can be repaired, because old rows no longer fit. */
   async install() {
-    await this.world.installCapture();
-    await this.meta('floor', (await this.db('SELECT coalesce(max(pos),0) FROM _retcon_log'))[0][0]);
-    await this.meta('installed', await this.world.fingerprint());
+    const { world } = this, shape = await world.shape(), was = JSON.parse(await this.meta('shape') ?? 'null');
+    if (!was || !(await this.grown(was, shape))) {
+      await this.meta('floor', (await this.db('SELECT coalesce(max(pos),0) FROM _retcon_log'))[0][0]);
+      await this.meta('added', '{}');
+    }
+    await world.installCapture();
+    await this.meta('shape', JSON.stringify(shape));
+    await this.meta('installed', await world.fingerprint());
   }
 
-  /** Change the schema. Actions before this point can still be read, but no longer repaired. */
+  /** If the schema only gained things, write down what the new columns hold as one more change from outside, and say yes. */
+  async grown(was, now) {
+    const { world } = this, old = Object.keys(was.tables), starts = (a, b) => a.every((x, i) => dump(x) === dump(b[i]));
+    if (!old.every((n) => now.tables[n] && starts(was.tables[n].cols, now.tables[n].cols) && starts(was.tables[n].types, now.tables[n].types) && dump(was.tables[n].key) === dump(now.tables[n].key))) return false;
+    const had = new Set(was.code.map(dump)), has = new Set(now.code.map(dump));
+    if (was.code.some((c) => !has.has(dump(c))) || now.code.some((c) => c[0] === 'trigger' && !had.has(dump(c)) && was.tables[c[1]])) return false;
+    if (!(await world.capturing(old))) return false;
+    const wide = [];
+    for (const n of old) {
+      const t = world.tables.get(n), from = was.tables[n].cols.length, fills = [];
+      for (let i = from; i < t.cols.length; i++) fills.push(await world.fill(t, i));
+      if (fills.includes(undefined)) return false;
+      if (fills.length) wide.push({ t, from, fills });
+    }
+    await world.begin();
+    try {
+      const net = await world.drain(old);
+      this.added = JSON.parse(await this.meta('added') ?? '{}');
+      const pos = (await this.db('SELECT coalesce(max(pos),0) FROM _retcon_log'))[0][0];
+      for (const { t, from, fills } of wide) {
+        const a = this.added[t.name] ??= { first: from, fills: [], at: [] };
+        a.fills.push(...fills);
+        a.at.push([pos, from]);
+      }
+      for (const [id, [n, key, before, after]] of net) net.set(id, [n, key, this.widen(n, before), this.widen(n, after)]);
+      for (const { t, from, fills } of wide) for (const img of await world.filled(t, from, fills)) {
+        const key = world.keyOf(t, img), id = t.name + '\0' + key, prev = net.get(id);
+        net.set(id, [t.name, key, prev ? prev[2] : this.widen(t.name, img.slice(0, from)), img]);
+      }
+      if (net.size) await this.writeOutside(net);
+      await this.meta('added', JSON.stringify(this.added));
+      await world.commit();
+    } catch (e) { await world.rollback(); throw e; }
+    return true;
+  }
+
+  /** A row from before some columns were added, as it was right after. */
+  widen(table, img) {
+    const a = this.added[table];
+    return !img || !a || img.length >= a.first + a.fills.length ? img : [...img, ...a.fills.slice(img.length - a.first)];
+  }
+  /** How many columns a table had when the action at `pos` first ran, if fewer than now. */
+  widthAt(table, pos) { return this.added[table]?.at.find(([p]) => pos <= p)?.[1]; }
+
+  /** Change the schema. */
   migrate(sql) {
     return this.exclusive(async () => {
       await this.settleIn();
-      await this.world.uninstall();
-      await this.raw.exec(sql);
+      // SQLite refuses some changes while triggers are there. Those are also the ones that history cannot be carried across.
+      try { await this.raw.exec('BEGIN'); await this.raw.exec(sql); await this.raw.exec('COMMIT'); } catch {
+        try { await this.raw.exec('ROLLBACK'); } catch { /* the script ended it itself */ }
+        await this.world.uninstall();
+        await this.raw.exec(sql);
+      }
       await this.look();
     });
   }
@@ -126,13 +180,15 @@ export class Retcon {
   async claimOutside() {
     const tables = await this.world.unclaimed();
     if (!tables.length) return false;
-    const net = await this.world.drain(tables);
+    await this.writeOutside(await this.world.drain(tables));
+    return true;
+  }
+  async writeOutside(net) {
     const reads = new Reads();
     reads.changes(this.world, net.values());
     const rec = { reads, ops: [], changes: [...net.values()], pins: {}, effects: [] };
     const id = await this.nextId();
     await this.append({ id, rev: 0, pos: id, ts: this.clock(), actor: 'outside', session: null, name: '@outside', input: null, code: null, state: 'ok', error: null, result: null, rec, note: null });
-    return true;
   }
 
   /**
@@ -187,6 +243,7 @@ export class Retcon {
   plan(change, opts) { return this.exclusive(() => plan(this, change, opts)); }
 
   async settleIn() {
+    if (await this.world.version() !== this.schemaVersion) await this.look();
     await this.world.begin();
     try { await this.claimOutside(); await this.world.commit(); } catch (e) { await this.world.rollback(); throw e; }
   }

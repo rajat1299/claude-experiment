@@ -106,7 +106,7 @@ export class PgWorld {
     this.number ??= (await raw.all("SELECT current_setting('server_version_num')::int")).rows[0][0];
     if (this.number < 160000) throw new Error('Retcon needs PostgreSQL 16 or newer.');
     const rels = (await raw.all(`SELECT c.oid::int, CASE WHEN n.nspname=current_schema() THEN c.relname ELSE n.nspname||'.'||c.relname END, n.nspname, c.relname, c.relkind,
-        (SELECT json_agg(json_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attgenerated, a.attidentity, pg_get_expr(d.adbin,d.adrelid), pg_get_serial_sequence(quote_ident(n.nspname)||'.'||quote_ident(c.relname), a.attname), format_type(a.atttypid,NULL)) ORDER BY a.attnum)
+        (SELECT json_agg(json_build_array(a.attname, format_type(a.atttypid,a.atttypmod), a.attgenerated, a.attidentity, pg_get_expr(d.adbin,d.adrelid), pg_get_serial_sequence(quote_ident(n.nspname)||'.'||quote_ident(c.relname), a.attname), format_type(a.atttypid,NULL), NOT a.attnotnull, CASE WHEN a.atthasmissing THEN (a.attmissingval::text::text[])[1] END) ORDER BY a.attnum)
            FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),
         (SELECT json_agg((SELECT a.attname FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum=k) ORDER BY o) FROM pg_index i, unnest(i.indkey) WITH ORDINALITY u(k,o) WHERE i.indrelid=c.oid AND i.indisprimary),
         (SELECT json_agg(p.relid::oid::int) FROM pg_partition_tree(c.oid) p WHERE c.relkind='p' AND p.isleaf),
@@ -123,7 +123,7 @@ export class PgWorld {
       if (kind === 'p') continue;
       const names = cols.map((c) => c[0]);
       const t = {
-        name, schema, rel, oid, full: `${q(schema)}.${q(rel)}`, cols: names, types: cols.map((c) => c[1]), base: cols.map((c) => c[6]),
+        name, schema, rel, oid, full: `${q(schema)}.${q(rel)}`, cols: names, types: cols.map((c) => c[1]), fills: cols.map((c) => [c[7] && !c[2] && !c[3] && !c[4], c[8]]), base: cols.map((c) => c[6]),
         stored: names.filter((_, i) => !cols[i][2]), key: (pk ?? []).map((c) => names.indexOf(c)), busy,
         // Columns the database fills in by itself: [column, sequence or '' for a random value].
         made: cols.filter((c) => c[3] || /\bnextval\(|\b(gen_random_uuid|uuid\w*|random|clock_timestamp|statement_timestamp|timeofday)\(/.test(c[4] ?? '')).map((c) => [c[0], c[5] ?? /nextval\('(.+?)'::regclass\)/.exec(c[4] ?? '')?.[1]?.replaceAll("''", "'") ?? '']),
@@ -144,6 +144,19 @@ export class PgWorld {
   }
 
   find(name) { const n = name.toLowerCase(), hits = [...this.tables.values()].filter((t) => t.name.toLowerCase() === n || `${t.schema}.${t.rel}`.toLowerCase() === n); return hits.length === 1 ? hits[0] : undefined; }
+
+  /** What old rows and old statements depend on: columns in order, and code that runs by itself. */
+  async shape() {
+    const code = (await this.raw.all(`SELECT 'trigger', n.nspname||'.'||c.relname, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE NOT t.tgisinternal AND t.tgname !~ '^~?_retcon_'
+      UNION ALL SELECT 'view', schemaname||'.'||viewname, definition FROM pg_views WHERE schemaname NOT IN ('pg_catalog','information_schema') ORDER BY 1,2,3`)).rows;
+    return { tables: Object.fromEntries([...this.tables.values()].map((t) => [t.name, { cols: t.cols, types: t.types, key: t.key }])), code: code.map(([k, on, def]) => [k, this.byName.get(on.replace('.', '\0'))?.[0] ?? on, def]) };
+  }
+  async capturing(names) {
+    const on = new Set((await this.raw.all("SELECT tgrelid::int FROM pg_trigger WHERE tgname='_retcon_c' AND tgenabled <> 'D'")).rows.map((r) => r[0]));
+    return names.every((n) => on.has(this.tables.get(n).oid));
+  }
+  async fill(t, i) { const [free, d] = t.fills[i]; return d ?? (free ? null : undefined); }
+  async filled(t, from, fills) { return (await this.raw.all(`SELECT (x.*)::text FROM ${t.full} x WHERE ${fills.map((_, k) => `x.${q(t.cols[from + k])}::text IS DISTINCT FROM $${k + 1}`).join(' OR ')}`, fills)).rows.map((r) => unrow(r[0])); }
 
   async fingerprint() {
     return (await this.raw.all(`SELECT md5(string_agg(x, '|' ORDER BY x)) FROM (

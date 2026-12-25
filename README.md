@@ -18,35 +18,37 @@ In [the recorded rescue](examples/rescue), ten real agents took 86 actions betwe
 
 ## Try it
 
-You need Node 22.16 or newer. SQLite is built in, so there is nothing to install.
+The [demo page](https://claude.ai/artifact/4vtpgCs3729H2HtMNzK9PR) runs all of this in your browser. On your own machine you need Node 22.16 or newer. SQLite is built in, so there is nothing else to install.
 
 ```sh
 git clone https://github.com/rajat1299/claude-experiment retcon && cd retcon
-node src/cli.js demo shop.db       # a small shop with a mistake in its past
-node src/cli.js studio shop.db     # look around in the browser
+npm link                                        # gives you the retcon command
+
+retcon demo shop.db                             # a small shop with a mistake in its past
+retcon studio shop.db --code examples/company.js
 ```
 
-Every command shows what would happen and changes nothing until you add `--apply`.
+The demo prints which action is the mistake. An agent mixed up two kettles, so give it the right one and see what follows:
 
 ```sh
-node src/cli.js log shop.db
-node src/cli.js undo shop.db 65
-node src/cli.js undo shop.db 65 --apply
-node src/cli.js letters shop.db    # what went out that is now wrong
+retcon show shop.db 65
+retcon amend shop.db 65 '{"product": "alta"}' --code examples/company.js
 ```
+
+`undo`, `amend`, `restore`, `distrust` and `back` only show what would happen until you add `--apply`. `--code` is there because the shop's agents are plain functions, and Retcon needs them to do their work again. Agents that work with SQL need no code.
 
 ## Use it on your own database
 
 ```sh
-node src/cli.js init app.db
+retcon init app.db
 ```
 
-This adds tables and triggers whose names start with `_retcon_`, and leaves yours alone. Writes from programs that have never heard of Retcon are recorded too, as made by `outside`.
+This adds tables and triggers whose names start with `_retcon_`, and leaves yours alone. Writes from programs that have never heard of Retcon are recorded too, as made by `outside`. `retcon forget app.db --apply` removes every trace.
 
-**PostgreSQL** 16 or newer works the same way. Run `npm ci` first, then give an address instead of a file. `env:DATABASE_URL` keeps the password out of your shell history.
+**PostgreSQL** 16 or newer works the same way. Run `npm ci` first, then give an address instead of a file. `env:DATABASE_URL` keeps the password out of your shell history. Statements use `$1` where SQLite has `?`.
 
 ```sh
-node src/cli.js init env:DATABASE_URL
+retcon init env:DATABASE_URL
 ```
 
 The database user must own the tables (it creates triggers on them), and a repair needs one extra permission, which an administrator grants once:
@@ -65,7 +67,30 @@ Any agent that speaks MCP gets tools to look, change and send, and does not need
 { "command": "node", "args": ["retcon/src/cli.js", "mcp", "app.db", "--as", "Dispatcher"] }
 ```
 
-Agents that work from a shell can use `look`, `do` and `send` (see `--help`). After a repair, `questions` lists the decisions that have to be made again, with everything the agent saw then and would see now, and `decide` takes the answer. With `--ask "your command"` Retcon asks by itself while it works out the repair.
+Agents that work from a shell can use `look`, `do` and `send` (see `retcon --help`).
+
+### Repairing
+
+```sh
+retcon log app.db                                                  # what happened
+retcon why app.db shift 12                                         # who shaped this row
+retcon amend app.db 2 '{"sql": "UPDATE …"}' --apply --reason "misread the permit"
+retcon status app.db                                               # what is left to do
+```
+
+**Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON.
+
+```sh
+retcon amend app.db 2 '{"sql": "UPDATE …"}' --ask ./ask-my-model.sh --apply
+```
+
+**Messages.** What agents `send` is written down first and goes out when you deliver it, so a repair can still correct what has not left yet. `retcon letters` lists what did leave and is wrong now.
+
+```sh
+retcon deliver app.db email --with ./send-email.sh                 # one message on stdin each time
+```
+
+**Second thoughts.** `retcon repairs` lists what was repaired. `retcon back app.db 3` undoes repair 3 and any after it. Questions that no longer apply close by themselves.
 
 ### Code
 
@@ -80,14 +105,15 @@ async makePlan(c, { plant }) {
 }
 ```
 
+The context has `one` and `query` for reading, `exec` for writing, `observe` for anything from outside such as a model's answer, `effect` for anything that leaves, `now`, `random` and `id` for values that must be the same when it runs again, and `say` to give the action a readable title. Messages are told apart by their `to`. If one action sends several to the same person, pass `{ key }` as the last argument.
+
 ```js
-const plan = await rc.plan({ remove: [1] });   // or amend, insert, patch, distrust, restore
+const plan = await rc.plan({ remove: [1] });   // or amend, insert, patch, distrust, restore, back
 plan.entries;                                  // what happens to each action that was looked at
 plan.outside;                                  // what the world was told that is no longer true
 await plan.apply({ by: 'me', reason: 'the guide was wrong' });
 ```
 
-A repair is itself recorded, and `restore` puts a removed action back.
 
 ## How it works
 
@@ -120,8 +146,9 @@ That repair had to look at 6 of the 4,990 later actions on SQLite, and 1 of 1,99
 * **It only knows what went through it.** If an agent read something on a web page, or remembered it from another conversation, Retcon cannot tell that it mattered. Agents are asked to look things up in the database for that reason. An outside program's writes are recorded, but not what it read: they are carried over as they were, and put up as a question if they no longer fit.
 * **It cannot unsend.** It tells you what to correct.
 * **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, which keeps this small.
+* **It questions a whole conversation at a time.** Once an agent has seen something that is different now, any later decision in the same session might rest on it. Retcon sorts them by whether they mention what changed, but that is a guess to help you, so it asks about all of them.
 * **Recording is in order.** Actions through Retcon run one at a time. Other programs are not held up except briefly, when a repair has lost the race to them three times.
-* **Changing the schema** is supported between repairs (`migrate` in code), but an action from before the change is replayed against today's tables.
+* **Schema changes:** history carries on across new tables and added columns. Dropping, renaming or retyping a column, or changing a trigger, ends the stretch that can be repaired. Earlier actions can still be read.
 * PostgreSQL: every watched table needs a primary key, and statements that use `random()`, `nextval()` or read tables Retcon does not watch are refused. SQLite: one computer, one file.
 * History is kept forever for now. There is no pruning.
 * This is a young prototype, made in two days. Try it on a copy first.
@@ -130,7 +157,7 @@ That repair had to look at 6 of the 4,990 later actions on SQLite, and 1 of 1,99
 
 The idea of repairing the past selectively is not new, and this project owes a lot to it. [Warp](https://people.csail.mit.edu/nickolai/papers/chandra-warp.pdf) (Chandra et al., SOSP 2011) and Retro (Kim et al., OSDI 2010) did it for web applications and operating systems after a break-in, and [Ancora](https://arxiv.org/abs/2510.07806) does it for today's web applications. [Ultraverse](https://arxiv.org/abs/2211.05327) asks what-if questions of database history. For agents, there is recent work on [recovering from faulty memories](https://arxiv.org/abs/2608.10502) and the [RETRACT-DB](https://github.com/saeidsheikhi/RETRACT-DB) prototype. Rubrik and Eon sell rollback for agent actions that keeps later edits.
 
-What Retcon adds is the agent's side of it: a past decision, by a person or a model, is put in question only if what it saw would have been different, and then it is asked again with exactly that difference in front of it.
+What Retcon adds is the agent's side of it: a past decision, by code, a person or a model, is put in question only if what it saw would have been different, and then it is asked again with exactly that difference in front of it.
 
 ## Finding your way around
 

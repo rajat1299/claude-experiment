@@ -206,7 +206,7 @@ try {
     const wrong = await live(rc);
     await rc.close();
     const code = new URL('../examples/company.js', import.meta.url).pathname;
-    console.log(`Made ${file}. Action ${wrong} is the mistake: an agent recalled the Alto kettle, but the supplier meant the Alta.\n\nTry:\n  retcon show ${file} ${wrong}\n  retcon undo ${file} ${wrong} --code ${code}\n  retcon studio ${file} --code ${code}`);
+    console.log(`Made ${file}. Action ${wrong} is the mistake: an agent recalled the Alto kettle, but the supplier meant the Alta.\n\nTry:\n  retcon show ${file} ${wrong}\n  retcon amend ${file} ${wrong} '{"product": "alta"}' --code ${code}\n  retcon studio ${file} --code ${code}`);
   } else {
     if (cmd === 'init' && !/^postgres(ql)?:/.test(where) && !(await import('node:fs')).existsSync(where)) throw new Error(`There is no file at ${file}.`);
     const rc = cmd === 'init' ? await open(where) : await reopen(where, { code: o.code });

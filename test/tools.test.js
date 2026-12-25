@@ -136,18 +136,33 @@ test('studio: works with the key, and only from this computer', async () => {
   server.close(); await rc.close();
 });
 
-test('a schema change starts a new stretch of history', async () => {
-  const f = existing(), rc = await open(f, { handlers: { set: (c, { price }) => c.exec("UPDATE product SET price=? WHERE id='mug'", [price]).then(() => null) } });
-  await rc.act('set', { price: 1 });
-  await rc.migrate('ALTER TABLE product ADD COLUMN colour TEXT');
-  await rc.act('set', { price: 3 });
-  await assert.rejects(rc.plan({ remove: [1] }), /schema change/);
-  const p = await rc.plan({ remove: [2] });
+test('history carries on across new tables and added columns, and stops at other schema changes', async () => {
+  const f = existing(), rc = await open(f, { handlers: {
+    set: (c, { id, price }) => c.exec('UPDATE product SET price=? WHERE id=?', [price, id]).then(() => null),
+    async add(c, { id }) { const { price } = await c.one("SELECT * FROM product WHERE id='mug'"); await c.exec('INSERT INTO product VALUES(?,?,?)', [id, price + 1, 0]); return price; },
+    gone: (c, { id }) => c.exec('DELETE FROM product WHERE id=?', [id]).then(() => null) } });
+  const all = () => rc.raw.all('SELECT * FROM product ORDER BY id').rows;
+  await rc.act('set', { id: 'mug', price: 1 });
+  await rc.act('add', { id: 'pot' });
+  await rc.act('add', { id: 'cup' });
+  await rc.act('gone', { id: 'grinder' });
+  // Somebody else's migration, behind our back: a column, a value in it for one row, and an edit on the way.
+  new DatabaseSync(f).exec("ALTER TABLE product ADD COLUMN colour TEXT NOT NULL DEFAULT 'grey'; UPDATE product SET colour='red' WHERE id='pot'; UPDATE product SET stock=9 WHERE id='cup'; CREATE TABLE extra(id INTEGER PRIMARY KEY, x)");
+  await rc.act('set', { id: 'cup', price: 7 });
+  await rc.migrate('ALTER TABLE product ADD COLUMN size INT');
+  assert.deepEqual(all(), [['cup', 7, 9, 'grey', null], ['mug', 1, 50, 'grey', null], ['pot', 2, 0, 'red', null]]);
+  const p = await rc.plan({ remove: [1, 4] });
+  assert.deepEqual(p.entries.map((e) => [e.id, e.outcome]), [[1, 'removed'], [2, 'changed'], [3, 'changed'], [4, 'removed'], [5, 'adjusted'], [6, 'stands']].filter(([id]) => p.entries.some((e) => e.id === id)));
   await p.apply();
-  assert.equal(rc.raw.all("SELECT price FROM product WHERE id='mug'").rows[0][0], 1);
-  new DatabaseSync(f).exec('CREATE TABLE extra(id INTEGER PRIMARY KEY, x)'); // behind our back
-  await rc.act('set', { price: 5 });
-  await assert.rejects(rc.plan({ remove: [3] }), /schema change/);
+  assert.deepEqual(all(), [['cup', 7, 9, 'grey', null], ['grinder', 389, 10, 'grey', null], ['mug', 14, 50, 'grey', null], ['pot', 15, 0, 'red', null]]);
+  await (await rc.plan({ back: 1 })).apply();
+  assert.deepEqual(all(), [['cup', 7, 9, 'grey', null], ['mug', 1, 50, 'grey', null], ['pot', 2, 0, 'red', null]]);
+
+  await rc.migrate('ALTER TABLE product RENAME COLUMN stock TO left_over');
+  await assert.rejects(rc.plan({ remove: [1] }), /schema change/);
+  await rc.act('set', { id: 'mug', price: 5 });
+  await (await rc.plan({ remove: [(await rc.history()).at(-1).id] })).apply();
+  assert.equal(all()[1][1], 1);
   await rc.close();
 });
 

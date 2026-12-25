@@ -9,6 +9,7 @@ export async function fromScratch(db, schema, handlers, line) {
   db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;' + schema);
   const effects = [], states = {};
   for (const a of line) {
+    if (a.gone) { a.ddl?.forEach((sql) => db.exec(sql)); continue; }
     const mine = [];
     let ids = 0;
     const all = (sql, p) => { const { cols, rows } = db.all(sql, p); return rows.map((r) => Object.fromEntries(cols.map((c, i) => [c, r[i]]))); };
@@ -24,6 +25,7 @@ export async function fromScratch(db, schema, handlers, line) {
     };
     db.exec('BEGIN');
     try { await handlers[a.name](ctx, a.input); db.exec('COMMIT'); effects.push(...mine); states[a.id] = 'ok'; } catch (e) { db.exec('ROLLBACK'); states[a.id] = 'failed: ' + e.message; }
+    a.ddl?.forEach((sql) => db.exec(sql));
   }
   return { db, effects: Object.fromEntries(effects.map((e) => [e.id, dump(e.payload)])), states };
 }

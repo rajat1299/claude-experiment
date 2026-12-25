@@ -6,8 +6,8 @@ import { Reads } from './reads.js';
  * An action may only touch the world through this object, which is what makes it replayable.
  */
 export class Recorder {
-  constructor(world, action, { pins = {}, freshId = null, memo = null, registry = {} } = {}) {
-    Object.assign(this, { world, action, oldPins: pins, freshId, memo, registry });
+  constructor(world, action, { pins = {}, freshId = null, memo = null, width = null } = {}) {
+    Object.assign(this, { world, action, oldPins: pins, freshId, memo, width });
     this.ops = [];
     this.net = new Map();
     this.effects = [];
@@ -43,22 +43,22 @@ export class Recorder {
   /** Statements run one at a time, in the order they were asked for, even if a handler does not wait for each. */
   attempt(op, run) {
     const go = async () => {
-      const info = await this.world.inspect(op.sql);
-      this.guard?.(info);
-      if (op.k === 'q' && info.writes.length) throw new Error('query() is for reading. Use exec() to change data.');
       this.ops.push(op);
-      const reach = (t) => this.reads.whole(t);
+      const sql = this.width ? asThen(op.sql, this.world, this.width) : op.sql, reach = (t) => this.reads.whole(t);
+      let info = null, net = null;
+      this.reached = [];
       try {
-        const { r, net } = await run({ info, reach });
-        op.r = r;
-        this.reads.statement(this.world, info, op.sql, op.p, net);
-        return r;
+        info = await this.world.inspect(sql);
+        this.reached = info.tables;
+        this.guard?.(info);
+        if (op.k === 'q' && info.writes.length) throw new Error('query() is for reading. Use exec() to change data.');
+        ({ r: op.r, net } = await run({ info, reach, sql }));
+        return op.r;
       } catch (e) {
         op.e = e.message;
         if (e.again) this.again = e;
-        this.reads.statement(this.world, info, op.sql, op.p, null);
         throw e;
-      }
+      } finally { if (info) this.reads.statement(this.world, info, sql, op.p, net); }
     };
     const turn = this.turn.then(go);
     this.turn = turn.catch(() => {});
@@ -66,13 +66,13 @@ export class Recorder {
   }
 
   async query(sql, params = []) {
-    const r = await this.attempt({ k: 'q', sql, p: params }, async (how) => { const { cols, rows } = await this.world.read(sql, params, how); return { r: { c: cols, v: rows }, net: new Map() }; });
+    const r = await this.attempt({ k: 'q', sql, p: params }, async (how) => { const { cols, rows } = await this.world.read(how.sql, params, how); return { r: { c: cols, v: rows }, net: new Map() }; });
     return { cols: r.c, rows: r.v };
   }
 
   exec(sql, params = []) {
     return this.attempt({ k: 'x', sql, p: params }, async (how) => {
-      const { r, net } = await this.world.run(sql, params, this, how);
+      const { r, net } = await this.world.run(how.sql, params, this, how);
       for (const [id, c] of net) {
         const prev = this.net.get(id);
         this.net.set(id, prev ? [c[0], c[1], prev[2], c[3]] : c);
@@ -120,12 +120,29 @@ export class Recorder {
       let e;
       try { if (old.k === 'q') await this.query(old.sql, old.p); else await this.exec(old.sql, old.p); } catch (err) { e = err.message; }
       const now = this.ops.at(-1);
-      if (compare && !(e === old.e && this.world.sameAnswer(old.sql, now.r, old.r, same))) return { sql: old.sql, params: old.p, tables: (await this.world.inspect(old.sql)).tables, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
+      if (now.r?.v && old.r?.v) now.r = narrow(now.r, old.r.c);
+      if (compare && !(e === old.e && this.world.sameAnswer(old.sql, now.r, old.r, same))) return { sql: old.sql, params: old.p, tables: this.reached, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
     }
     return null;
   }
 
   get changes() { return [...this.net.values()].filter(([, , b, a]) => !same(b, a)); }
+}
+
+/** A table that has gained columns since answers more to SELECT *. Compare only what was there to see at the time. */
+function narrow(r, cols) {
+  if (r.c.length <= cols.length || new Set(r.c).size < r.c.length) return r;
+  const at = cols.map((c) => r.c.indexOf(c));
+  return at.includes(-1) ? r : { ...r, c: cols, v: r.v.map((row) => at.map((i) => row[i])) };
+}
+
+/** INSERT INTO t VALUES(…) meant the columns t had when it was written. PostgreSQL reads it that way by itself, SQLite refuses. */
+function asThen(sql, world, width) {
+  const m = /^((?:\s|--[^\n]*\n|\/\*[^]*?\*\/)*(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+)((?:"[^"]+"|\w+)(?:\s*\.\s*(?:"[^"]+"|\w+))?)(?=\s*(?:values|select|with)\b)/i.exec(sql);
+  const t = m && world.find(m[2].replace(/"|\s/g, '')), n = t && width(t.name);
+  if (!n || n >= t.cols.length) return sql;
+  const cols = t.cols.slice(0, n).filter((c) => c !== 'rowid' || t.auto !== 'rowid');
+  return `${m[1]}${m[2]}(${cols.map((c) => `"${c.replaceAll('"', '""')}"`).join(',')})${sql.slice(m[0].length)}`;
 }
 
 export const memoOf = (ops) => {

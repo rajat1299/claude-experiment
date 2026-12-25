@@ -29,6 +29,8 @@ export function openNode(path = ':memory:') {
       return { cols: s.columns().map((c) => c.name), rows };
     },
     exec: (sql) => db.exec(sql),
+    /** A prepared statement goes on giving the columns a table had when it was prepared. */
+    fresh: () => cache.clear(),
     /** A private copy that keeps rowids. Copies pages, so it is quick even for large files. */
     async fork() {
       const dir = mkdtempSync(join(tmpdir(), 'retcon-'));

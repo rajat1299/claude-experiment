@@ -29,6 +29,7 @@ export function openSqljs(SQL, bytes) {
       } finally { s.reset(); }
     },
     exec: (sql) => { db.exec(sql); },
+    fresh() { for (const s of cache.values()) s.free(); cache.clear(); },
     fork: async () => openSqljs(SQL, bytesOf()),
     export: bytesOf,
     close() { cache.clear(); db.close(); },

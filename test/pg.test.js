@@ -214,3 +214,28 @@ test('Postgres: other programs write at full speed while actions run and history
   console.log(`  ${total} writes by other programs, ${(await rc.history({ limit: 1e6 })).length} actions on record, ${ids.length} repairs in the middle of it`);
   await second.close(); await rc.close();
 });
+
+test('Postgres: history carries on when somebody adds a column, and stops when they drop one', { skip }, async () => {
+  const url = await fresh(), rc = await open(url, { schema: "CREATE TABLE place(id text PRIMARY KEY, day int, at timestamptz DEFAULT now()); INSERT INTO place VALUES('ridge',1),('gully',2),('tarn',3)", handlers: {
+    set: (c, { id, day }) => c.exec('UPDATE place SET day=$1 WHERE id=$2', [day, id]).then(() => null),
+    async copy(c, { id }) { const x = await c.one("SELECT * FROM place WHERE id='ridge'"); await c.exec('INSERT INTO place VALUES($1,$2)', [id, Number(x.day) + 1]); },
+    gone: (c, { id }) => c.exec('DELETE FROM place WHERE id=$1', [id]).then(() => null) } });
+  const other = await openPg(url), all = async () => (await other.all('SELECT id, day, colour, size FROM place ORDER BY id')).rows.map((r) => r.join(' '));
+  await rc.act('set', { id: 'ridge', day: 5 });
+  await rc.act('copy', { id: 'camp' });
+  await rc.act('gone', { id: 'tarn' });
+  await other.exec("ALTER TABLE place ADD COLUMN colour text NOT NULL DEFAULT 'grey'; UPDATE place SET colour='red' WHERE id='camp'; CREATE TABLE extra(id int PRIMARY KEY)");
+  await other.exec("UPDATE place SET day=9 WHERE id='gully'");
+  await rc.act('set', { id: 'camp', day: 7 });
+  await rc.migrate('ALTER TABLE place ADD COLUMN size int');
+  assert.deepEqual(await all(), ['camp 7 red ', 'gully 9 grey ', 'ridge 5 grey ']);
+  const p = await rc.plan({ remove: [1, 3] });
+  assert.equal(p.entries.find((e) => e.name === 'copy').error, null);
+  await p.apply();
+  assert.deepEqual(await all(), ['camp 7 red ', 'gully 9 grey ', 'ridge 1 grey ', 'tarn 3 grey ']);
+  await (await rc.plan({ back: 1 })).apply();
+  assert.deepEqual(await all(), ['camp 7 red ', 'gully 9 grey ', 'ridge 5 grey ']);
+  await other.exec('ALTER TABLE place DROP COLUMN day');
+  await assert.rejects(rc.plan({ remove: [1] }), /schema change/);
+  await other.close(); await rc.close();
+});

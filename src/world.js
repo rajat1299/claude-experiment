@@ -20,6 +20,7 @@ export class World {
     const { raw } = this;
     raw.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON');
     this.unclaimedSql = null;
+    raw.fresh();
     this.tables.clear();
     this.touched.clear();
     this.roots = new Map();
@@ -36,7 +37,9 @@ export class World {
       // With no primary key the hidden rowid is the row's identity, so it travels as an extra column.
       const images = pk.length ? cols : ['rowid', ...cols];
       this.tables.set(name, {
-        name, cols: images, sql,
+        name, cols: images, sql, types: [...(pk.length ? [] : ['rowid']), ...info.map((c) => c[2])],
+        // For columns added later: [may it be empty, its default].
+        fills: [...(pk.length ? [] : [null]), ...info.map((c) => [!c[3], c[4]])],
         key: pk.length ? pk.map((c) => cols.indexOf(c[1])) : [0],
         auto: alias ?? (pk.length ? null : 'rowid'),
         // Rows have an unseen place in the table, and a SELECT without ORDER BY gives them back in that order.
@@ -89,6 +92,18 @@ export class World {
 
   find(name) { const n = name.toLowerCase().replace(/^main\./, ''); return [...this.tables.values()].find((t) => t.name.toLowerCase() === n); }
 
+  /** What old rows and old statements depend on: columns in order, and code that runs by itself. */
+  async shape() {
+    const code = this.raw.all("SELECT type, tbl_name, sql FROM sqlite_schema WHERE type IN ('trigger','view') AND name NOT LIKE '\\_retcon\\_%' ESCAPE '\\'").rows;
+    return { tables: Object.fromEntries([...this.tables.values()].map((t) => [t.name, { cols: t.cols, types: t.types, key: t.key }])), code };
+  }
+  /** Is every change to these tables still being caught? Rebuilding a table loses its triggers. */
+  async capturing(names) { return names.every((n) => 'iud'.split('').every((ev) => this.raw.all('SELECT 1 FROM sqlite_schema WHERE type=\'trigger\' AND name=? AND tbl_name=?', [`_retcon_${ev}_${n}`, n]).rows.length)); }
+  /** The value an added column has in rows from before it was added. Undefined if there is no single one. */
+  async fill(t, i) { const [free, d] = t.fills[i]; return d == null ? (free ? null : undefined) : this.raw.all(`SELECT ${d}`).rows[0][0]; }
+  /** Rows of a table where some of these columns hold something else than their fill. */
+  async filled(t, from, fills) { return this.raw.all(`SELECT ${t.cols.map(q).join(',')} FROM ${q(t.name)} WHERE ${fills.map((_, k) => `${q(t.cols[from + k])} IS NOT ?`).join(' OR ')}`, fills).rows; }
+
   async fingerprint() { return String(hash(dump([...this.tables.values()].map((t) => t.sql)))); }
   async version() { return this.raw.all('PRAGMA schema_version').rows[0][0]; }
 
@@ -127,9 +142,10 @@ export class World {
   /** Collect and clear captured changes, reduced to one [table, key, before, after] per row. `inserted` keeps raw insert order. */
   async drain(tables, net = new Map(), inserted = null) {
     for (const name of tables) {
-      const t = this.tables.get(name), w = t.cols.length, shadow = q('_retcon_c_' + name);
+      const t = this.tables.get(name), shadow = q('_retcon_c_' + name);
       const { rows } = this.raw.all(`SELECT * FROM ${shadow} ORDER BY seq`);
       if (!rows.length) continue;
+      const w = (rows[0].length - 2) / 2; // narrower than the table right after a column was added
       this.raw.all(`DELETE FROM ${shadow}`);
       const put = (img, before, after) => {
         const key = this.keyOf(t, img), id = name + '\0' + key, prev = net.get(id);
