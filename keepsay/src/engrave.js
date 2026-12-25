@@ -47,7 +47,7 @@ function blur(a, w, h, r) {
 export function paint(cells, ink, w, h, px) {
   const W = Math.round((w + 2 * PAD) * px), H = Math.round((h + 2 * PAD) * px);
   const data = new Uint8ClampedArray(W * H).fill(255);
-  const SS = px >= 12 ? 1 : px >= 6 ? 2 : 4;
+  const SS = px >= 12 ? 2 : 4;
   const f0 = MARGIN, f1 = MARGIN + FRAME;
   const at = (x, y) => ink[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))];
   for (let Y = 0; Y < H; Y++) for (let X = 0; X < W; X++) {

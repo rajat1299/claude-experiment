@@ -1,0 +1,378 @@
+import { GRIDS, plan, maxSeconds, cellFrames } from './src/layout.js';
+import { PAD } from './src/engrave.js';
+import { makePDF } from './src/pdf.js';
+
+const $ = (id) => document.getElementById(id);
+const RATE = 24000, HOP = 1920;
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+// ---- the worker ----
+const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+const jobs = new Map();
+let nextJob = 1;
+worker.onmessage = ({ data }) => {
+  const j = jobs.get(data.job);
+  if (!j) return;
+  if (data.note) return j.note?.(data.note);
+  jobs.delete(data.job);
+  data.error ? j.no(new Error(data.error)) : j.yes(data.out);
+};
+worker.onerror = () => { for (const j of jobs.values()) j.no(new Error('This browser could not start the reader.')); jobs.clear(); };
+const ask = (op, args, note) => new Promise((yes, no) => { const job = nextJob++; jobs.set(job, { yes, no, note }); worker.postMessage({ job, op, args }); });
+const progress = (el) => (n) => {
+  const mb = (v) => Math.round(v / 1e6);
+  el.textContent = n.kind === 'fetch' ? `Fetching the voice model, only this once: ${mb(n.at)} of ${mb(n.total)} MB` : n.kind === 'encode' ? 'Listening to the recording…' : 'Turning strokes back into sound…';
+};
+
+// ---- sound ----
+let ctx, playing;
+const sound = () => { ctx ||= new AudioContext(); ctx.resume(); return ctx; };
+const stop = () => { playing?.stop(); };
+function play(pcm, button, frame) {
+  stop();
+  const a = sound(), buf = a.createBuffer(1, pcm.length, RATE), src = a.createBufferSource(), label = button.textContent;
+  buf.copyToChannel(pcm, 0); src.buffer = buf; src.connect(a.destination);
+  const t0 = a.currentTime + 0.05;
+  let raf;
+  const end = () => { if (playing?.src !== src) return; playing = null; cancelAnimationFrame(raf); button.textContent = label; frame?.(-1); };
+  playing = { src, button, stop() { try { src.stop(); } catch { /* already over */ } end(); } };
+  src.onended = end;
+  src.start(t0);
+  button.textContent = 'Stop';
+  const tick = () => { frame?.((a.currentTime - t0) * RATE / HOP); raf = requestAnimationFrame(tick); };
+  if (frame) tick();
+}
+/** Wire a button that prepares a sound, plays it, and stops it when pressed again. */
+function speaker(button, status, prepare, frame) {
+  button.addEventListener('click', async () => {
+    if (playing?.button === button) return stop();
+    stop(); sound(); button.disabled = true;
+    try { const pcm = await prepare(progress(status)); button.disabled = false; if (pcm) play(pcm, button, frame); } catch (e) { console.error(e); status.textContent = `That didn’t work: ${e.message}. Try again.`; } finally { button.disabled = false; }
+  });
+}
+
+/** Light up the strokes that hold the moment being heard. */
+function glower(canvas, get) {
+  const g = canvas.getContext('2d');
+  let by, from, last = -1;
+  return (f) => {
+    const r = get();
+    if (f < 0 || !r?.when || calm.matches) { canvas.width = canvas.width; last = -1; return; }
+    const { w, h } = GRIDS[r.id], k = 4;
+    if (from !== r.when) { from = r.when; by = Array.from({ length: Math.ceil(r.seconds * 12.5) }, () => []); r.when.forEach((t, i) => { if (t >= 0) by[t].push(i); }); }
+    if (Math.floor(f * 2) === last) return;
+    last = Math.floor(f * 2);
+    const W = (w + 2 * PAD) * k, H = (h + 2 * PAD) * k;
+    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; } else g.clearRect(0, 0, W, H);
+    const now = Math.floor(f);
+    for (let age = 5; age >= 0; age--) {
+      g.fillStyle = age ? `rgba(255,190,0,${0.75 - age * 0.12})` : '#ff3b1d';
+      const s = age ? 5 : 9, o = (s - k) / 2;
+      for (const i of by[now - age] || []) g.fillRect((i % w + PAD) * k - o, (Math.floor(i / w) + PAD) * k - o, s, s);
+    }
+  };
+}
+
+// ---- pictures ----
+const greyOf = (im) => { const n = im.width * im.height, d = im.data, g = new Uint8ClampedArray(n); for (let i = 0; i < n; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2]; return { gray: new Uint8Array(g.buffer), width: im.width, height: im.height }; };
+const grab = (c) => greyOf(c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height));
+// Each print keeps its full-size sheet out of sight; the page shows a copy drawn at a
+// whole number of screen dots per stroke, because anything else ripples or goes grey.
+const sheets = new Map();
+const sheetOf = (c) => { if (!sheets.has(c)) sheets.set(c, document.createElement('canvas')); return sheets.get(c); };
+function redraw(c, resize = true) {
+  const s = sheetOf(c), box = c.parentElement, room = box.parentElement;
+  if (resize) {
+    const col = getComputedStyle(room).gridTemplateColumns.split(' ').map(parseFloat), cells = +c.dataset.cells;
+    const k = Math.max(1, Math.floor(devicePixelRatio * (col.length > 1 ? col[[...room.children].indexOf(box)] : room.clientWidth) / cells)) || 1;
+    c.width = cells * k; c.height = Math.round(c.width * s.height / s.width) || 1;
+    box.style.width = c.width / devicePixelRatio + 'px';
+  }
+  if (!s.width || !s.height) return;
+  const g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(s, 0, 0, c.width, c.height);
+}
+addEventListener('resize', () => { for (const c of sheets.keys()) redraw(c); });
+const show = (c, image, id) => { const s = sheetOf(c); c.dataset.cells = GRIDS[id].w + 2 * PAD; put(s, image); redraw(c); };
+const put = (c, image) => { c.width = image.width; c.height = image.height; c.getContext('2d', { willReadFrequently: true }).putImageData(image, 0, 0); };
+
+/** Average the middle of a picture down to one colour per stroke. */
+function toCells(src, id) {
+  const { w, h } = GRIDS[id], S = 3, c = document.createElement('canvas');
+  c.width = w * S; c.height = h * S;
+  const g = c.getContext('2d', { willReadFrequently: true }), f = Math.min(src.width / w, src.height / h);
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, (src.width - w * f) / 2, (src.height - h * f) / 2, w * f, h * f, 0, 0, c.width, c.height);
+  const d = g.getImageData(0, 0, c.width, c.height).data, rgb = new Uint8Array(w * h * 3), gray = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const s = [0, 0, 0];
+    for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) for (let k = 0; k < 3; k++) s[k] += d[((y * S + j) * w * S + x * S + i) * 4 + k];
+    const at = y * w + x;
+    for (let k = 0; k < 3; k++) rgb[at * 3 + k] = s[k] / (S * S);
+    gray[at] = (0.3 * s[0] + 0.59 * s[1] + 0.11 * s[2]) / (S * S * 255);
+  }
+  return { rgb, gray };
+}
+const sample = async (name) => {
+  const [pic, codes] = await Promise.all([fetch(`samples/${name}.jpg`).then((r) => r.blob()).then(createImageBitmap), fetch(`samples/${name}.json`).then((r) => r.json())]);
+  return { pic, codes: new Uint16Array(codes) };
+};
+const WHY = {
+  'no-frame': 'No Keepsay picture found in that photo. Get the whole print in, with its black border.',
+  'no-strokes': 'There’s a picture, but its strokes can’t be made out. Move closer or hold steadier.',
+  blurry: 'Found it, but it’s too blurry to read. Move closer, or tap the print to focus.',
+  'too-damaged': 'Found it, but too much is missing or unclear to hear the voice. Try a sharper photo in even light.',
+};
+const spoke = (r) => `${r.seconds.toFixed(1)} seconds of voice. ${r.wrong < 0.0005 ? 'Every stroke was legible' : `${(r.wrong * 100).toFixed(r.wrong < 0.01 ? 1 : 0)}% of the strokes were lost or misread, and repaired`}.`;
+
+// ---- hero ----
+let hero;
+{
+  const cv = $('hero'), print = $('heroPrint'), loupe = $('loupe'), lc = loupe.firstElementChild;
+  const { w, h } = GRIDS[1]; sheetOf(cv).width = (w + 2 * PAD) * 6; sheetOf(cv).height = (h + 2 * PAD) * 6; cv.dataset.cells = w + 2 * PAD; redraw(cv);
+  sample('speech').then(async ({ pic, codes }) => { show(cv, (await ask('engrave', { id: 1, codes, text: 'Inaugural address, 1961', ...toCells(pic, 1), px: 6 })).image, 1); })
+    .catch((e) => { console.error(e); $('heroSay').textContent = 'The example didn’t load. Reload the page to try again.'; });
+  speaker($('heroPlay'), $('heroSay'), async (note) => {
+    $('heroSay').textContent = 'Looking at the picture…';
+    hero ||= await ask('read', grab(sheetOf(cv)));
+    if (!hero.ok) { const y = WHY[hero.why]; hero = null; $('heroSay').textContent = y; return null; }
+    hero.pcm ||= (await ask('speak', { codes: hero.codes, layers: hero.layers }, note)).pcm;
+    $('heroSay').textContent = `Read from the picture just now: ${spoke(hero)} The lit strokes hold the moment you’re hearing.`;
+    return hero.pcm;
+  }, glower($('heroGlow'), () => hero));
+  const look = (e) => {
+    const r = print.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, k = sheetOf(cv).width / r.width, s = 132, g = lc.getContext('2d');
+    if (x < 0 || y < 0 || x > r.width || y > r.height) { loupe.hidden = true; return; }
+    loupe.hidden = false; loupe.style.left = x + 'px'; loupe.style.top = y + 'px';
+    g.fillStyle = '#fff'; g.fillRect(0, 0, 380, 380); g.drawImage(sheetOf(cv), x * k - s / 2, y * k - s / 2, s, s, 0, 0, 380, 380);
+  };
+  print.addEventListener('pointermove', look); print.addEventListener('pointerdown', look); print.addEventListener('pointerleave', () => { loupe.hidden = true; });
+}
+
+// ---- ruin it ----
+let ruin, clean, reading, stale = false, seed = 7, corner = 0;
+{
+  const view = $('page'), cv = sheetOf(view), say = $('ruinSay'), g = cv.getContext('2d', { willReadFrequently: true });
+  const { w, h } = GRIDS[1]; cv.width = (w + 2 * PAD) * 6; cv.height = (h + 2 * PAD) * 6; view.dataset.cells = w + 2 * PAD; redraw(view);
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const lives = () => [...$('lives').children].forEach((li, i) => {
+    const on = ruin?.ok && ruin.layers >= [4, 8, 16][i];
+    li.className = on ? 'on' : ''; li.lastElementChild.textContent = !ruin ? 'checking…' : on ? 'still there' : 'gone';
+  });
+  const reread = () => {
+    stale = true;
+    return (reading ||= (async () => {
+      let r;
+      while (stale) { stale = false; ruin = null; lives(); say.textContent = 'Looking at what’s left…'; r = await ask('read', grab(cv)); }
+      ruin = r; reading = null; lives();
+      say.textContent = ruin.ok ? spoke(ruin) : ruin.why === 'too-damaged' ? 'You killed it. Too little is left to be sure of the words, and it won’t guess.' : 'You killed it. There isn’t enough left to recognise.';
+      return ruin;
+    })());
+  };
+  const damaged = () => { stop(); redraw(view, false); reread().catch((e) => { reading = null; say.textContent = e.message; }); };
+  sample('dream').then(async ({ pic, codes }) => { clean = (await ask('engrave', { id: 1, codes, text: 'As a bright dream', ...toCells(pic, 1), px: 6, wash: 1 })).image; show(view, clean, 1); damaged(); })
+    .catch((e) => { console.error(e); say.textContent = 'The example didn’t load. Reload the page to try again.'; });
+
+  $('fresh').addEventListener('click', () => { if (clean) { show(view, clean, 1); damaged(); } });
+  $('tear').addEventListener('click', () => {
+    // rip along a ragged line and let the ground show through
+    const W = cv.width, H = cv.height, a = Math.PI / 4 + corner++ * 3 * Math.PI / 2 + (rnd() - 0.5) * 0.5, d = W * (0.42 + rnd() * 0.12), nx = Math.cos(a), ny = Math.sin(a), pts = [];
+    let j = 0;
+    for (let t = -W; t <= W; t += 14) { j = j * 0.93 + (rnd() - 0.5) * 34; pts.push([W / 2 + nx * (d + j) - ny * t * 1.3, H / 2 + ny * (d + j) + nx * t * 1.3]); }
+    const cut = (o) => { g.beginPath(); pts.forEach(([x, y], i) => g[i ? 'lineTo' : 'moveTo'](x + nx * o, y + ny * o)); g.lineTo(pts.at(-1)[0] + nx * 4 * W, pts.at(-1)[1] + ny * 4 * W); g.lineTo(pts[0][0] + nx * 4 * W, pts[0][1] + ny * 4 * W); g.closePath(); };
+    g.fillStyle = '#fffdf6'; cut(0); g.fill();
+    g.globalCompositeOperation = 'source-over'; g.fillStyle = '#ffd51e'; cut(16); g.fill();
+    damaged();
+  });
+  $('spill').addEventListener('click', () => {
+    const W = cv.width, x = W * (0.2 + rnd() * 0.6), y = cv.height * (0.2 + rnd() * 0.6), r = W * (0.2 + rnd() * 0.08), blob = (R, wob) => { g.beginPath(); const p = [rnd() * 6, rnd() * 6, rnd() * 6]; for (let i = 0; i <= 90; i++) { const a = i / 90 * Math.PI * 2, q = R * (1 + wob * (Math.sin(2 * a + p[0]) + 0.6 * Math.sin(3 * a + p[1]) + 0.35 * Math.sin(5 * a + p[2]))); g.lineTo(x + q * Math.cos(a), y + q * Math.sin(a)); } g.closePath(); };
+    g.save(); g.globalCompositeOperation = 'multiply';
+    blob(r, 0.09); g.fillStyle = 'rgba(92,52,20,.93)'; g.fill(); g.lineWidth = 16; g.strokeStyle = 'rgba(70,34,8,.75)'; g.stroke();
+    for (let i = 0; i < 9; i++) { const a = rnd() * 7, q = r * (1.15 + rnd() * 0.7); g.beginPath(); g.arc(x + q * Math.cos(a), y + q * Math.sin(a), 8 + rnd() * 34, 0, 7); g.fill(); }
+    g.restore(); damaged();
+  });
+  let pen = null;
+  const at = (e) => { const r = view.getBoundingClientRect(); return [(e.clientX - r.left) * cv.width / r.width, (e.clientY - r.top) * cv.height / r.height]; };
+  view.addEventListener('pointerdown', (e) => { if (!clean) return; view.setPointerCapture(e.pointerId); pen = at(e); });
+  view.addEventListener('pointermove', (e) => { if (!pen) return; const p = at(e); g.strokeStyle = '#1b2a8f'; g.lineWidth = 26; g.lineCap = 'round'; g.beginPath(); g.moveTo(...pen); g.lineTo(...p); g.stroke(); pen = p; redraw(view, false); });
+  for (const t of ['pointerup', 'pointercancel']) view.addEventListener(t, () => { if (pen) { pen = null; damaged(); } });
+  speaker($('ruinPlay'), say, async (note) => {
+    const r = reading ? await reading : ruin;
+    if (!r?.ok) return null;
+    const before = say.textContent;
+    r.pcm ||= (await ask('speak', { codes: r.codes, layers: r.layers }, note)).pcm;
+    say.textContent = before.startsWith('Fetching') || before.startsWith('Turning') ? spoke(r) : before;
+    return r.pcm;
+  }, glower($('pageGlow'), () => ruin));
+}
+
+// ---- make one ----
+/** Sizes on offer: grid, printed inches of the strokes themselves, and a name. */
+const SIZES = [
+  { id: 0, name: '4 × 6 in, upright', w: 4 }, { id: 6, name: '6 × 4 in, sideways', w: 6 }, { id: 2, name: '5 × 7 in, upright', w: 5 },
+  { id: 3, name: '5 × 5 in, square', w: 5 }, { id: 4, name: '8 × 10 in, upright', w: 7.6 },
+];
+let pic, voice, made;
+{
+  const size = $('size'), say = $('sndSay'), go = $('go'), goSay = $('goSay');
+  size.innerHTML = SIZES.map((s, i) => `<option value="${i}">${s.name}</option>`).join('');
+  const id = () => SIZES[size.value].id, words = () => new TextEncoder().encode($('caption').value.trim()).length;
+  const longest = () => maxSeconds(id(), 8, words());
+  const part = () => { const n = Math.min(voice.length, Math.floor(longest() * RATE)), a = Math.min(voice.length - n, Math.round($('from').value * RATE)); return voice.subarray(a, a + n); };
+
+  const refresh = () => {
+    if (pic) {
+      const { w, h } = GRIDS[id()], c = $('crop'), f = Math.min(pic.width / w, pic.height / h), k = 600 / Math.max(w, h);
+      c.width = w * k; c.height = h * k; c.hidden = false; $('picHint').hidden = true;
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(pic, (pic.width - w * f) / 2, (pic.height - h * f) / 2, w * f, h * f, 0, 0, c.width, c.height);
+    }
+    if (voice) {
+      const secs = voice.length / RATE, max = longest(), over = secs > max + 0.05;
+      $('fromBox').hidden = !over; $('from').max = Math.max(0, secs - max).toFixed(1);
+      const c = $('wave'), g = c.getContext('2d'); c.hidden = false; c.width = c.clientWidth * 2; c.height = 180;
+      const a = over ? +$('from').value / secs : 0, b = over ? a + max / secs : 1, col = getComputedStyle(c).color;
+      for (let x = 0; x < c.width; x += 6) { let m = 0; const i0 = Math.floor(x / c.width * voice.length), i1 = Math.floor((x + 6) / c.width * voice.length); for (let i = i0; i < i1; i += 8) m = Math.max(m, Math.abs(voice[i])); const y = Math.max(2, m * 86), q = x / c.width; g.globalAlpha = q >= a && q <= b ? 1 : 0.2; g.fillStyle = col; g.fillRect(x, 90 - y, 4, 2 * y); }
+      const n = part().length, p = plan(id(), Math.ceil(n / HOP), words());
+      $('fit').textContent = `${(n / RATE).toFixed(1)} seconds at this size keeps ${p.layers === 16 ? 'the words, the person and the fine detail' : 'the words and the person, with a rougher sound. A bigger print or a shorter recording keeps more'}.`;
+    }
+    go.disabled = !(pic && voice);
+  };
+  for (const e of ['size', 'from', 'caption']) $(e).addEventListener('input', refresh);
+
+  const drop = $('dropPic');
+  const takePic = async (file) => { if (!file) return; try { pic = await createImageBitmap(file); refresh(); } catch { $('picHint').hidden = false; $('picHint').textContent = 'This browser can’t open that picture. Try a JPEG or PNG.'; } };
+  $('pic').addEventListener('change', (e) => takePic(e.target.files[0]));
+  for (const t of ['dragover', 'dragleave', 'drop']) drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.toggle('over', t === 'dragover'); if (t === 'drop') takePic(e.dataTransfer.files[0]); });
+
+  /** To 24 kHz mono, silence trimmed off both ends, at a sensible loudness. */
+  async function tidy(bytes) {
+    const a = await sound().decodeAudioData(bytes), off = new OfflineAudioContext(1, Math.ceil(a.duration * RATE), RATE), s = off.createBufferSource();
+    s.buffer = a; s.connect(off.destination); s.start();
+    const x = (await off.startRendering()).getChannelData(0), win = 480, loud = [];
+    for (let i = 0; i < x.length; i += win) { let e = 0; for (let k = i; k < Math.min(x.length, i + win); k++) e += x[k] * x[k]; loud.push(Math.sqrt(e / win)); }
+    const top = Math.max(...loud.slice(0, 50000)), on = loud.map((v) => v > top * 0.04), i0 = on.indexOf(true), i1 = on.lastIndexOf(true);
+    if (top < 0.0005 || i0 < 0) throw new Error('That recording seems to be silent.');
+    const y = x.slice(Math.max(0, (i0 - 5) * win), Math.min(x.length, (i1 + 9) * win));
+    if (y.length < RATE / 2) throw new Error('That’s too short. Record at least half a second.');
+    let peak = 0, sum = 0; for (const v of y) { peak = Math.max(peak, Math.abs(v)); sum += v * v; }
+    const gain = Math.min(0.95 / peak, 0.09 / Math.sqrt(sum / y.length));
+    return y.map((v) => v * gain);
+  }
+  const takeSound = async (blob) => { say.classList.remove('rec'); say.textContent = 'Opening it…'; try { voice = await tidy(await blob.arrayBuffer()); say.textContent = `${(voice.length / RATE).toFixed(1)} seconds, with the silence trimmed off the ends.`; $('from').value = 0; refresh(); } catch (e) { say.textContent = e.name === 'EncodingError' ? 'This browser can’t open that sound file. Try an MP3, M4A or WAV.' : e.message; } };
+  $('snd').addEventListener('change', (e) => e.target.files[0] && takeSound(e.target.files[0]));
+
+  let tape;
+  $('rec').addEventListener('click', async () => {
+    if (tape) return tape.stop();
+    try {
+      const mic = await navigator.mediaDevices.getUserMedia({ audio: true }), bits = [], t0 = Date.now();
+      stop(); tape = new MediaRecorder(mic);
+      const tick = setInterval(() => { const s = (Date.now() - t0) / 1000; say.textContent = `Recording, ${s.toFixed(0)} s. This size holds up to ${longest().toFixed(0)}.`; if (s > 120) tape?.stop(); }, 250);
+      tape.ondataavailable = (e) => bits.push(e.data);
+      tape.onstop = () => { clearInterval(tick); mic.getTracks().forEach((t) => t.stop()); $('rec').textContent = 'Record again'; const type = tape.mimeType; tape = null; takeSound(new Blob(bits, { type })); };
+      tape.start(); $('rec').textContent = 'Stop recording'; say.classList.add('rec'); say.textContent = 'Recording…';
+    } catch { $('rec').hidden = true; say.textContent = 'The microphone isn’t available here. Record with your phone or computer and choose the file instead.'; }
+  });
+
+  go.addEventListener('click', async () => {
+    stop(); go.disabled = true;
+    try {
+      const gid = id(), text = $('caption').value.trim(), pcm = part().slice(), note = progress(goSay);
+      goSay.textContent = 'Listening to the recording…';
+      const { codes } = await ask('listen', { pcm }, note);
+      ask('forget');
+      goSay.textContent = 'Drawing the strokes…';
+      const job = { id: gid, codes, text, ...toCells(pic, gid), wash: $('wash').checked ? 1 : 0 }, w = SIZES[size.value].w;
+      const { image } = await ask('engrave', { ...job, px: 6 });
+      $('made').hidden = false; show($('out'), image, gid);
+      goSay.textContent = 'Reading it back to make sure…';
+      const r = await ask('read', grab(sheetOf($('out'))));
+      if (!r.ok || r.codes.slice(0, r.layers * r.frames).some((c, i) => c !== codes[i])) throw new Error('the picture did not read back correctly');
+      made = { job, r, pcm, inches: w };
+      $('madeTitle').textContent = text || 'Listen before you print it';
+      $('madeSay').textContent = `Read back correctly from the picture. ${spoke(r)}`;
+      goSay.textContent = 'Done. It’s below.';
+      $('made').scrollIntoView({ block: 'center' });
+    } catch (e) { console.error(e); goSay.textContent = `That didn’t work: ${e.message}. Try again.`; } finally { go.disabled = false; }
+  });
+  speaker($('playIn'), $('madeSay'), async () => made.pcm);
+  speaker($('playOut'), $('madeSay'), async (note) => { made.r.pcm ||= (await ask('speak', { codes: made.r.codes, layers: made.r.layers }, note)).pcm; $('madeSay').textContent = `Read back from the picture. ${spoke(made.r)}`; return made.r.pcm; }, glower($('outGlow'), () => made?.r));
+
+  // ---- take it away ----
+  const saver = window.claude ? window.claude.use('downloads') : Promise.resolve({ save: async ({ filename, data }) => { const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); } });
+  saver.then((s) => { if (!s) for (const b of ['savePdf', 'savePng']) $(b).hidden = true; });
+  const save = (button, name, build) => $(button).addEventListener('click', async () => {
+    const b = $(button), label = b.textContent; b.disabled = true; b.textContent = 'Preparing…';
+    try { const data = await build(); await (await saver).save({ filename: name, data }); } catch (e) { console.error(e); $('madeSay').textContent = 'It wasn’t saved. Press the button again if you still want it.'; } finally { b.disabled = false; b.textContent = label; }
+  });
+  const fine = () => ask('engrave', { ...made.job, px: made.job.id === 4 ? 9 : 10 });
+  save('savePng', 'keepsay.png', async () => { const { image } = await fine(), c = document.createElement('canvas'); put(c, image); return new Promise((ok) => c.toBlob(ok, 'image/png')); });
+  save('savePdf', 'keepsay.pdf', async () => {
+    const { image } = await fine(), n = image.width * image.height, rgb = new Uint8Array(n * 3), cell = made.inches / GRIDS[made.job.id].w;
+    for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = image.data[i * 4 + k];
+    const px = image.width / (GRIDS[made.job.id].w + 2 * PAD);
+    return makePDF({ rgb, width: image.width, height: image.height, inchesW: image.width / px * cell, inchesH: image.height / px * cell, lines: [
+      `This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice${made.job.text ? ': ' + made.job.text : ''}. The strokes that draw it lean left or right, and the leans are the recording.`,
+      'To hear it, photograph the whole picture and open the photo with a Keepsay reader. How it works is written in FORMAT.md in the Keepsay source.',
+      'Print at 100% size. Keep the black border when you trim it.'] });
+  });
+  $('show').addEventListener('click', () => {
+    // one stroke must cover a whole number of screen dots or the screen itself blurs it
+    const c = $('fullPic'), dpr = devicePixelRatio, { w, h } = GRIDS[made.job.id], px = Math.max(2, Math.floor(Math.min(innerWidth * dpr / (w + 2 * PAD), innerHeight * dpr / (h + 2 * PAD))));
+    ask('engrave', { ...made.job, px }).then(({ image }) => { put(c, image); c.style.width = image.width / dpr + 'px'; $('full').showModal(); });
+  });
+  $('shut').addEventListener('click', () => $('full').close());
+}
+
+// ---- read one ----
+let found;
+{
+  const cv = $('photo'), vid = $('vid'), say = $('readSay'), btn = $('readPlay');
+  const outline = (r, k) => { if (!r.corners) return; const g = cv.getContext('2d'); g.strokeStyle = r.ok ? '#ff3b1d' : '#ffb000'; g.lineWidth = Math.max(4, cv.width / 160); g.lineJoin = 'round'; g.beginPath(); r.corners.forEach((p, i) => g[i ? 'lineTo' : 'moveTo']((p.x ?? p[0]) * k, (p.y ?? p[1]) * k)); g.closePath(); g.stroke(); };
+  async function look(src, w, h) {
+    const k = Math.min(1, 3600 / Math.max(w, h));
+    cv.width = w * k; cv.height = h * k;
+    cv.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, cv.width, cv.height);
+    const r = await ask('read', grab(cv));
+    return r;
+  }
+  const report = (r) => {
+    found = r.ok ? r : null; btn.hidden = !r.ok; cv.hidden = false; $('viewHint').hidden = true; outline(r, 1);
+    say.textContent = r.ok ? `${r.text ? `“${r.text}” ` : ''}${spoke(r)}${r.layers < 16 ? ' Some of the detail is gone.' : ''}` : WHY[r.why] || WHY['no-frame'];
+  };
+  $('shot').addEventListener('change', async (e) => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    halt(); stop(); say.textContent = 'Looking for strokes…'; btn.hidden = true;
+    try { const b = await createImageBitmap(f); report(await look(b, b.width, b.height)); } catch (err) { console.error(err); say.textContent = 'This browser can’t open that photo. Try a JPEG or PNG.'; }
+  });
+  let cam;
+  const halt = () => { cam?.getTracks().forEach((t) => t.stop()); cam = null; vid.hidden = true; $('cam').textContent = 'Use the camera'; };
+  $('cam').addEventListener('click', async () => {
+    if (cam) { halt(); say.textContent = ''; return; }
+    stop(); sound(); btn.hidden = true;
+    try { cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 3840 }, height: { ideal: 2160 } } }); } catch { $('cam').hidden = true; say.textContent = 'The live camera isn’t available here. Take a photo and choose it instead.'; return; }
+    vid.srcObject = cam; vid.hidden = false; cv.hidden = true; $('viewHint').hidden = true; $('cam').textContent = 'Stop the camera'; await vid.play();
+    say.textContent = 'Fill the frame with the print and hold still.';
+    while (cam) {
+      const r = await look(vid, vid.videoWidth, vid.videoHeight);
+      if (!cam) break;
+      if (r.ok) { halt(); report(r); btn.click(); break; }
+      say.textContent = r.why === 'no-frame' ? 'Fill the frame with the print and hold still.' : WHY[r.why];
+      await new Promise((ok) => setTimeout(ok, 120));
+    }
+  });
+  speaker(btn, say, async (note) => { const before = say.textContent; found.pcm ||= (await ask('speak', { codes: found.codes, layers: found.layers }, note)).pcm; say.textContent = before; return found.pcm; });
+
+  // a ready-made bad photo, so there is something to try without a printer
+  const ex = $('again'); ex.hidden = false;
+  ex.addEventListener('click', async () => { halt(); stop(); btn.hidden = true; say.textContent = 'Looking for strokes…'; try { const b = await createImageBitmap(await (await fetch('samples/photo.jpg')).blob()); report(await look(b, b.width, b.height)); } catch (e) { console.error(e); say.textContent = 'The example didn’t load. Try again.'; } });
+}
+
+// ---- how it works ----
+$('pair').innerHTML = [[1, 0.16], [0, 0.16], [1, 0.46], [0, 0.46]].map(([b, t]) => `<svg viewBox="0 0 100 100" role="img" aria-label="${b ? 'Leaning right, 1' : 'Leaning left, 0'}, ${t < 0.3 ? 'thin' : 'thick'}"><clipPath id="c${b}${t * 100}"><path d="M0 0h100v100H0z"/></clipPath><path clip-path="url(#c${b}${t * 100})" stroke="#0c0c0c" stroke-width="${t * 141}" d="${b ? 'M-50 150 150 -50' : 'M-50 -50 150 150'}"/></svg>`).join('');
+$('fits').innerHTML = '<tr><th>Print</th><th>All the detail</th><th>Longest</th></tr>' + SIZES.filter((s) => s.id !== 6).map((s) => `<tr><td>${s.name.split(',')[0]}</td><td class="n">${maxSeconds(s.id, 16, 40).toFixed(0)} s</td><td class="n">${maxSeconds(s.id, 8, 40).toFixed(0)} s</td></tr>`).join('');
+$('hurt').innerHTML = [['Tilted 40°, upside down, or bent paper', '16 of 16'], ['Blurred, shaken, dark, with glare', '20 of 20'], ['A third of the sheet torn away', '4 of 4'], ['A quarter covered in coffee or pen', '8 of 8'], ['Faded by two thirds', '4 of 4']].map(([a, b]) => `<tr><td>${a}</td><td class="n">${b}</td></tr>`).join('');
+
+if (/^#(listen|ruin|make|read|how)$/.test(location.hash)) addEventListener('load', () => document.querySelector(location.hash)?.scrollIntoView());
+window.keepsay = { ask, get hero() { return hero; }, get ruin() { return ruin; }, get made() { return made; }, get found() { return found; } };

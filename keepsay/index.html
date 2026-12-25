@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Keepsay talking pictures</title>
+<meta name="claude:search" content="Keepsay turns a photo and a voice recording into one printable picture whose tiny ink strokes hold the voice. Press play to hear an engraved portrait, tear or stain a painting and listen again, make a picture of your own, or read a printed one with a camera. White page, black engraving, bright yellow. A talking photo, audio engraving, voice in print.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:opsz,wght@6..96,600;6..96,800&family=Instrument+Sans:wght@400;500;650&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#111110);--ink:light-dark(#0c0c0c,#f6f5f0);--soft:light-dark(#5b5a55,#a9a79f);--line:light-dark(#d9d8d2,#3a3935);--loud:light-dark(#ffd51e,#ffd51e);--hot:light-dark(#d92b12,#ff6a4d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(36px,6vw,88px) max(5vw,16px)}
+.in{max-width:1240px;margin:auto}
+h1,h2{font-family:"Bodoni Moda",Didot,"Bodoni MT",Georgia,serif;font-weight:800;line-height:1.02;letter-spacing:-.02em;margin:0;text-wrap:balance}
+h1{font-size:clamp(44px,6.4vw,84px)}h2{font-size:clamp(34px,4.6vw,56px)}
+h3{font-size:19px;font-weight:650;margin:0 0 6px;line-height:1.25}
+p{margin:0;max-width:62ch}a{color:inherit;text-underline-offset:3px}
+small,.small{font-size:14px;line-height:1.45;color:var(--soft)}
+header{display:flex;gap:8px 26px;flex-wrap:wrap;align-items:baseline;padding:18px max(5vw,16px)}
+header b{font:800 24px/1 "Bodoni Moda",Didot,Georgia,serif;margin-right:auto}
+header a{font-size:15px;text-decoration:none;padding:6px 0}header a:hover{text-decoration:underline}
+button,.btn{font:600 16px/1.2 "Instrument Sans",system-ui,sans-serif;min-height:46px;padding:12px 20px;border:1.5px solid currentColor;border-radius:0;background:none;color:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:10px;text-align:center}
+button.main{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+button:hover:not(:disabled),.btn:hover{outline:1.5px solid currentColor;outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--hot)!important;outline-offset:3px}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+canvas,img,video{display:block;max-width:100%}
+.print{position:relative;background:#fff;line-height:0;touch-action:pan-y}
+.print canvas{width:100%;height:auto}#heroPrint,#ruin .print,#made .print{justify-self:center}.print .glow{position:absolute;inset:0;height:100%;pointer-events:none}
+.loupe{position:absolute;width:190px;height:190px;border-radius:50%;border:4px solid #0c0c0c;box-shadow:0 0 0 2px #fff;pointer-events:none;overflow:hidden;transform:translate(-50%,-50%);background:#fff}
+.loupe canvas{width:100%;height:100%}
+.status{min-height:3em;font-size:15px}
+.hero{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);gap:clamp(24px,5vw,80px);align-items:center}
+.hero .words{display:grid;gap:22px}
+.band.top{padding-top:8px}
+#ruin{background:var(--loud);color:#0c0c0c;--ink:#0c0c0c;--bg:#ffd51e;--soft:#3d3300}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.12fr);gap:clamp(24px,5vw,80px);align-items:center}
+.two .words{display:grid;gap:22px}
+#ruin .print{background:none}#page{cursor:crosshair;touch-action:none}
+.lives{display:grid;gap:1px;margin:0;padding:0;list-style:none}
+.lives li{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:12px;padding:11px 0;border-top:1.5px solid #0c0c0c;align-items:center}
+.lives i{width:18px;height:18px;border-radius:50%;border:2px solid #0c0c0c}.lives .on i{background:#0c0c0c}.lives span{font-size:15px}
+.steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,3vw,44px);margin-top:36px;align-items:start}
+.step{display:grid;gap:14px;border-top:3px solid var(--ink);padding-top:16px;align-content:start}
+.drop{border:1.5px dashed var(--soft);min-height:200px;display:grid;place-items:center;padding:16px;text-align:center;position:relative;cursor:pointer;font-weight:500}
+.drop.over{background:var(--loud);color:#0c0c0c}
+.drop input,.btn input{position:absolute;opacity:0;inset:0;width:100%;height:100%;cursor:pointer;font-size:0}.btn{position:relative;overflow:hidden}
+.drop:has(:focus-visible),.btn:has(:focus-visible){outline:3px solid var(--hot)}
+#crop{width:100%;max-height:330px;object-fit:contain}
+input[type=text],select{font:16px "Instrument Sans",system-ui,sans-serif;min-height:46px;width:100%;padding:10px 12px;border:1.5px solid var(--ink);border-radius:0;background:var(--bg);color:var(--ink)}
+input[type=range],input[type=checkbox]{accent-color:var(--ink)}input[type=range]{width:100%;height:30px}
+label{font-weight:600;font-size:15px;display:grid;gap:6px}label.tick{grid-template-columns:20px 1fr;align-items:center;font-weight:500;min-height:44px}label.tick input{width:20px;height:20px;margin:0}
+#wave{width:100%;height:90px;color:var(--ink)}
+.rec{color:var(--hot)}
+#made{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);gap:clamp(24px,5vw,80px);margin-top:48px;align-items:center}
+#made .words{display:grid;gap:18px}
+[hidden]{display:none!important}
+#view{position:relative;background:light-dark(#efeee9,#201f1d);min-height:300px;display:grid;place-items:center;overflow:hidden}
+#view canvas,#view video{max-height:72vh;width:auto;max-width:100%}
+.how{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(28px,4vw,64px) clamp(28px,5vw,80px);margin-top:36px}
+.how>div{display:grid;gap:10px;align-content:start}
+.pair{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.pair svg{width:100%;background:#fff;border:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-size:15px}td,th{padding:9px 12px 9px 0;border-top:1px solid var(--line);text-align:left;vertical-align:top}th{font-weight:650}td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
+#full{position:fixed;inset:0;background:#fff;z-index:9;display:grid;place-items:center;border:0;padding:0;margin:0;max-width:none;max-height:none;width:100%;height:100%}
+#full:not([open]){display:none}#full button{position:fixed;right:14px;top:14px;color:#0c0c0c;background:#fff}#full p{position:fixed;left:14px;bottom:10px;color:#444;font-size:14px;max-width:24ch}
+@media(max-width:820px){.hero,.two,#made,.how{grid-template-columns:minmax(0,1fr)}.steps{grid-template-columns:minmax(0,1fr)}.two .print{order:-1}.hero .words{order:-1}h1{font-size:clamp(42px,12vw,64px)}#full p{display:none}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header><b>Keepsay</b><a href="#ruin">Ruin one</a><a href="#make">Make one</a><a href="#read">Read one</a><a href="#how">How it works</a></header>
+
+<main>
+<section class="band top" id="listen"><div class="in hero">
+  <div class="print" id="heroPrint"><canvas id="hero" role="img" aria-label="A portrait of John F. Kennedy drawn entirely with tiny diagonal ink strokes"></canvas><canvas class="glow" id="heroGlow" aria-hidden="true"></canvas><div class="loupe" id="loupe" hidden><canvas width="380" height="380"></canvas></div></div>
+  <div class="words">
+    <h1>This picture can talk.</h1>
+    <p>It’s only ink: 103,680 small strokes. How thick each one is draws the portrait. Which way it leans spells out eleven seconds of a voice.</p>
+    <p>Print it, put it in a drawer, and point a phone at it years later. The sound comes from the paper. There’s no link and no recording stored anywhere.</p>
+    <div class="row"><button class="main" id="heroPlay">Hear the picture</button></div>
+    <div class="status small" id="heroSay" role="status">Playing downloads a voice model once, about 76 MB. Move over the picture to see the strokes.</div>
+  </div>
+</div></section>
+
+<section class="band" id="ruin"><div class="in two">
+  <div class="words">
+    <h2>Go on, ruin it.</h2>
+    <p>The voice is scattered over the whole sheet, so damage never takes out a word. It wears away the finest detail first, then the likeness, and the words go last.</p>
+    <div class="row"><button id="tear">Tear a piece off</button><button id="spill">Spill coffee</button><button id="fresh">Fresh print</button></div>
+    <p class="small">Or drag across the painting to scribble on it.</p>
+    <ul class="lives" id="lives">
+      <li><i></i><strong>The words</strong><span></span></li>
+      <li><i></i><strong>Who is speaking</strong><span></span></li>
+      <li><i></i><strong>The fine detail</strong><span></span></li>
+    </ul>
+    <div class="row"><button class="main" id="ruinPlay">Hear what’s left</button></div>
+    <div class="status small" id="ruinSay" role="status"></div>
+  </div>
+  <div class="print"><canvas id="page" role="img" aria-label="Eastman Johnson’s painting of a young woman on a windy hill, drawn in ink strokes. Drag to scribble on it."></canvas><canvas class="glow" id="pageGlow" aria-hidden="true"></canvas></div>
+</div></section>
+
+<section class="band" id="make"><div class="in">
+  <h2>Make one</h2>
+  <p style="margin-top:14px">Everything happens on this device. Your photo and your recording aren’t uploaded.</p>
+  <div class="steps">
+    <div class="step"><h3>A picture</h3>
+      <div class="drop" id="dropPic"><span id="picHint">Choose a photo or drop one here</span><canvas id="crop" hidden></canvas><input type="file" id="pic" accept="image/*" aria-label="Choose a photo"></div>
+      <p class="small">Faces that fill the frame come out best. The middle of the photo is used.</p>
+      <label>Print size<select id="size"></select></label>
+      <label class="tick"><input type="checkbox" id="wash" checked>Keep a pale wash of colour</label>
+    </div>
+    <div class="step"><h3>A voice</h3>
+      <div class="row"><button id="rec">Record</button><span class="btn">Use a sound file<input type="file" id="snd" accept="audio/*,video/*" aria-label="Choose a sound file"></span></div>
+      <canvas id="wave" hidden></canvas>
+      <label id="fromBox" hidden>Which part to keep<input type="range" id="from" min="0" max="0" step="0.1" value="0"></label>
+      <div class="small" id="sndSay" role="status">A saved voicemail works too.</div>
+      <label>A few words to go with it<input type="text" id="caption" maxlength="80" placeholder="Gran, Christmas 2026"></label>
+    </div>
+    <div class="step"><h3>The print</h3>
+      <p id="fit">Add a picture and a voice, and this will tell you how well they fit.</p>
+      <button class="main" id="go" disabled>Make the picture</button>
+      <div class="small" id="goSay" role="status">Making one downloads a second model once, about 78 MB.</div>
+    </div>
+  </div>
+  <div id="made" hidden>
+    <div class="print"><canvas id="out" role="img" aria-label="Your picture, drawn in ink strokes"></canvas><canvas class="glow" id="outGlow" aria-hidden="true"></canvas></div>
+    <div class="words">
+      <h3 id="madeTitle">Listen before you print it</h3>
+      <p>The second button plays what this page read back out of the finished picture. The voice is rebuilt from a very small description, so check it still sounds like them.</p>
+      <div class="row"><button id="playIn">Your recording</button><button class="main" id="playOut">The picture</button></div>
+      <div class="status small" id="madeSay" role="status"></div>
+      <div class="row" id="saves"><button id="savePdf">Save PDF to print</button><button id="savePng">Save PNG</button><button id="show">Show it full screen</button></div>
+      <p class="small">Print the PDF at 100%, on matte paper, at the best quality your printer has. Try reading it before you give it away, and keep the original recording as well.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band" id="read" style="padding-top:0"><div class="in two">
+  <div class="words">
+    <h2>Read one</h2>
+    <p>Take a photo of a print. Fill the frame with it, keep it sharp, and don’t worry about the angle, a bend in the paper or which way is up.</p>
+    <div class="row"><span class="btn">Photo of a print<input type="file" id="shot" accept="image/*" aria-label="Choose or take a photo of a print"></span><button id="cam">Use the camera</button></div>
+    <div class="status" id="readSay" role="status"></div>
+    <div class="row"><button class="main" id="readPlay" hidden>Hear it</button><button id="again" hidden>Try an example photo</button></div>
+  </div>
+  <div class="print" id="view"><p class="small" id="viewHint">The photo appears here</p><canvas id="photo" hidden></canvas><video id="vid" playsinline muted hidden></video></div>
+</div></section>
+
+<section class="band" id="how" style="border-top:1px solid var(--line)"><div class="in">
+  <h2>How it works</h2>
+  <div class="how">
+    <div><h3>The lean is the message, the weight is the picture</h3>
+      <div class="pair" id="pair"></div>
+      <p>Every cell holds one diagonal. Leaning right means 1, leaning left means 0. Making it thicker or thinner changes how dark that spot looks and leaves the message alone.</p></div>
+    <div><h3>A voice in 2,200 bits a second</h3>
+      <p>A neural codec called Mimi, made by Kyutai, describes speech with 16 numbers twelve and a half times a second. The first few carry the words, the next the speaker, the rest the fine detail. The same codec turns the numbers back into sound.</p>
+      <p>That means the voice is rebuilt, not replayed. In a test of 40 clips from 20 speakers, software picked the right speaker all 40 times, and transcripts had as few mistakes as those from the originals.</p></div>
+    <div><h3>What it survives</h3><table id="hurt"></table><p class="small">Simulated photos, not real ones. Every photo that passed gave back the voice exactly, bit for bit.</p></div>
+    <div><h3>What fits</h3><table id="fits"></table><p class="small">“All the detail” is what the examples above use. “Longest” still sounds like the person, more roughly.</p></div>
+    <div><h3>What it can’t do</h3>
+      <p>It’s for a few sentences, not a conversation. Music and noisy rooms come out badly. A photo of a print that’s far away or out of focus won’t read. Small prints need a good printer.</p>
+      <p>Treat it as a keepsake. If a recording matters to you, keep the file and copies of the file too.</p></div>
+    <div><h3>If this page disappears</h3>
+      <p>The way strokes become sound is written down in full, and the reader can be kept as a folder that works offline. The PDF says so on the sheet, in case someone finds the print without knowing what it is.</p>
+      <p>Paper pictures that hold sound go back decades, including Xerox’s DataGlyphs and Olympus’s ScanTalk. This one makes the picture and the sound the same ink.</p></div>
+  </div>
+</div></section>
+</main>
+
+<footer class="band"><div class="in small">
+  <p>Portrait: “Kennedy for President” poster, about 1960, National Portrait Gallery, Smithsonian, CC0. Voice: Kennedy’s inaugural address, 1961, public domain. Painting: Eastman Johnson, “The Girl I Left Behind Me”, Smithsonian American Art Museum, CC0. Its voice is a LibriVox volunteer reading from a letter by Charlotte Brontë, via LibriSpeech, CC BY 4.0. We paired them; the reader isn’t the woman in the painting.</p>
+  <p>Voice model: Mimi by Kyutai, CC BY 4.0, trimmed to 16 layers from the ONNX Community conversion. It runs here on ONNX Runtime Web, MIT.</p>
+</div></footer>
+
+<dialog id="full" aria-label="Picture, full screen"><canvas id="fullPic"></canvas><p>Take a photo of this with your phone, then open it under Read one there.</p><button id="shut">Close</button></dialog>
+<script type="module" src="app.js"></script>
+</body>
+</html>
