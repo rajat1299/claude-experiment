@@ -363,7 +363,7 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
     for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = image.data[i * 4 + k];
     const px = image.width / (GRIDS[made.job.id].w + 2 * PAD);
     return makePDF({ rgb, width: image.width, height: image.height, inchesW: image.width / px * cell, inchesH: image.height / px * cell, lines: [
-      `This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice${made.job.text ? ': ' + made.job.text : ''}. The strokes that draw it lean left or right, and the leans are the recording.`,
+      `This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice${/^[\x20-\xff‘’“”]+$/.test(made.job.text) ? ': ' + made.job.text : ''}. The strokes that draw it lean left or right, and the leans are the recording.`,
       'To hear it, photograph the whole picture and open the photo with the Keepsay reader (keepsay-reader.html).',
       'Print at 100% size. Keep the black border when you trim it.'] });
   });
