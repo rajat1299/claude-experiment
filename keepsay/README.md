@@ -5,6 +5,7 @@ A printed picture that holds a voice. The picture is drawn with thousands of tin
 - A 4 × 6 inch print holds about 15 seconds in full detail, or about 32 seconds with a rougher sound.
 - Tears, stains and scribbles cost a little detail everywhere instead of a word somewhere. When too much is gone it says so. It never makes up a voice.
 - Close-ups and torn pieces add up, in any order.
+- It can be sent as a picture too. Shrinking, poor JPEGs and screenshots don't silence it unless they're extreme.
 - Making and reading both happen in the browser. Nothing is uploaded.
 
 It's a keepsake, not a backup. Keep the original recording too.
@@ -41,7 +42,9 @@ Everything here is simulated (`tools/camera.py`, `tools/output.py`). No real pri
 
 - 200 random photos, each with tilt, blur, noise, bad light and usually damage, never used while building the reader: 199 read, 198 of them in full. Median 2.9 seconds in Node on a 4-core machine with four running at once.
 - 186 single-problem photos: 183 read. The three misses each show less than half the picture.
-- No photo in either set gave a wrong voice. Each part of the recording carries a checksum and is dropped if it doesn't match.
+- Photos processed the way phones do it (noise removal, local contrast, heavy sharpening) or taken from far away: 54 of 54.
+- The digital picture, shrunk to 1600 pixels and saved twice as a poor JPEG: 15 of 15 across every print size. The 4 × 6 also survives 1280 pixels. No real chat app has been tried.
+- No photo in any set gave a wrong voice. Each part of the recording carries a checksum and is dropped if it doesn't match.
 - Phone-quality recordings: a speaker-recognition model matched the rebuilt voice to the right person for 38 of 40. Word errors rose from 3.6% to 7.7%.
 - Mandarin, Arabic, Spanish and Swahili came through with small losses. Hindi lost noticeably more, though the transcriber used to measure it is weak on Hindi too.
 

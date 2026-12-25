@@ -9,6 +9,8 @@ KINDS = {
  'glare': dict(glare=.9), 'jpeg60': dict(jpeg=60), 'fade40': dict(kind='fade', amount=.4), 'fade65': dict(kind='fade', amount=.65),
  'tear20': dict(kind='tear', amount=.2), 'tear35': dict(kind='tear', amount=.35), 'stain25': dict(kind='stain', amount=.25), 'pen25': dict(kind='pen', amount=.25),
  'thumb15': dict(kind='thumb', amount=.15), 'crease': dict(kind='crease', amount=.03), 'side15': dict(kind='side', amount=.15), 'side30': dict(kind='side', amount=.30), 'trim8': dict(kind='trim', amount=.08), 'close60': dict(crop=.6, tilt=20, roll=40), 'close45': dict(crop=.45, tilt=20, roll=180),
+ 'phone1': dict(phone=1, grain=.02), 'phone2': dict(phone=2, grain=.03, jpeg=80), 'phone1-far': dict(phone=1, cell=5.5, grain=.02), 'phone2-far': dict(phone=2, cell=5.5, grain=.03), 'phone2-blur': dict(phone=2, blur=1.6, grain=.03),
+ 'sent4.5': dict(cell=4.5, blur=.6, jpeg=75), 'sent4': dict(cell=4, blur=.5, jpeg=75), 'sent3.5': dict(cell=3.5, blur=.5, jpeg=75), 'curved-lens': dict(lens=.07),
  'messy': dict(tilt=22, roll=180, bend=.04, blur=1.2, grain=.025, light=.5, kind='stain', amount=.12)}
 def wild(seed):  # everything wrong at once, drawn at random
     r = np.random.default_rng(seed + 10**6); u = r.uniform

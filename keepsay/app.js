@@ -175,7 +175,7 @@ let ruin, clean, reading, stale = false, seed = 7, corner = 0;
   sample('dream').then(async ({ pic, codes }) => { clean = (await ask('engrave', { id: 1, codes, text: 'As a bright dream', ...toCells(pic, 1), px: 6, wash: 1 })).image; show(view, clean, 1); damaged(); })
     .catch((e) => { console.error(e); say.textContent = 'The example didn’t load. Reload the page to try again.'; });
 
-  $('fresh').addEventListener('click', () => { if (clean) { show(view, clean, 1); damaged(); } });
+  $('fresh').addEventListener('click', () => { if (clean) { hops = 0; $('sent').textContent = ''; show(view, clean, 1); damaged(); } });
   $('tear').addEventListener('click', () => {
     // rip along a ragged line and let the ground show through
     const W = cv.width, H = cv.height, a = Math.PI / 4 + corner++ * 5 * Math.PI / 4 + (rnd() - 0.5) * 0.5, d = W * (corner % 2 ? 0.42 : 0.33) + rnd() * 0.08 * W, nx = Math.cos(a), ny = Math.sin(a), pts = [];
@@ -194,6 +194,21 @@ let ruin, clean, reading, stale = false, seed = 7, corner = 0;
     for (let i = 0; i < 9; i++) { const a = rnd() * 7, q = r * (1.15 + rnd() * 0.7); g.beginPath(); g.arc(x + q * Math.cos(a), y + q * Math.sin(a), 8 + rnd() * 34, 0, 7); g.fill(); }
     g.globalCompositeOperation = 'destination-in'; g.drawImage(paper, 0, 0); // coffee stays on the paper
     g.restore(); damaged();
+  });
+  // what a chat app does to a picture, again and again: shrink it, squash it, hand it on
+  let hops = 0, side = 0;
+  $('send').addEventListener('click', async () => {
+    if (!clean) return;
+    const b = $('send'); b.disabled = true;
+    side = hops++ ? Math.round(side * 0.85) : 1600;
+    const k = side / Math.max(cv.width, cv.height), small = document.createElement('canvas'), q = small.getContext('2d'), edge = document.createElement('canvas');
+    edge.width = cv.width; edge.height = cv.height; edge.getContext('2d').drawImage(cv, 0, 0);
+    small.width = cv.width * k; small.height = cv.height * k; q.fillStyle = '#fff'; q.fillRect(0, 0, small.width, small.height); q.imageSmoothingQuality = 'high'; q.drawImage(cv, 0, 0, small.width, small.height);
+    const jpg = await new Promise((ok) => small.toBlob(ok, 'image/jpeg', 0.6)), got = await createImageBitmap(jpg);
+    g.save(); g.globalCompositeOperation = 'source-over'; g.imageSmoothingQuality = 'high'; g.drawImage(got, 0, 0, cv.width, cv.height);
+    g.globalCompositeOperation = 'destination-in'; g.drawImage(edge, 0, 0); g.restore(); // torn edges stay torn
+    b.disabled = false; $('sent').textContent = `Sent ${hops === 1 ? 'once' : `${hops} times`}. It’s now ${small.width} × ${small.height} pixels and ${Math.round(jpg.size / 1024)} KB.`;
+    damaged();
   });
   let pen = null;
   const at = (e) => { const r = view.getBoundingClientRect(); return [(e.clientX - r.left) * cv.width / r.width, (e.clientY - r.top) * cv.height / r.height]; };
@@ -304,13 +319,13 @@ let pic, voice, made;
 
   // ---- take it away ----
   const saver = window.claude ? window.claude.use('downloads') : Promise.resolve({ save: async ({ filename, data }) => { const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); } });
-  saver.then((s) => { if (!s) for (const b of ['savePdf', 'savePng', 'keep']) $(b).hidden = true; });
+  saver.then((s) => { if (!s) for (const b of ['savePdf', 'saveJpg', 'keep']) $(b).hidden = true; });
   const save = (button, name, build) => $(button).addEventListener('click', async () => {
     const b = $(button), label = b.textContent; b.disabled = true; b.textContent = 'Preparing…';
     try { const data = await build(); await (await saver).save({ filename: name, data }); } catch (e) { console.error(e); $('madeSay').textContent = 'It wasn’t saved. Press the button again if you still want it.'; } finally { b.disabled = false; b.textContent = label; }
   });
   const fine = () => ask('engrave', { ...made.job, px: made.job.id === 4 ? 9 : 10 });
-  save('savePng', 'keepsay.png', async () => { const { image } = await fine(), c = document.createElement('canvas'); put(c, image); return new Promise((ok) => c.toBlob(ok, 'image/png')); });
+  save('saveJpg', 'keepsay.jpg', async () => { const { image } = await ask('engrave', { ...made.job, px: 6 }), c = document.createElement('canvas'); put(c, image); return new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.92)); });
   save('savePdf', 'keepsay.pdf', async () => {
     const { image } = await fine(), n = image.width * image.height, rgb = new Uint8Array(n * 3), cell = made.inches / GRIDS[made.job.id].w;
     for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = image.data[i * 4 + k];
@@ -363,14 +378,18 @@ let found;
   };
   const forget = () => { ask('clear'); found = null; $('sofarBox').hidden = true; btn.hidden = true; };
   $('over').addEventListener('click', () => { halt(); stop(); forget(); say.textContent = ''; cv.hidden = true; $('viewHint').hidden = false; });
-  $('shot').addEventListener('change', async (e) => {
-    const files = [...e.target.files]; e.target.value = '';
+  const open = async (list) => {
+    const files = [...list].filter((f) => f.type.startsWith('image/'));
+    if (!files.length) return;
     halt(); stop(); if (found?.part?.all) forget(); btn.hidden = true;
     for (const [i, f] of files.entries()) {
       say.textContent = files.length > 1 ? `Looking for strokes in photo ${i + 1} of ${files.length}…` : 'Looking for strokes…';
       try { const b = await createImageBitmap(f); report(await look(b, b.width, b.height)); } catch (err) { console.error(err); say.textContent = 'This browser can’t open that photo. Try a JPEG or PNG.'; }
     }
-  });
+  };
+  $('shot').addEventListener('change', (e) => { const files = [...e.target.files]; e.target.value = ''; open(files); });
+  addEventListener('paste', (e) => { if ([...e.clipboardData.files].some((f) => f.type.startsWith('image/'))) { e.preventDefault(); $('read').scrollIntoView(); open(e.clipboardData.files); } });
+  for (const t of ['dragover', 'drop']) $('view').addEventListener(t, (e) => { e.preventDefault(); if (t === 'drop') open(e.dataTransfer.files); });
   let cam;
   const halt = () => { cam?.getTracks().forEach((t) => t.stop()); cam = null; vid.hidden = true; $('cam').textContent = 'Use the camera'; };
   $('cam').addEventListener('click', async () => {
@@ -399,7 +418,7 @@ let found;
 // ---- how it works ----
 $('pair').innerHTML = [[1, 0.16], [0, 0.16], [1, 0.46], [0, 0.46]].map(([b, t]) => `<svg viewBox="0 0 100 100" role="img" aria-label="${b ? 'Leaning right, 1' : 'Leaning left, 0'}, ${t < 0.3 ? 'thin' : 'thick'}"><clipPath id="c${b}${t * 100}"><path d="M0 0h100v100H0z"/></clipPath><path clip-path="url(#c${b}${t * 100})" stroke="#0c0c0c" stroke-width="${t * 141}" d="${b ? 'M-50 150 150 -50' : 'M-50 -50 150 150'}"/></svg>`).join('');
 $('fits').innerHTML = '<tr><th>Print</th><th>All the detail</th><th>Longest</th></tr>' + SIZES.filter((s) => s.id !== 6).map((s) => `<tr><td>${s.name.split(',')[0]}</td><td class="n">${maxSeconds(s.id, 16, 40).toFixed(0)} s</td><td class="n">${maxSeconds(s.id, 8, 40).toFixed(0)} s</td></tr>`).join('');
-$('hurt').innerHTML = [['Everything wrong at once, picked at random', '199 of 200'], ['Tilted 40°, upside down, or curled paper', '20 of 20'], ['Blurred, shaken, dark, or with glare', '20 of 20'], ['Up to a third torn off or out of the shot', '28 of 28'], ['A quarter covered in coffee or pen', '8 of 8'], ['Faded by up to two thirds', '8 of 8'], ['Printed on a laser or inkjet printer', '24 of 24'], ['Photographed off a laptop screen', '12 of 12'], ['One close-up of less than half the picture', '7 of 10']].map(([a, b]) => `<tr><td>${a}</td><td class="n">${b}</td></tr>`).join('');
+$('hurt').innerHTML = [['Everything wrong at once, picked at random', '199 of 200'], ['Tilted 40°, upside down, or curled paper', '20 of 20'], ['Blurred, shaken, dark, or with glare', '20 of 20'], ['Up to a third torn off or out of the shot', '28 of 28'], ['A quarter covered in coffee or pen', '8 of 8'], ['Faded by up to two thirds', '8 of 8'], ['Printed on a laser or inkjet printer', '24 of 24'], ['Photographed off a laptop screen', '12 of 12'], ['Shrunk to 1600 pixels and squashed twice', '15 of 15'], ['One close-up of less than half the picture', '7 of 10']].map(([a, b]) => `<tr><td>${a}</td><td class="n">${b}</td></tr>`).join('');
 
 if (/^#(listen|ruin|make|read|how)$/.test(location.hash)) addEventListener('load', () => document.querySelector(location.hash)?.scrollIntoView());
 window.keepsay = { ask, get hero() { return hero; }, get ruin() { return ruin; }, get made() { return made; }, get found() { return found; } };

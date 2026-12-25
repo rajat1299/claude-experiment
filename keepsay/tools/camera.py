@@ -39,8 +39,9 @@ def damage(p, rng, kind, amount):
         p = 1 - (1 - p) * (1 - amount)
     return p
 
-def shoot(p, seed=0, cell=8.0, pxcell=10, tilt=15, roll=5, bend=0.0, blur=.8, motion=0, grain=.015, jpeg=88, light=.3, glare=0, lens=.02, kind='', amount=0, spread=.10, fill=1.12, crop=1):
-    """cell: camera pixels per stroke cell. blur in camera pixels. bend: bulge as a share of width. crop: keep only this share of the view."""
+def shoot(p, seed=0, cell=8.0, pxcell=10, tilt=15, roll=5, bend=0.0, blur=.8, motion=0, grain=.015, jpeg=88, light=.3, glare=0, lens=.02, kind='', amount=0, spread=.10, fill=1.12, crop=1, phone=0):
+    """cell: camera pixels per stroke cell. blur in camera pixels. bend: bulge as a share of width. crop: keep only this share of the view.
+    phone: how heavily the phone processes the picture (1 is a cautious phone, 2 smears and re-sharpens hard)."""
     rng = np.random.default_rng(int(seed)); p = p.astype('f4') / 255
     p = cv2.GaussianBlur(p, (0, 0), spread * pxcell)          # ink creeps
     p = np.clip((p - .5) * 1.15 + .45, 0, 1) * .84 + .07 + .012 * rng.normal(0, 1, p.shape)
@@ -76,6 +77,10 @@ def shoot(p, seed=0, cell=8.0, pxcell=10, tilt=15, roll=5, bend=0.0, blur=.8, mo
     if motion: k = np.zeros((25, 25), 'f4'); a = rng.uniform(0, np.pi); cv2.line(k, tuple((12 - motion / 2 * np.array([np.cos(a), np.sin(a)])).round().astype(int).tolist()), tuple((12 + motion / 2 * np.array([np.cos(a), np.sin(a)])).round().astype(int).tolist()), 1); out = cv2.filter2D(out, -1, k / k.sum())
     out = out + grain * rng.normal(0, 1, out.shape) * np.sqrt(np.clip(out, .05, 1)); out = out + .5 * (out - cv2.GaussianBlur(out.astype('f4'), (0, 0), 1.2))  # phones sharpen
     out = (np.clip(out, 0, 1) ** .8 * 255).astype('u1')
+    if phone:  # half-resolution colour sensor, noise removal that eats fine texture, local contrast, sharpening with halos
+        h, w = out.shape; bay = cv2.resize(cv2.resize(out, (int(w * .75), int(h * .75)), interpolation=cv2.INTER_AREA), (w, h), interpolation=cv2.INTER_CUBIC)
+        out = cv2.fastNlMeansDenoising(bay, None, 7 * phone, 5, 11); out = cv2.createCLAHE(1 + phone, (8, 8)).apply(out)
+        g = out.astype('f4'); g += .9 * phone * (g - cv2.GaussianBlur(g, (0, 0), 1.6)); out = np.clip(g, 0, 255).astype('u1')
     if crop < 1: a, b = (rng.uniform(.35, .65, 2) * ow * (1 - crop)).astype(int); out = out[b:b + int(oh * crop), a:a + int(ow * crop)]
     return cv2.imdecode(cv2.imencode('.jpg', out, [1, int(jpeg)])[1], 0)
 

@@ -92,8 +92,9 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
   <div class="words">
     <h2>Go on, ruin it.</h2>
     <p>The voice is scattered over the whole sheet, so damage never takes out a word. It wears away the finest detail first, then the likeness, and the words go last.</p>
-    <div class="row"><button id="tear">Tear a piece off</button><button id="spill">Spill coffee</button><button id="fresh">Fresh print</button></div>
-    <p class="small">Or drag across the painting to scribble on it.</p>
+    <div class="row"><button id="tear">Tear a piece off</button><button id="spill">Spill coffee</button><button id="send">Send it to a friend</button><button id="fresh">Fresh print</button></div>
+    <p class="small">Or drag across the painting to scribble on it. Sending shrinks and squashes it the way a chat app would, so press it a few times.</p>
+    <div class="small" id="sent" role="status"></div>
     <ul class="lives" id="lives">
       <li><i></i><strong>The words</strong><span></span></li>
       <li><i></i><strong>Who is speaking</strong><span></span></li>
@@ -135,8 +136,8 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
       <p>The second button plays what this page read back out of the finished picture. The voice is rebuilt from a very small description, so check it still sounds like them.</p>
       <div class="row"><button id="playIn">Your recording</button><button class="main" id="playOut">The picture</button></div>
       <div class="status small" id="madeSay" role="status"></div>
-      <div class="row" id="saves"><button id="savePdf">Save PDF to print</button><button id="savePng">Save PNG</button><button id="show">Show it full screen</button></div>
-      <p class="small">Print the PDF at 100%, on matte paper, at the best quality your printer has. Try reading it before you give it away, and keep the original recording as well.</p>
+      <div class="row" id="saves"><button id="savePdf">Save PDF to print</button><button id="saveJpg">Save picture to send</button><button id="show">Show it full screen</button></div>
+      <p class="small">You can also send the picture to someone in a chat. They open it here, or in the saved reader, and hear it. To print, use the PDF at 100%, on matte paper, at the best quality your printer has. Try reading it before you give it away, and keep the original recording as well.</p>
     </div>
   </div>
 </div></section>
@@ -144,9 +145,9 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
 <section class="band" id="read" style="padding-top:0"><div class="in two">
   <div class="words">
     <h2>Read one</h2>
-    <p>Take a photo of a print. Keep it sharp, and don’t worry about the angle, a bend in the paper or which way is up.</p>
+    <p>Take a photo of a print. Keep it sharp, and don’t worry about the angle, a bend in the paper or which way is up. A picture someone sent you works too, and so does a screenshot of one. You can paste it here.</p>
     <p>If it’s big, or in pieces, take several close-ups. They add up, in any order.</p>
-    <div class="row"><span class="btn">Photos of a print<input type="file" id="shot" accept="image/*" multiple aria-label="Choose or take photos of a print"></span><button id="cam">Use the camera</button></div>
+    <div class="row"><span class="btn">Choose pictures<input type="file" id="shot" accept="image/*" multiple aria-label="Choose or take photos of a print"></span><button id="cam">Use the camera</button></div>
     <div class="status" id="readSay" role="status"></div>
     <figure id="sofarBox" hidden><canvas id="sofar" role="img" aria-label="The parts of the picture seen so far"></canvas><figcaption class="small">What’s been seen so far. Yellow is still missing.</figcaption><button id="over">Start over</button></figure>
     <div class="row"><button class="main" id="readPlay" hidden>Hear it</button><button id="again" hidden>Try an example photo</button></div>
