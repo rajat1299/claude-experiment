@@ -88,3 +88,21 @@ export function washMap(rgb, w, h, strength = 1) {
   }
   return out;
 }
+
+/** Strokes over the wash (or plain white), as RGBA. */
+export function colour(im, tint, w, h, px) {
+  const out = new Uint8ClampedArray(im.width * im.height * 4);
+  const T = (x, y, k) => tint[(Math.max(0, Math.min(h - 1, y)) * w + Math.max(0, Math.min(w - 1, x))) * 3 + k];
+  for (let y = 0, i = 0; y < im.height; y++) {
+    const cy = (y + 0.5) / px - PAD, inY = cy > 0 && cy < h, fy = cy - 0.5, y0 = Math.floor(fy), v = fy - y0;
+    for (let x = 0; x < im.width; x++, i++) {
+      const g = im.data[i], cx = (x + 0.5) / px - PAD, o = i * 4;
+      out[o + 3] = 255;
+      if (tint && inY && cx > 0 && cx < w) {
+        const fx = cx - 0.5, x0 = Math.floor(fx), u = fx - x0;
+        for (let k = 0; k < 3; k++) out[o + k] = g / 255 * ((T(x0, y0, k) * (1 - u) + T(x0 + 1, y0, k) * u) * (1 - v) + (T(x0, y0 + 1, k) * (1 - u) + T(x0 + 1, y0 + 1, k) * u) * v);
+      } else out[o] = out[o + 1] = out[o + 2] = g;
+    }
+  }
+  return out;
+}

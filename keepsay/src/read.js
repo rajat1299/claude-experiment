@@ -52,7 +52,7 @@ function shrink(img, max) {
  * four-fold direction that almost nothing else in a photo has. Returns a coarse
  * map of where that texture is.
  */
-function texture(img) {
+export function texture(img) {
   const { data: g, width: w, height: h } = img, B = Math.max(16, Math.round(Math.max(w, h) / 72));
   const bw = Math.floor(w / B), bh = Math.floor(h / B), re = new Float64Array(bw * bh), im = new Float64Array(bw * bh), en = new Float64Array(bw * bh);
   for (let y = 1; y < bh * B - 1; y += 2) for (let x = 1; x < bw * B - 1; x++) {
@@ -88,7 +88,7 @@ function texture(img) {
 }
 
 /** Even out light and fading: ink near 0 and paper near 230 everywhere, judged where the strokes are. */
-function level(img, tex) {
+export function level(img, tex) {
   const { on, bw, bh, B } = tex, { data: g, width: w, height: h } = img;
   const lo = new Float32Array(bw * bh), hi = new Float32Array(bw * bh), hist = new Uint16Array(256);
   for (let j = 0; j < on.length; j++) if (on[j]) {
@@ -382,7 +382,7 @@ function flatten(img, map, w, h, k, x0 = 0, y0 = 0, warp = null) {
   sample.sort((a, b) => a - b);
   const eps = 0.08 * (sample[sample.length >> 1] || 1) + 1;
   for (let i = 0; i < P.length; i++) P[i] /= G[i] + eps;
-  return { m: P, W, H: Hh, k, pad };
+  return { m: P, r, W, H: Hh, k, pad, box: [xa, ya, xb + 1, yb + 1] };
 }
 
 const STEP = 12, HALF = 13; // block spacing and window, in cells
@@ -456,16 +456,27 @@ function track(F, w, h, known) {
   return { B, nx, ny };
 }
 
+/** Blocks whose place can be believed: they match the known strokes and agree with their neighbours. */
+function solid({ B, nx, ny }, k) {
+  const top = B.map((b) => b.p).sort((a, b) => b - a)[Math.floor(B.length * 0.03)], good = B.map((b) => b.p > Math.max(0.2, 0.45 * top));
+  return good.map((g, i) => {
+    if (!g) return false;
+    const x = i % nx, y = (i / nx) | 0; let n = 0;
+    for (const [a, c] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) { const X = x + a, Y = y + c, j = Y * nx + X; if (X >= 0 && Y >= 0 && X < nx && Y < ny && good[j] && Math.abs(B[j].dx - B[i].dx) + Math.abs(B[j].dy - B[i].dy) < 0.7 * k) n++; }
+    return n >= 3 || (n >= 2 && (!x || !y || x === nx - 1 || y === ny - 1));
+  });
+}
+
 /** Smooth the tracked shifts into a gentle warp, in cells, on top of an earlier one. */
 function toWarp(F, T, before) {
-  const { B, nx, ny } = T, sx = new Float32Array(nx * ny), sy = new Float32Array(nx * ny);
+  const { B, nx, ny } = T, ok = solid(T, F.k), sx = new Float32Array(nx * ny), sy = new Float32Array(nx * ny);
   for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
     // a plane through the trustworthy neighbours, so slopes carry through
     let S = 0, X = 0, Y = 0, XX = 0, YY = 0, XY = 0, U = 0, V = 0, XU = 0, YU = 0, XV = 0, YV = 0;
     for (let r = 2; r <= 8; r += 3) {
       S = X = Y = XX = YY = XY = U = V = XU = YU = XV = YV = 0;
       for (let j = Math.max(0, y - r); j <= Math.min(ny - 1, y + r); j++) for (let i = Math.max(0, x - r); i <= Math.min(nx - 1, x + r); i++) {
-        const b = B[j * nx + i], p = Math.max(0, b.p - 0.15);
+        const b = B[j * nx + i], p = ok[j * nx + i] ? Math.max(0, b.p - 0.15) : 0;
         if (!p) continue;
         const a = i - x, c = j - y, w = p * p * Math.exp(-(a * a + c * c) / (r * r * 0.4));
         S += w; X += w * a; Y += w * c; XX += w * a * a; YY += w * c * c; XY += w * a * c;
@@ -491,7 +502,7 @@ function toWarp(F, T, before) {
 /** One reliability-weighted value per cell, ready for error correction. */
 function collect(F, T, w, h, known) {
   const { m, W, H, k, pad } = F, { B, nx, ny } = T;
-  const llr = new Float32Array(w * h), raw = new Float32Array(w * h);
+  const raw = new Float32Array(w * h);
   const field = (cx, cy) => {
     const fx = Math.min(nx - 1, Math.max(0, (cx + 0.5 - STEP / 2) / STEP)), fy = Math.min(ny - 1, Math.max(0, (cy + 0.5 - STEP / 2) / STEP));
     const x = Math.min(nx - 2, fx | 0), y = Math.min(ny - 2, fy | 0), u = fx - x, v = fy - y;
@@ -505,6 +516,59 @@ function collect(F, T, w, h, known) {
     const u = X - ix, v = Y - iy, i = iy * W + ix;
     raw[y * w + x] = (m[i] * (1 - u) + m[i + 1] * u) * (1 - v) + (m[i + W] * (1 - u) + m[i + W + 1] * u) * v;
   }
+  return { ...weigh(raw, w, h, known), field };
+}
+
+/**
+ * Learn, from the known strokes of this very photo, how a stroke and its neighbours
+ * look through its blur and shake, and undo it: a least-squares equaliser.
+ */
+function equalise(F, field, w, h, known, first) {
+  const { r, W, H, k, pad } = F, R = 7, D = 2 * R + 1, N = D * D + 1, step = k / 3; // a third of a cell apart, 2.3 cells each way
+  const grab = (x, y, out) => {
+    const [dx, dy] = field(x, y), X = (x + pad + 0.5) * k - 0.5 + dx, Y = (y + pad + 0.5) * k - 0.5 + dy;
+    let s = 0, ss = 0, n = 0;
+    for (let j = -R; j <= R; j++) for (let i = -R; i <= R; i++, n++) {
+      const u = X + i * step, v = Y + j * step, ix = Math.floor(u), iy = Math.floor(v);
+      let z = 0;
+      if (ix >= 0 && iy >= 0 && ix < W - 1 && iy < H - 1) { const a = u - ix, b = v - iy, q = iy * W + ix; if (r[q] < 0 || r[q + W + 1] < 0) return false; z = (r[q] * (1 - a) + r[q + 1] * a) * (1 - b) + (r[q + W] * (1 - a) + r[q + W + 1] * a) * b; } else return false;
+      out[n] = z; s += z; ss += z * z;
+    }
+    const m = s / n, d = 1 / Math.sqrt(ss / n - m * m + 4);
+    for (let i = 0; i < n; i++) out[i] = (out[i] - m) * d;
+    out[n] = 1;
+    return true;
+  };
+  // two halves, so each known stroke is judged by a filter that never saw it
+  const A = [0, 1].map(() => new Float64Array(N * N)), B = [0, 1].map(() => new Float64Array(N)), v = new Float32Array(N), count = [0, 0];
+  const half = (x, y) => ((x >> 4) + (y >> 4)) & 1;
+  for (let y = 2; y < h; y += 4) for (let x = 2; x < w; x += 4) {
+    if (first.trust[(y >> 2) * first.tw + (x >> 2)] < 0.3 || !grab(x, y, v)) continue;
+    const g = half(x, y), a = A[g], b = B[g], t = known[y * w + x]; count[g]++;
+    for (let i = 0; i < N; i++) { const q = v[i]; b[i] += q * t; for (let j = i, o = i * N; j < N; j++) a[o + j] += q * v[j]; }
+  }
+  if (count[0] < 150 || count[1] < 150) return null;
+  const solve = (a, b, n) => { // Cholesky with a little ridge
+    const L = Float64Array.from(a), x = Float64Array.from(b), ridge = 0.03 * n;
+    for (let i = 0; i < N; i++) L[i * N + i] += ridge;
+    for (let i = 0; i < N; i++) for (let j = i; j < N; j++) { let s = L[i * N + j]; for (let q = 0; q < i; q++) s -= L[q * N + i] * L[q * N + j]; L[i * N + j] = i === j ? Math.sqrt(Math.max(s, 1e-9)) : s / L[i * N + i]; }
+    for (let i = 0; i < N; i++) { for (let q = 0; q < i; q++) x[i] -= L[q * N + i] * x[q]; x[i] /= L[i * N + i]; }
+    for (let i = N - 1; i >= 0; i--) { for (let q = i + 1; q < N; q++) x[i] -= L[i * N + q] * x[q]; x[i] /= L[i * N + i]; }
+    return Float32Array.from(x);
+  };
+  const f = [solve(A[0], B[0], count[0]), solve(A[1], B[1], count[1])], raw = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (first.trust[(y >> 2) * first.tw + (x >> 2)] <= 0 || !grab(x, y, v)) continue;
+    const c = f[1 - half(x, y)]; let s = 0;
+    for (let i = 0; i < N; i++) s += c[i] * v[i];
+    raw[y * w + x] = s;
+  }
+  return weigh(raw, w, h, known);
+}
+
+/** Turn raw lean into evidence, by how well it agrees with the known strokes nearby. */
+function weigh(raw, w, h, known) {
+  const llr = new Float32Array(w * h);
   // how far can strokes be trusted around here? ask the known ones
   const gw = Math.ceil(w / 4), gh = Math.ceil(h / 4), R = 4;
   const trust = new Float32Array(gw * gh);
@@ -525,7 +589,9 @@ function collect(F, T, w, h, known) {
     if (t > 1) seen++;
     llr[y * w + x] = -t * raw[y * w + x];
   }
-  return { llr, raw, trust, tw: gw, th: gh, seen: seen / (w * h) };
+  let worth = 0;
+  for (let y = 2; y < h; y += 4) for (let x = 2; x < w; x += 4) { const z = raw[y * w + x] * known[y * w + x] * trust[(y >> 2) * gw + (x >> 2)]; worth += 1 - Math.log2(1 + Math.exp(-Math.max(-30, z))); }
+  return { llr, raw, trust, tw: gw, th: gh, seen: seen / (w * h), worth: worth / (gw * gh) };
 }
 
 /** Which grid is this and which way up? Tries each, looking for the known strokes. */
@@ -604,9 +670,87 @@ function fitMap(pts, flat) {
   return M.flat().map((z) => z / M[2][2]);
 }
 
+/** Slide a patch of leans over the known strokes of every picture, in all four turns. */
+function search(v, S) {
+  let best = { z: 0 };
+  for (let rot = 0; rot < 4; rot++) {
+    if (rot) { const t = new Float32Array(S * S); for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) t[x * S + S - 1 - y] = -v[y * S + x]; v = t; } // a quarter turn clockwise
+    const n = S / 4;
+    for (let ry = 0; ry < 4; ry++) for (let rx = 0; rx < 4; rx++) {
+      const q = new Float32Array(n * n); let e = 0;
+      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const z = v[(j * 4 + ry) * S + i * 4 + rx]; q[j * n + i] = z; e += z * z; }
+      const norm = 1 / Math.sqrt(e + 0.01), floor = 1.6 / norm; // half way, the right place is well past this
+      for (const grid of GRIDS) {
+        const { pilot } = gridMap(grid.id), gw = grid.w >> 2, gh = grid.h >> 2;
+        let P = grids4.get(grid.id);
+        if (!P) grids4.set(grid.id, (P = Int8Array.from({ length: gw * gh }, (_, i) => (pilot[(Math.floor(i / gw) * 4 + 2) * grid.w + (i % gw) * 4 + 2] ? 1 : -1))));
+        for (let gy = -3; gy <= gh - n + 3; gy++) for (let gx = -3; gx <= gw - n + 3; gx++) {
+          let t = 0;
+          for (let j = Math.max(0, -gy); j < n && gy + j < gh; j++) { let c = (gy + j) * gw + gx, r = j * n; for (let i = Math.max(0, -gx), i1 = Math.min(n, gw - gx); i < i1; i++) t += P[c + i] * q[r + i]; if (j === n >> 1 && t < floor) break; }
+          t *= norm;
+          if (t > best.z) best = { z: t, grid, rot, ox: gx * 4 + 2 - rx, oy: gy * 4 + 2 - ry };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+// Reads lean through blur: the average of what equalise() learned from many blurred photos.
+// A 15 x 15 filter, a third of a cell apart, as a sum of four products of odd rows.
+const ROWS = [[1, -0.112, -0.102, -0.001, -0.358, -0.233, -0.08, -1.019], [-1, 0.092, 0.085, 0.258, 0.137, 0.299, 0.432, -0.169], [-1, 0.027, -0.098, 0.181, -0.177, -0.229, 0.162, 0.108], [1, 0.192, -0.062, 0.067, 0.101, -0.049, -0.08, -0.033]].map(([sign, ...half]) => ({ sign, row: Float32Array.of(...half.map((v) => -v), 0, ...[...half].reverse()) }));
+const THROUGH = Float32Array.from({ length: 225 }, (_, i) => ROWS.reduce((t, { sign, row }) => t + sign * row[i % 15] * row[(i / 15) | 0], 0));
+
+/** The same filter over a whole flattened picture: replaces its lean map. */
+function deepen(F) {
+  const { r, W, H, k } = F, n = W * H, st = Math.round(k / 3), out = new Float32Array(n), t = new Float32Array(n), R = 7 * st, [xa, ya, xb, yb] = F.box;
+  for (const { sign, row } of ROWS) {
+    t.fill(0);
+    for (let j = -7; j <= 7; j++) if (j) { const c = row[j + 7], o = j * st; for (let y = ya; y < yb; y++) for (let i = y * W + Math.max(R, xa), e = y * W + Math.min(W - R, xb); i < e; i++) t[i] += c * r[i + o]; }
+    for (let j = -7; j <= 7; j++) if (j) { const c = sign * row[j + 7], o = j * st * W; for (let y = Math.max(R, ya); y < Math.min(H - R, yb); y++) for (let i = y * W + xa, e = y * W + xb; i < e; i++) out[i] += c * t[i + o]; }
+  }
+  // against how busy each spot is
+  const box = (a) => {
+    const b = new Float32Array(n), w = 1 / (2 * R + 1);
+    for (let y = 0; y < H; y++) { let s = 0; for (let x = 0; x < W; x++) { s += a[y * W + x]; if (x > 2 * R) s -= a[y * W + x - 2 * R - 1]; if (x >= 2 * R) b[y * W + x - R] = s * w; } }
+    const c = new Float32Array(n), s = new Float32Array(W);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { s[x] += b[y * W + x]; if (y > 2 * R) s[x] -= b[(y - 2 * R - 1) * W + x]; if (y >= 2 * R) c[(y - R) * W + x] = s[x] * w; }
+    return c;
+  };
+  const m = box(r), q = box(r.map((v) => v * v));
+  for (let i = 0; i < n; i++) out[i] = r[i] < 0 ? 0 : 0.15 * out[i] / Math.sqrt(Math.max(0, q[i] - m[i] * m[i]) + 16);
+  return { ...F, m: out };
+}
+
+/** A smooth bend, as a low polynomial through the shifts seen so far; carries on gently past them. */
+function bend(pts, deg) {
+  let mx = 0, my = 0; for (const p of pts) { mx += p[0]; my += p[1]; } mx /= pts.length; my /= pts.length;
+  const K = 100, pow = [];
+  for (let d = 0; d <= deg; d++) for (let i = 0; i <= d; i++) pow.push([d - i, i]);
+  const n = pow.length, base = (x, y) => { const X = (x - mx) / K, Y = (y - my) / K; return pow.map(([a, b]) => X ** a * Y ** b); };
+  let c = null;
+  for (let it = 0; it < 5; it++) {
+    const A = Array.from({ length: n }, () => new Float64Array(n + 2));
+    for (const [x, y, dx, dy, w0] of pts) {
+      const f = base(x, y); let w = w0;
+      if (c) { let u = 0, v = 0; for (let i = 0; i < n; i++) { u += c[i][0] * f[i]; v += c[i][1] * f[i]; } w /= 1 + ((u - dx) ** 2 + (v - dy) ** 2) / 0.25; }
+      for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) A[i][j] += w * f[i] * f[j]; A[i][n] += w * f[i] * dx; A[i][n + 1] += w * f[i] * dy; }
+    }
+    for (let i = 0; i < n; i++) A[i][i] += 1e-6 * pts.length * 4 ** (pow[i][0] + pow[i][1]);
+    for (let i = 0; i < n; i++) { let p = i; for (let r = i + 1; r < n; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r; [A[i], A[p]] = [A[p], A[i]]; for (let r = 0; r < n; r++) if (r !== i) { const f = A[r][i] / A[i][i]; for (let k = i; k < n + 2; k++) A[r][k] -= f * A[i][k]; } }
+    c = A.map((r, i) => [r[n] / r[i], r[n + 1] / r[i]]);
+  }
+  const C = Float64Array.from(c.flat());
+  return (x, y, out) => {
+    const X = (x - mx) / K, Y = (y - my) / K; let u = 0, v = 0, i = 0;
+    for (let d = 0; d <= deg; d++) { let t = X ** d; for (let j = 0; j <= d; j++) { const q = j ? X ** (d - j) * Y ** j : t; u += C[i++] * q; v += C[i++] * q; } }
+    out[0] = u; out[1] = v;
+  };
+}
+
 /** Which picture, and where in it, is this patch of strokes? */
-function place(img, p) {
-  const S = 36, k = 6, { a, b } = p;
+export function place(img, p) {
+  const S = p.n > 128 ? 48 : 36, k = 6, { a, b } = p;
   // x + y and x - y of the strokes, from the two frequencies
   let s = [a.fx, a.fy], d = [b.fx, b.fy], ps = a.ph / (2 * Math.PI) + 0.5, pd = b.ph / (2 * Math.PI) + 0.5;
   if (s[0] * d[1] - s[1] * d[0] > 0) { d = [-d[0], -d[1]]; pd = -pd; } // keep left and right the right way round
@@ -616,85 +760,103 @@ function place(img, p) {
   const to = (ox, oy) => { const m = [Y[1] / det, -X[1] / det, 0, -Y[0] / det, X[0] / det, 0, 0, 0, 1], x0 = X[2] + ox, y0 = Y[2] + oy; m[2] = p.cx - m[0] * x0 - m[1] * y0; m[5] = p.cy - m[3] * x0 - m[4] * y0; return m; };
   const L = to(S / 2 + o, S / 2 + o), F = flatten(img, flatMap(L), S, S, k);
   const pick = (h) => Float32Array.from({ length: S * S }, (_, i) => F.m[((Math.floor(i / S) + F.pad) * k + 3 + h) * F.W + (i % S + F.pad) * k + 3 + h]);
-  const sum = (v) => v.reduce((t, x) => t + Math.abs(x), 0), v0 = pick(0), v3 = pick(3), half = sum(v3) > sum(v0) ? 0.5 : 0;
-  let v = half ? v3 : v0, best = { z: 0 };
-  for (let rot = 0; rot < 4; rot++) {
-    if (rot) { const t = new Float32Array(S * S); for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) t[x * S + S - 1 - y] = -v[y * S + x]; v = t; } // a quarter turn clockwise
-    const n = S / 4;
-    for (let ry = 0; ry < 4; ry++) for (let rx = 0; rx < 4; rx++) {
-      const q = new Float32Array(n * n); let e = 0;
-      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const z = v[(j * 4 + ry) * S + i * 4 + rx]; q[j * n + i] = z; e += z * z; }
-      const norm = 1 / Math.sqrt(e + 0.01);
-      for (const grid of GRIDS) {
-        const { pilot } = gridMap(grid.id), gw = grid.w >> 2, gh = grid.h >> 2;
-        let P = grids4.get(grid.id);
-        if (!P) grids4.set(grid.id, (P = Int8Array.from({ length: gw * gh }, (_, i) => (pilot[(Math.floor(i / gw) * 4 + 2) * grid.w + (i % gw) * 4 + 2] ? 1 : -1))));
-        for (let gy = -3; gy <= gh - n + 3; gy++) for (let gx = -3; gx <= gw - n + 3; gx++) {
-          let t = 0;
-          for (let j = Math.max(0, -gy); j < n && gy + j < gh; j++) { let c = (gy + j) * gw + gx, r = j * n; for (let i = Math.max(0, -gx), i1 = Math.min(n, gw - gx); i < i1; i++) t += P[c + i] * q[r + i]; }
-          t *= norm;
-          if (t > best.z) best = { z: t, grid, rot, ox: gx * 4 + 2 - rx, oy: gy * 4 + 2 - ry };
-        }
-      }
-    }
+  const deep = (h) => Float32Array.from({ length: S * S }, (_, c) => {
+    const at = ((Math.floor(c / S) + F.pad) * k + 3 + h) * F.W + (c % S + F.pad) * k + 3 + h; let t = 0, u = 0, uu = 0;
+    for (let j = -7, i = 0; j <= 7; j++) for (let q = -7; q <= 7; q++, i++) { const z = F.r[at + 2 * j * F.W + 2 * q] || 0; t += THROUGH[i] * z; u += z; uu += z * z; }
+    return t / Math.sqrt(uu * 225 - u * u + 1e4);
+  });
+  const sum = (v) => v.reduce((t, x) => t + Math.abs(x), 0), v0 = pick(0), v3 = pick(3), h0 = sum(v3) > sum(v0) ? 3 : 0;
+  let best = { z: 0 };
+  for (const [h, how] of p.n > 128 ? [[h0, deep], [3 - h0, deep]] : [[h0, pick]]) {
+    const got = search(how(h), S);
+    if (got.z > best.z) best = { ...got, half: h / 6, deep: how === deep };
+    if (best.z > 6.8) break;
   }
   if (!best.grid) return null;
   // page position → patch position (turned back) → photo
-  const { rot, ox, oy } = best, turn = [([x, y]) => [x, y], ([x, y]) => [y, S - x], ([x, y]) => [S - x, S - y], ([x, y]) => [S - y, x]][rot];
+  const { rot, ox, oy, half } = best, turn = [([x, y]) => [x, y], ([x, y]) => [y, S - x], ([x, y]) => [S - x, S - y], ([x, y]) => [S - y, x]][rot];
   const pts = [];
   for (const y of [0, S / 2, S]) for (const x of [0, S / 2, S]) { const [a1, b1] = turn([x, y]), [u, w] = apply(L, a1 + o + half, b1 + o + half); pts.push([ox + x + o, oy + y + o, u, w, 1]); }
   return { ...best, H: fitMap(pts, true) };
 }
 const grids4 = new Map();
 
+/** Look all over the photo for the pitch of strokes. Best places first. */
+export function survey(img) {
+  const { width: w, height: h } = img, out = [], n = 256, step = Math.max(110, Math.min(w, h) / 9);
+  if (Math.min(w, h) < n) return out;
+  for (let y = n / 2; y <= h - n / 2; y += step) for (let x = n / 2; x <= w - n / 2; x += step) { const p = pitch(img, x, y, n); if (p && p.score > 18) out.push(p); }
+  return out.sort((a, b) => b.score - a.score);
+}
+
 /** Start from one recognised patch and follow the strokes out to the rest of the picture. */
-function locate(img, tex) {
-  const spots = [], { on, bw, bh, B } = tex, n = 128;
-  for (let y = 1; y < bh - 1; y += 3) for (let x = 1; x < bw - 1; x += 3) { let c = 0; for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) c += on[(y + j) * bw + x + i]; if (c === 9) spots.push([(x + 0.5) * B, (y + 0.5) * B]); }
-  const step = Math.max(1, Math.floor(spots.length / 24)), P = [];
-  for (let i = step >> 1; i < spots.length; i += step) { const p = pitch(img, ...spots[i], n); if (p) P.push(p); }
-  P.sort((a, b) => b.score - a.score);
+function locate(img, big) {
   let seed = null;
-  for (const p of P.slice(0, 5)) { const s = place(img, p); if (s && (!seed || s.z > seed.z)) seed = s; if (seed?.z > 6.8) break; }
+  // small patches suit bent paper, big ones suit blur
+  for (const p of big.slice(0, 5)) {
+    for (const q of [pitch(img, p.cx, p.cy, 128), p]) { const s = q && q.score > 8 && place(img, q); if (s && (!seed || s.z > seed.z)) seed = s; if (seed?.z > 6.8) break; }
+    if (seed?.z > 6.8) break;
+  }
   if (!seed || seed.z < 5.6) return null;
   const { grid } = seed, { w, h } = grid, known = knownOf(grid.id), o = PAD - MARGIN;
-  const Q = 4; // coarse is enough for finding the way
-  let H = seed.H, had = 0;
-  for (let it = 0; it < 9; it++) {
-    const F = flatten(img, flatMap(H), w, h, Q), T = track(F, w, h, known);
-    if (!T) return null;
+  let H = seed.H, had = 0, stall = 0, deep = seed.deep;
+  for (let it = 0; it < 14; it++) {
+    const Q = deep ? 3 : 4, G = flatten(img, flatMap(H), w, h, Q), F = deep ? deepen(G) : G, T = track(F, w, h, known); // coarse is enough for finding the way
+    if (!T && deep) return null;
     const pts = [];
     let far = 0;
-    T.B.forEach((b, i) => {
-      if (b.p < 0.3) return;
+    const ok = T && solid(T, Q);
+    T?.B.forEach((b, i) => {
+      if (!ok[i]) return;
       const x = (i % T.nx) * STEP + STEP / 2 + 0.5 + o, y = Math.floor(i / T.nx) * STEP + STEP / 2 + 0.5 + o;
       pts.push([x, y, ...apply(H, x + b.dx / Q, y + b.dy / Q), b.p]); far = Math.max(far, Math.abs(b.dx), Math.abs(b.dy));
     });
+    if (pts.length < 6 && !deep) { deep = true; continue; } // too blurred for the plain way
     if (pts.length < 4) return null;
     const next = fitMap(pts, pts.length < 14);
     if (!next) return null;
     H = next;
-    if (it > 1 && pts.length <= had * 1.03 && pts.length >= 14) break;
+    stall = pts.length <= had * 1.03 ? stall + 1 : 0;
+    if (stall > 1 && pts.length >= 14) { if (deep || pts.length > 0.6 * T.B.length) break; deep = true; stall = 0; } // look harder before giving up
     had = Math.max(had, pts.length);
   }
-  return { grid, rot: seed.rot, map: flatMap(H), corners: [[0, 0], [w + 2 * o, 0], [w + 2 * o, h + 2 * o], [0, h + 2 * o]].map((c) => apply(H, ...c)), z: seed.z, blocks: had };
+  // curled paper: let the sheet bow, a little further each time
+  let warp = null, best = 0;
+  const line = new Float32Array(2), all = Math.ceil(w / STEP) * Math.ceil(h / STEP);
+  for (let it = 0; it < 12 && had < 0.9 * all; it++) {
+    const F = deepen(flatten(img, flatMap(H), w, h, 3, 0, 0, warp)), T = track(F, w, h, known);
+    if (!T) break;
+    const ok = solid(T, 3), pts = [];
+    T.B.forEach((b, i) => { if (!ok[i]) return; const x = (i % T.nx) * STEP + STEP / 2 + 0.5, y = Math.floor(i / T.nx) * STEP + STEP / 2 + 0.5, dx = b.dx / 3, dy = b.dy / 3; line[0] = line[1] = 0; if (warp) warp(x + dx, y + dy, line); pts.push([x, y, dx + line[0], dy + line[1], b.p]); });
+    if (pts.length < 20 || (it > 1 && pts.length <= best * 1.01)) break;
+    best = Math.max(best, pts.length);
+    warp = bend(pts, pts.length > 0.45 * all ? 4 : pts.length > 0.2 * all ? 3 : 2);
+  }
+  return { grid, warp, rot: seed.rot, map: flatMap(H), corners: [[0, 0], [w + 2 * o, 0], [w + 2 * o, h + 2 * o], [0, h + 2 * o]].map((c) => apply(H, ...c)), z: seed.z, blocks: had };
 }
 
+const full = (d) => !!d?.layers && d.groups.every(Boolean);
+
 /** Read every stroke from a rough position, unbending the paper in up to three passes. */
-function settle(img, { corners, grid, rot, map }) {
+function settle(img, { corners, grid, rot, map, warp = null }, passes = 7) {
   const { w, h } = grid, known = knownOf(grid.id);
   const cellPx = Math.sqrt(Math.abs(corners.reduce((s, p, i) => { const n = corners[(i + 1) % 4]; return s + p[0] * n[1] - n[0] * p[1]; }, 0)) / 2 / ((w + 6) * (h + 6)));
   const k = cellPx > 6.5 && w * h < 150000 ? 8 : 6;
-  let out = null, warp = null;
-  for (let pass = 0; pass < 3; pass++) {
-    const F = flatten(img, map, w, h, k, 0, 0, warp);
+  let out = null;
+  for (let pass = 0, last = 0; pass < passes; pass++) {
+    const G = flatten(img, map, w, h, pass ? 6 : k, 0, 0, warp), F = pass ? deepen(G) : G;
     const T = track(F, w, h, known);
-    if (!T) break;
-    const C = collect(F, T, w, h, known), d = decode(grid.id, C.llr);
+    if (!T) continue;
+    let C = collect(F, T, w, h, known), d = decode(grid.id, C.llr);
+    if (!full(d) && C.seen > 0.05) {
+      const S = equalise(F, C.field, w, h, known, C), e = S && decode(grid.id, S.llr);
+      if (S && ((e?.layers || 0) > (d?.layers || 0) || (!d?.layers && S.worth > C.worth))) { C = S; d = e; }
+    }
     const stuck = out && C.seen < out.C.seen + 0.02;
     if (!out || (d?.layers || 0) > (out.d?.layers || 0) || (!d?.layers && C.seen > out.C.seen)) out = { C, d, T };
     // every group came back, or this picture simply is not going to improve
-    if ((d && d.layers && d.groups.every(Boolean)) || (stuck && C.seen < 0.45)) break;
+    if (full(d) || (pass > 1 && C.worth < last * 1.03) || (stuck && C.seen < 0.45)) break;
+    last = Math.max(last, C.worth);
     warp = toWarp(F, T, warp);
   }
   if (!out) return { ok: false, why: 'blurry', corners, cellPx, grid, seen: 0 };
@@ -716,7 +878,7 @@ function settle(img, { corners, grid, rot, map }) {
  * plain `why` when the voice cannot be read.
  */
 export function read(img, opts = {}) {
-  const tex = texture(img);
+  const tex = texture(img), photo = img;
   if (tex.size >= 12) img = level(img, tex);
   let r = { ok: false, why: 'no-frame', seen: 0 };
   if (opts.how !== 'strokes') {
@@ -727,12 +889,19 @@ export function read(img, opts = {}) {
       if (id && (!best || id.z > best.z)) best = id;
       if (id && id.z > 5) break;
     }
-    if (best && best.z >= 3.8) r = settle(img, best);
+    if (best && best.z >= 3.8) r = settle(img, best, 2);
     else if (frames.length) r = { ok: false, why: 'no-strokes', corners: best?.corners || frames[0].corners, z: best?.z, seen: 0 };
     if (r.ok && r.groups.every(Boolean)) return r;
   }
   // the border did not get us everything: go by the strokes themselves
-  if (tex.size < 12 || opts.how === 'frame') return r;
-  const at = locate(img, tex), s = at && settle(img, at);
+  if (opts.how === 'frame') return r;
+  const big = survey(img);
+  if (big.length < 2) return r;
+  if (tex.size < 12 || r.why === 'no-frame' || r.why === 'no-strokes') { // the first look for texture was fooled: go by where the pitch shows
+    tex.on.fill(0);
+    for (const p of big) for (let y = Math.floor((p.cy - 110) / tex.B); y * tex.B < p.cy + 110; y++) for (let x = Math.floor((p.cx - 110) / tex.B); x * tex.B < p.cx + 110; x++) if (x >= 0 && y >= 0 && x < tex.bw && y < tex.bh) tex.on[y * tex.bw + x] = 1;
+    img = level(photo, tex);
+  }
+  const at = locate(img, big), s = at && settle(img, at);
   return s && (s.ok ? (s.layers || 0) > (r.layers || 0) : !r.ok && s.seen >= r.seen) ? { ...s, by: 'strokes' } : r;
 }

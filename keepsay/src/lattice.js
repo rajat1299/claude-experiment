@@ -60,5 +60,5 @@ export function pitch(img, cx, cy, n = 128) {
     for (let v = 0; v < n; v++) for (let u = 0; u < n; u++) { const p = 2 * Math.PI * (X * (u - n / 2) + Y * (v - n / 2)) / n, z = (g[(y0 + v) * w + x0 + u] - mean) * win[u] * win[v]; sr += z * Math.cos(p); si -= z * Math.sin(p); }
     return { fx: X / n, fy: Y / n, ph: Math.atan2(si, sr) };
   };
-  return { cx: x0 + n / 2, cy: y0 + n / 2, a: fine(best.a), b: fine(best.b), score: best.score };
+  return { n, cx: x0 + n / 2, cy: y0 + n / 2, a: fine(best.a), b: fine(best.b), score: best.score };
 }
