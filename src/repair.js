@@ -159,8 +159,9 @@ async function resolve(db, change) {
   return { jobs, inserts, patch };
 }
 
-/** The ids of an action that fails now are kept, in case a later repair makes it work again. */
-const clockOf = (rec, old) => ({ ...old.pins, ...(rec.pins.$now ? { $now: rec.pins.$now } : {}) });
+const clockOf = (rec) => (rec.pins.$now ? { $now: rec.pins.$now } : {});
+/** An action that now fails, or adds fewer rows, keeps the ids it was given before, in case a later repair makes it add them again. */
+const keepPins = (old, now) => ({ ...old, ...Object.fromEntries(Object.entries(now).map(([t, list]) => [t, Array.isArray(list) ? [...list, ...(old[t] ?? []).slice(list.length)] : list])) });
 const MOVED = new Error('History kept moving while the repair was being applied. Try again.');
 const headOf = async (db) => (await db('SELECT count(*), max(pos), (SELECT count(*) FROM _retcon_revisions) FROM _retcon_log'))[0];
 
@@ -241,7 +242,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
           if (e.again) throw e;
           await world.undo();
           ids.back(saved);
-          return { rec, ...out, keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec, old) };
+          return { rec, ...out, keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec) };
         }
         out.changes &&= rec.changes;
       } else { await world.undo(); ids.back(saved); }
@@ -256,14 +257,14 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     try {
       const result = load(dump((await fn(rec.ctx, input)) ?? null));
       return { keep: true, state: 'ok', result, error: null, changes: rec.changes, effects: rec.effects, pins: rec.pins };
-    } catch (e) { return { keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec, old) }; }
+    } catch (e) { return { keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec) }; }
   });
 
   /** No code to run: repeat the same statements on the new facts, and flag it. */
   const repeat = (a, old, job) => run(a, old, job, async (rec) => {
     await rec.recheck(old.ops, { compare: false });
     const failed = rec.ops.find((o) => o.e && !old.ops.some((p) => p.sql === o.sql && p.e));
-    if (failed) return { keep: false, state: 'failed', result: null, error: failed.e, changes: [], effects: old.effects, pins: clockOf(rec, old) };
+    if (failed) return { keep: false, state: 'failed', result: null, error: failed.e, changes: [], effects: old.effects, pins: clockOf(rec) };
     return { keep: true, state: old.error ? 'failed' : 'ok', result: old.result, error: old.error, changes: rec.changes, effects: old.effects, pins: rec.pins };
   });
 
@@ -292,6 +293,17 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     const reads = new Reads();
     reads.changes(world, [...did, ...out]);
     return { rec: { reads, ops: [] }, state: 'ok', result: null, error: null, changes: out.filter(([, , b, c]) => !same(b, c)), effects: [], pins: {}, clash };
+  };
+
+  /** Is everything this agent saw before this decision, and the decision itself, what it was when it was first made? Then there is nothing to ask, whatever happened in between. */
+  const asFirst = async (a, input) => {
+    if (!a.session) return false;
+    const now = new Map((await db("SELECT id,state,result,error FROM _retcon_log WHERE ended IS NULL AND rev > 0 AND session=? AND pos < ? AND name != '@effect'", [a.session, a.pos])).map(([id, state, result, error]) => [id, { state, result: load(result), error }]));
+    for (const u of updates) if (u.a.session === a.session && u.a.name !== '@effect') now.set(u.a.id, u.row);
+    const first = async (id) => (await db('SELECT state,result,error,input FROM _retcon_log WHERE id=? AND rev=0', [id]))[0];
+    for (const [id, r] of now) { const f = await first(id); if (!f || f[0] !== r.state || (f[2] ?? null) !== (r.error ?? null) || !same(load(f[1]), r.result)) return false; }
+    const me = await first(a.id);
+    return !!me && same(load(me[3]), input);
   };
 
   for (let i = 0; i < line.length; i++) {
@@ -324,7 +336,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
 
       let verdict = null;
       // Something that failed left nothing behind to reconsider.
-      if (step && shaken && !job && a.name !== '@look' && a.state === 'ok') {
+      if (step && shaken && !job && a.name !== '@look' && a.state === 'ok' && !(await asFirst(a, input))) {
         brief = { actor: a.actor, session: a.session, task: (await rc.meta('task:' + a.session)) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, step: a.name.slice(1), input } };
         because = shaken.because;
         if (rethink) {
@@ -351,7 +363,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
             diff = await rec.recheck(old.ops);
             if (diff) return { keep: false };
             const failed = a.state === 'failed';
-            return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec, old) : rec.pins };
+            return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec) : rec.pins };
           });
           if (diff) { because = { sql: diff.sql, params: diff.params, before: diff.before, after: diff.after, from: drift.sources(diff) }; now = null; } else count.rechecked++;
         }
@@ -386,7 +398,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       if (now.state !== 'removed' && !(same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.session)) unsettled.set(a.session, { action: a.id, because: because ?? { sql: input?.sql, params: input?.params, before: old.result, after: now.result, from: [a.id] } });
     }
 
-    const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.ops, changes: now.changes, pins: now.pins, effects: now.effects };
+    const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held';
     if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? stillOpen(old.held, { reason, brief: brief && { ...brief, related: related(brief, old.changes, drift) }, because }) : asked ? null : old.held ?? null, wasEffects });
     const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
@@ -405,8 +417,8 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     }
     return true;
   };
-  for (const u of updates) if (u.held && await settled(u.held)) { u.held = null; const e = entries.find((x) => x.id === u.a.id); if (e.outcome === 'held') { Object.assign(e, { outcome: 'stands', because: null, reason: null }); count.held--; } }
-  for (const [id, h] of await db('SELECT id, held FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL')) if (!byId.has(id) && await settled(load(h))) closes.push(id);
+  for (const u of updates) if (u.held && (await settled(u.held) || await asFirst(u.a, u.row.input))) { u.held = null; const e = entries.find((x) => x.id === u.a.id); if (e.outcome === 'held') { Object.assign(e, { outcome: 'stands', because: null, reason: null }); count.held--; } }
+  for (const [id, h, session, pos, input] of await db('SELECT id, held, session, pos, input FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL')) if (!byId.has(id) && (await settled(load(h)) || await asFirst({ id, session, pos }, load(input)))) closes.push(id);
 
   const sent = new Map();
   for (const { row, wasEffects } of updates) for (const { id } of [...wasEffects, ...row.effects]) if (!sent.has(id)) sent.set(id, (([s, late]) => ({ sent: load(s), late }))((await db('SELECT sent, held FROM _retcon_effects WHERE id=?', [id]))[0] ?? ['null', 1]));
