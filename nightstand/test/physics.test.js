@@ -1,0 +1,33 @@
+import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs';
+import R from '../vendor/rapier.mjs'; import { run, hurt } from '../src/sim.js'; import { unpack, shake, peak, carry } from '../src/motion.js'; import { fits, KINDS } from '../src/things.js'; import { apply, moves, heat } from '../src/crowd.js';
+await R.init();
+const G = 9.80665, recs = unpack(JSON.parse(fs.readFileSync(new URL('../data/quakes.json', import.meta.url))));
+const T = (id, kind, x, z, turn, more) => ({ id, kind, x, z, turn, ...more });
+const alone = (t, w = 6) => ({ w, d: w, h: 2.5, door: { wall: 2, at: 0.2 }, things: [t] });
+const wave = (n, f) => { const z = Float32Array.from({ length: n }, (_, i) => f(i / 200)); return { rate: 200, n, x: new Float32Array(n), up: new Float32Array(n), z }; };
+
+/** Housner's rocking block, one full sine of ground acceleration: how strong before it goes over. */
+function housner(bw, h, A, f) { const r = Math.hypot(bw, h), a = Math.atan(bw / h), p2 = 3 * G / (4 * r), e = 1 - 1.5 * Math.sin(a) ** 2, dt = 1e-4; let th = 0, w = 0; for (let t = 0; t < 4; t += dt) { const u = t < 1 / f ? A * Math.sin(2 * Math.PI * f * t) : 0; if (!th && !w && Math.abs(u) <= G * Math.tan(a)) continue; const s = th > 0 || (!th && (w > 0 || (!w && u < 0))) ? 1 : -1, o = th; w += -p2 * (Math.sin(s * a - th) + u / G * Math.cos(s * a - th)) * dt; th += w * dt; if (o * th < 0) { w *= e; th = 0; } if (Math.abs(th) > 1.5) return true; } return false; }
+const least = (goes) => { let lo = 0.05 * G, hi = 3 * G; for (let i = 0; i < 9; i++) { const m = (lo + hi) / 2; goes(m) ? (hi = m) : (lo = m); } return hi / G; };
+test('a piece of furniture tips when the rocking equation says it should', () => {
+  for (const [w, h, f] of [[0.3, 1.8, 1], [0.6, 2, 1], [0.45, 1.2, 1.5]]) {
+    const want = least((A) => housner(w / 2, h / 2, A, f)), got = least((A) => run(R, alone(T('a', 'wardrobe', 3, 3, 0, { d: w, h, w: 1 })), wave(300, (t) => (t < 1 / f ? A * Math.sin(2 * Math.PI * f * t) : 0)), { vary: false, tail: 2.5, STEP: 1 / 120 }).fell.length > 0);
+    assert.ok(Math.abs(got / want - 1) < 0.12, `${w} x ${h} at ${f} Hz: ${got.toFixed(2)} g, equation ${want.toFixed(2)} g`);
+  }
+});
+test('a loaded shelf against a wall falls about where the Kyoto shake table had it (0.77 g)', () => {
+  const at = (g) => run(R, alone(T('a', 'bookcase', 3, 0.16, 0, { w: 0.9, d: 0.3, h: 1.8 })), wave(3000, (t) => g * G * Math.min(1, t / 4) * Math.sin(2 * Math.PI * 1.5 * t)), { vary: false, STEP: 1 / 120, chunk: 0.4 }).fell.includes('a');
+  assert.equal(at(0.4), false); assert.equal(at(0.95), true);
+});
+const room = { w: 3.7, d: 3.5, h: 2.5, door: { wall: 2, at: 0.9 }, things: [T('t1', 'double', 1.8, 1.04, 0), T('t4', 'bookcase', 3.55, 1.05, 3), T('t7', 'bedside', 0.8, 0.2, 0)] };
+test('the same shake gives the same answer, still rooms stay still, and straps hold', () => {
+  const q = shake(recs[0], { storeys: 5, floor: 3 }), o = { seed: 1, STEP: 1 / 120, chunk: 0.4 }, a = run(R, room, q, o), c = run(R, room, q, { ...o, film: true });
+  assert.ok(a.people.some(hurt)); assert.deepEqual(a.people, c.people); assert.deepEqual(a.fell, c.fell);
+  const s = run(R, apply(room, { id: 't4', strap: true }), q, o); assert.ok(!s.fell.includes('t4')); assert.ok(s.straps.every((x) => x.pull > 0));
+  const all = Object.keys(KINDS).filter((k) => !KINDS[k].onTop && !KINDS[k].wall); for (const k of all) { const still = run(R, alone(T('a', k, 3, KINDS[k].d / 2 + 0.01, 0)), wave(300, () => 0), { STEP: 1 / 120, vary: false }); assert.deepEqual(still.fell, [], k + ' fell by itself'); assert.ok(still.people.every((p) => !hurt(p))); }
+});
+test('upper floors move more, but not without limit', () => { for (const r of recs) { const g = peak(shake(r)), t = peak(shake(r, { storeys: 6, floor: 5 })); assert.ok(t > g * 0.6 && t < g * 4, `${r.site} ${g} ${t}`); } assert.equal(carry(recs[0].x, 50, 3, 0), recs[0].x); });
+test('places suggested for the bed are places it fits', () => {
+  const n = 37 * 35, h = heat([{ nx: 37, nz: 35, swept: Uint8Array.from({ length: n }, (_, i) => +(i % 37 > 18)) }]), m = moves(room, room.things[0], h);
+  assert.ok(m.length); for (const c of m) { const r = { ...room, things: c.things }; for (const t of r.things) assert.ok(fits(r, t), `${c.say}: ${t.kind}`); }
+});

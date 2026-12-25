@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nightstand bedroom shake</title>
+<meta name="claude:search" content="Nightstand lets you lay out your own bedroom in 3D, shake it with recordings of real earthquakes and see what would fall on you in bed. It repeats the shake 104 ways, maps where heavy things land and finds the single change that helps most. Deep green page, painted dollhouse room. An earthquake simulator, furniture tip-over checker, home safety planner.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Young+Serif&family=Figtree:wght@400;500;600;700&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#0f3b35;--deep:#0a2b27;--ink:#fbf1e3;--soft:#b5cbbf;--line:#2c5a52;--hot:#ff6b4a;--calm:#f3c969}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:12px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Young Serif",Georgia,serif;font-weight:400;line-height:1.08;margin:0;text-wrap:balance}
+h1{font-size:clamp(30px,4vw,46px)}h2{font-size:clamp(26px,3vw,36px)}h3{margin:0;font-size:17px;font-weight:700}
+p{margin:0;max-width:66ch;overflow-wrap:anywhere}.small{font-size:14px;color:var(--soft)}
+[hidden]{display:none!important}
+button,select,.btn{font:600 16px/1.2 Figtree,system-ui,sans-serif;min-height:44px;padding:10px 16px;border:1.5px solid var(--line);border-radius:8px;background:none;color:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+button:hover:not(:disabled){border-color:var(--ink)}button:disabled{opacity:.45;cursor:default}
+button.main{background:var(--hot);border-color:var(--hot);color:#2a0d05;font-size:18px;padding:13px 26px}button.main:hover:not(:disabled){background:#ff8367;border-color:#ff8367}
+select{background:var(--deep)}select option{background:var(--deep)}
+:focus-visible{outline:3px solid var(--calm);outline-offset:2px}
+.wrap{max-width:1360px;margin:auto;padding:20px max(3vw,16px)}
+.top{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(300px,1fr);gap:20px clamp(20px,3vw,44px);align-items:start}
+header{display:flex;flex-wrap:wrap;gap:4px 18px;align-items:baseline;margin-bottom:14px}header b{font:400 20px "Young Serif",Georgia,serif;color:var(--calm)}
+#stage{position:relative;user-select:none;-webkit-user-select:none;border-radius:14px;background:var(--deep);height:min(66vh,680px);min-height:360px;overflow:hidden;touch-action:pan-y}
+#stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}#room{cursor:grab}#room:focus-visible{outline-offset:-4px;border-radius:14px}
+#trace{pointer-events:none;top:auto!important;height:64px!important;bottom:0}
+#tell{position:absolute;left:16px;right:16px;top:14px;pointer-events:none;font-weight:600;text-shadow:0 1px 8px #04201c;max-width:46ch}
+#tool{background:var(--deep);margin-top:10px;border-radius:10px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
+#tool b{margin-right:auto}#tool label{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--soft)}#tool input{width:96px;accent-color:var(--calm);height:30px}#tool output{min-width:3.6em;color:var(--ink)}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.under{display:flex;flex-wrap:wrap;gap:12px 16px;align-items:center;margin-top:14px}
+.side{display:grid;gap:18px}
+#score{font:400 clamp(44px,5vw,68px)/1 "Young Serif",Georgia,serif}#score small{font:500 17px/1.35 Figtree,system-ui,sans-serif;display:block;margin-top:8px}
+#grid{display:grid;gap:3px 12px;grid-template-columns:minmax(0,1fr) auto;align-items:center;font-size:14px}
+#grid h3{grid-column:1/-1;font-size:14px;margin-top:9px}#grid h3 span{font-weight:400;color:var(--soft)}
+#grid .cells{display:flex;gap:4px}#grid button{width:22px;height:22px;min-height:0;padding:0;border-radius:4px;border:0;background:#1d4c45}
+#grid button.ok{background:#5f8f7f}#grid button.bad{background:var(--hot)}#grid button.on{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--ink)}
+#grid .where{color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.key{display:flex;gap:16px;flex-wrap:wrap}.key i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.step{display:inline-flex;align-items:center;gap:2px}.step button{width:40px;min-height:40px;padding:0;font-size:20px}.step output{min-width:2.2em;text-align:center;font-weight:700}
+.band{background:var(--deep)}
+#fixes{display:grid;gap:4px;margin-top:20px}
+.fix{display:grid;grid-template-columns:minmax(200px,1.1fr) minmax(0,1.6fr) auto;gap:10px 22px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.bar{height:26px;border-radius:5px;background:#1d4c45;position:relative;overflow:hidden}.bar i{position:absolute;inset:0 auto 0 0;background:var(--hot);border-radius:5px}.fix:first-child .bar i{background:var(--calm)}.bar+div{margin-top:4px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:36px clamp(24px,4vw,64px)}.two>div{display:grid;gap:10px;align-content:start}
+#add{gap:8px}#add button{min-height:42px;padding:8px 13px;font-weight:500;font-size:15px}
+.size{display:flex;flex-wrap:wrap;gap:10px 24px}.size label{display:grid;gap:2px;font-size:14px;color:var(--soft)}.size input{width:150px;accent-color:var(--calm);height:30px}
+a{color:inherit}
+@media(max-width:900px){.top,.two{grid-template-columns:minmax(0,1fr)}#stage{height:min(50vh,430px);min-height:300px}.fix{grid-template-columns:minmax(0,1fr) auto}.fix>div:nth-child(2){grid-column:1/-1;grid-row:2}}
+@media(max-width:560px){#tool b{flex-basis:100%}#tool{gap:6px 8px;padding:8px 10px}#tool button{min-height:40px;padding:8px 11px;font-size:15px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<main>
+<div class="wrap">
+  <header><b>Nightstand</b><span class="small">Your bedroom, in earthquakes that really happened</span></header>
+  <div class="top">
+    <div>
+      <div id="stage"><canvas id="room" tabindex="0" role="application" aria-label="Your bedroom in 3D. Drag furniture to move it, or drag the background to look around. With the keyboard, press Tab for the list of furniture below."></canvas><canvas id="trace" aria-hidden="true"></canvas><div id="tell" role="status"></div>
+      </div>
+      <div id="tool" hidden><b id="toolName"></b><label id="wBox">Width <input type="range" id="tw" step="0.05"><output id="twv"></output></label><label id="hBox">Height <input type="range" id="th" step="0.05"><output id="thv"></output></label><button id="turn">Turn</button><button id="strap"></button><button id="away">Remove</button></div>
+      <div class="under"><button class="main" id="go" disabled>Shake it</button><button id="again" hidden>Watch again</button><button id="mute" aria-pressed="false">Sound on</button><button id="map" aria-pressed="false">Show where things land</button></div>
+      <h3 style="margin:20px 0 8px">Put your own things in</h3><div class="row" id="add"></div><p class="small" style="margin-top:8px">Drag anything to move it. Things turn to face the room when they reach a wall.</p>
+    </div>
+    <div class="side">
+      <h1>What would land on you?</h1>
+      <div class="row"><span>I sleep on floor</span><span class="step"><button id="fDown" aria-label="Lower floor">−</button><output id="fl"></output><button id="fUp" aria-label="Higher floor">+</button></span><span>of</span><span class="step"><button id="sDown" aria-label="Fewer floors">−</button><output id="st"></output><button id="sUp" aria-label="More floors">+</button></span></div>
+      <div id="score" role="status"></div>
+      <div id="grid"></div>
+      <div class="small key"><span><i style="background:var(--hot)"></i>someone in bed badly hit</span><span><i style="background:#5f8f7f"></i>not hit</span><span>Press a square to watch it.</span></div>
+    </div>
+  </div>
+</div>
+
+<section class="band"><div class="wrap" style="padding-block:clamp(28px,4vw,52px)">
+  <h2 id="fixHead">What would help most</h2>
+  <p class="small" id="fixSay" role="status" style="margin-top:10px"></p>
+  <div id="fixes"></div>
+</div></section>
+
+<section class="wrap" id="setup" style="padding-block:clamp(28px,4vw,52px)">
+  <h2>Make it your room</h2>
+  <div class="two" style="margin-top:20px">
+    <div><h3>In it now</h3><div class="row" id="list"></div></div>
+    <div><h3>The room</h3><div class="size"><label>Wide<span><input type="range" id="rw" min="2" max="6" step="0.1" aria-label="Room width"> <output id="rwv"></output></span></label><label>Deep<span><input type="range" id="rd" min="2" max="6" step="0.1" aria-label="Room depth"> <output id="rdv"></output></span></label><label>Door<span><input type="range" id="rp" min="0" max="1" step="0.01" aria-label="Where the door is along the walls"></span></label></div>
+      <div class="row"><button id="empty">Clear the room</button><button id="sample">Back to the example</button><button id="share">Copy a link to this room</button></div><p class="small" id="roomSay" role="status">Your room is kept in this browser and isn’t sent anywhere.</p></div>
+  </div>
+</section>
+
+<section class="band"><div class="wrap" style="padding-block:clamp(28px,4vw,52px)">
+  <h2>How far to trust this</h2>
+  <div class="two" style="margin-top:20px">
+    <div><h3>The shaking is real</h3><p>There are 13 recordings from four earthquakes, made by instruments bolted to the ground. Two of them struck at night: Darfield at 4:35 in the morning and Kaikōura just after midnight. Each is played from eight directions, because nobody knows which way the next one will come from. These are strong recordings from close by. Farther away, the same earthquakes did far less.</p>
+      <h3>Upstairs is worked out</h3><p>Upper floors sway more than the ground. The page works out how much for an ordinary building that bends and gives way a little. Yours may move more or less.</p></div>
+    <div><h3>The falling is checked against physics</h3><p>Engineers have had an equation for when a standing block tips over since 1963. On twelve test blocks, furniture here tipped at the strength the equation gives, to within about 4%.</p><p>A Japanese team <a href="https://www.dpri.kyoto-u.ac.jp/nenpo/no50/ronbunB/a50b0p11.pdf">shook a loaded 180 cm shelf</a> standing against a wall. It fell at 0.77 g. The same shelf here falls at 0.6 to 0.7 g, so this page is a little pessimistic.</p>
+      <h3>What it leaves out</h3><p>It assumes the building stands, you stay in bed, and the furniture is as heavy as usual. It doesn’t know your walls, your screws, or how things break. Read the number as “this is likely to fall”, not as a forecast.</p></div>
+    <div><h3>What “badly hit” means</h3><p>A blow to the head at least as hard as a 2 kg weight dropped from 75 cm, twice that on the body, or something over 15 kg left lying on you. American rules for flying drones over people use the same limit, 15 joules.</p></div>
+    <div><h3>If it happens</h3><p>If you’re in bed, stay there and cover your head and neck with a pillow. That’s <a href="https://www.ready.gov/earthquakes">official advice</a>, and it only works if nothing heavy is standing over the bed.</p></div>
+  </div>
+  <p class="small" style="margin-top:28px">Recordings of Darfield, Christchurch and Kaikōura: GeoNet, New Zealand, CC BY 3.0 NZ. Recording of Ridgecrest: Southern California Earthquake Data Center, Caltech. Shortened and resampled here. Physics: Rapier, Apache 2.0. Drawing: three.js, MIT.</p>
+</div></section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

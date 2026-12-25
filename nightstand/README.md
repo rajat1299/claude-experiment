@@ -1,0 +1,53 @@
+# Nightstand
+
+Lay out your bedroom, shake it with recordings of real earthquakes, and see what lands on whoever is asleep. Then find the one change that helps most.
+
+Most people never strap furniture to the wall, because nobody can picture it falling. In the 2016 Kumamoto earthquake, about 3 in 10 injuries in ordinary homes came from furniture toppling, falling or sliding ([Tokyo Fire Department](https://www.tfd.metro.tokyo.lg.jp/content/000011503.pdf)).
+
+## What it does
+
+- A 3D room you furnish by dragging. It runs in the browser, and the room isn't sent anywhere.
+- **Shake it** plays one recording, with every piece of furniture simulated, and says what hit whom, when and how hard.
+- It then shakes the room 104 ways: 13 recordings from eight directions. Press any square to watch that one.
+- It tries straps, taking things down and moving the bed, shakes the room again with each, and ranks them.
+- Upper floors move more. That part is worked out from a simple building model.
+
+## Run it
+
+```sh
+sh tools/get_vendor.sh   # three.js and Rapier, exact versions, no install scripts
+npm test
+python3 -m http.server   # then open the page
+```
+
+## How it was checked
+
+| Check | Result |
+| --- | --- |
+| Twelve block and shaking combinations against Housner's 1963 rocking equation | tips within about 4% of the predicted strength |
+| A loaded 180 × 90 × 30 cm shelf against a wall, shaken at 1.5 Hz, [on a shake table in Kyoto](https://www.dpri.kyoto-u.ac.jp/nenpo/no50/ronbunB/a50b0p11.pdf) | fell at 0.77 g there, 0.6 to 0.7 g here |
+| Quick settings against ones twice as fine, 120 shakes each | same share of people hit, within a few in a hundred |
+
+## What it can't tell you
+
+- It assumes the building stands and people stay in bed.
+- Weights, friction and hook strength are ordinary guesses, varied a little from shake to shake.
+- A strap is taken to hold 1,000 newtons. Cheap ones, or screws in plasterboard, may not.
+- Books are simulated in rows but counted as landing one at a time.
+- These are strong recordings from close to each earthquake. The number is about those shakes, not about the odds of an earthquake.
+- "Badly hit" is a simple line, not a medical model: 15 joules to the head, 30 to the body, or something over 15 kg left on top of someone. The 15 joules comes from American rules for flying drones over people (14 CFR 107.110).
+
+## Files
+
+| | |
+| --- | --- |
+| `src/motion.js` | recordings, directions, upper floors |
+| `src/things.js`, `src/build.js` | furniture, and the solid pieces it's made of |
+| `src/sim.js` | one shake |
+| `src/crowd.js` | many shakes, and what would help |
+| `src/scene.js`, `src/noise.js`, `app.js` | drawing, sound, the page |
+| `tools/pack_quakes.py` | makes `data/quakes.json` from the archives' files |
+
+## Credits
+
+Darfield, Christchurch and Kaikōura recordings: GeoNet Aotearoa New Zealand, CC BY 3.0 NZ, accessed 25 December 2026 from https://registry.opendata.aws/geonet. Ridgecrest: Southern California Earthquake Data Center, Caltech. Shortened, resampled and tapered here. Rapier (Apache 2.0), three.js (MIT).
