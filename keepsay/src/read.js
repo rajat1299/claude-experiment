@@ -45,21 +45,96 @@ function shrink(img, max) {
   return { data: out, width: w, height: h, f };
 }
 
+// ---------- where the strokes are ----------
+/**
+ * Strokes lean one of two ways, a quarter turn apart, so their edges share a
+ * four-fold direction that almost nothing else in a photo has. Returns a coarse
+ * map of where that texture is.
+ */
+function texture(img) {
+  const { data: g, width: w, height: h } = img, B = Math.max(16, Math.round(Math.max(w, h) / 72));
+  const bw = Math.floor(w / B), bh = Math.floor(h / B), re = new Float64Array(bw * bh), im = new Float64Array(bw * bh), en = new Float64Array(bw * bh);
+  for (let y = 1; y < bh * B - 1; y += 2) for (let x = 1; x < bw * B - 1; x++) {
+    const i = y * w + x, a = g[i - w - 1], b = g[i - w], c = g[i - w + 1], d = g[i - 1], e = g[i + 1], f = g[i + w - 1], k = g[i + w], l = g[i + w + 1];
+    const gx = c + 2 * e + l - a - 2 * d - f, gy = f + 2 * k + l - a - 2 * b - c;
+    const r2 = gx * gx - gy * gy, i2 = 2 * gx * gy, m = gx * gx + gy * gy; // (gx+igy)^2
+    if (!m) continue;
+    const j = Math.floor(y / B) * bw + Math.floor(x / B);
+    re[j] += (r2 * r2 - i2 * i2) / m; im[j] += 2 * r2 * i2 / m; en[j] += m;
+  }
+  const sorted = Float64Array.from(en).sort(), hi = sorted[Math.floor(sorted.length * 0.92)];
+  // busy, evenly so, and with the two leans showing over a small neighbourhood
+  const on = new Uint8Array(bw * bh);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const j = y * bw + x;
+    if (en[j] < 0.1 * hi) continue;
+    let R = 0, I = 0, E = 0;
+    for (let b = Math.max(0, y - 1); b <= Math.min(bh - 1, y + 1); b++) for (let a = Math.max(0, x - 1); a <= Math.min(bw - 1, x + 1); a++) { const q = b * bw + a, u = 1 / (en[q] + 0.05 * hi); R += re[q] * u; I += im[q] * u; E += en[q] * u; }
+    if (Math.hypot(R, I) > 0.06 * E) on[j] = 1;
+  }
+  // drop specks, fill pinholes
+  const count = (a, x, y) => { let n = 0; for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) if (x + i >= 0 && y + j >= 0 && x + i < bw && y + j < bh) n += a[(y + j) * bw + x + i]; return n; };
+  let cur = on;
+  for (let p = 0; p < 2; p++) cur = Uint8Array.from(cur, (_, j) => (count(cur, j % bw, Math.floor(j / bw)) >= 5 ? 1 : 0));
+  // keep the biggest patch
+  const lab = new Int32Array(bw * bh); let bestN = 0, best = 0, n = 0;
+  for (let j = 0; j < cur.length; j++) if (cur[j] && !lab[j]) {
+    const st = [j]; lab[j] = ++n; let size = 0;
+    while (st.length) { const c = st.pop(); size++; const x = c % bw, y = (c - x) / bw; for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) { const X = x + a, Y = y + b, q = Y * bw + X; if (X >= 0 && Y >= 0 && X < bw && Y < bh && cur[q] && !lab[q]) { lab[q] = n; st.push(q); } } }
+    if (size > bestN) { bestN = size; best = n; }
+  }
+  return { on: Uint8Array.from(lab, (v) => (v === best && best ? 1 : 0)), bw, bh, B, size: bestN };
+}
+
+/** Even out light and fading: ink near 0 and paper near 230 everywhere, judged where the strokes are. */
+function level(img, tex) {
+  const { on, bw, bh, B } = tex, { data: g, width: w, height: h } = img;
+  const lo = new Float32Array(bw * bh), hi = new Float32Array(bw * bh), hist = new Uint16Array(256);
+  for (let j = 0; j < on.length; j++) if (on[j]) {
+    const x0 = (j % bw) * B, y0 = Math.floor(j / bw) * B;
+    hist.fill(0); let n = 0;
+    for (let y = y0; y < y0 + B; y += 2) for (let x = x0; x < x0 + B; x++) { hist[g[y * w + x]]++; n++; }
+    const pct = (p) => { let s = 0, v = 0; while (v < 255 && (s += hist[v]) < p * n) v++; return v; };
+    lo[j] = pct(0.05); hi[j] = pct(0.95);
+  }
+  // average over neighbours that show strokes, spreading outward to cover the frame
+  const L = new Float32Array(bw * bh).fill(-1), D = new Float32Array(bw * bh);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) for (let r = 2; r < 9 && L[y * bw + x] < 0; r += 2) {
+    let a = 0, b = 0, n = 0;
+    for (let Y = Math.max(0, y - r); Y <= Math.min(bh - 1, y + r); Y++) for (let X = Math.max(0, x - r); X <= Math.min(bw - 1, x + r); X++) { const j = Y * bw + X; if (on[j]) { a += lo[j]; b += hi[j]; n++; } }
+    if (n > 2) { L[y * bw + x] = a / n; D[y * bw + x] = Math.max(12, (b - a) / n); }
+  }
+  const data = new Uint8ClampedArray(g.length);
+  for (let y = 0; y < h; y++) {
+    const fy = Math.max(0, Math.min(bh - 1.001, y / B - 0.5)), Y = fy | 0, v = fy - Y;
+    for (let x = 0; x < w; x++) {
+      const fx = Math.max(0, Math.min(bw - 1.001, x / B - 0.5)), X = fx | 0, u = fx - X, j = Y * bw + X;
+      if (L[j] < 0 || L[j + 1] < 0 || L[j + bw] < 0 || L[j + bw + 1] < 0) { data[y * w + x] = g[y * w + x]; continue; }
+      const l = (L[j] * (1 - u) + L[j + 1] * u) * (1 - v) + (L[j + bw] * (1 - u) + L[j + bw + 1] * u) * v;
+      const d = (D[j] * (1 - u) + D[j + 1] * u) * (1 - v) + (D[j + bw] * (1 - u) + D[j + bw + 1] * u) * v;
+      data[y * w + x] = 25 + 185 * (g[y * w + x] - l) / d;
+    }
+  }
+  return { data, width: w, height: h };
+}
+
 // ---------- the frame ----------
 /** Straight dark-to-bright edges, strongest first. Normal points to the bright side. */
-function strongLines(im, count = 40) {
+function strongLines(im, near, count = 40) {
   const { data: g, width: w, height: h } = im, diag = Math.hypot(w, h);
   const NA = 180, NR = Math.ceil(diag) * 2, acc = new Float32Array(NA * NR);
   const mags = new Float32Array(w * h), gxs = new Float32Array(w * h), gys = new Float32Array(w * h);
   const hist = new Uint32Array(1024);
+  let total = 0;
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
     const i = y * w + x;
     const a = g[i - w - 1], b = g[i - w], c = g[i - w + 1], d = g[i - 1], e = g[i + 1], f = g[i + w - 1], k = g[i + w], l = g[i + w + 1];
     const gx = c + 2 * e + l - a - 2 * d - f, gy = f + 2 * k + l - a - 2 * b - c;
     gxs[i] = gx; gys[i] = gy; mags[i] = Math.hypot(gx, gy);
-    hist[Math.min(1023, mags[i] | 0)]++;
+    if (!near[i]) { mags[i] = 0; continue; }
+    hist[Math.min(1023, mags[i] | 0)]++; total++;
   }
-  let keep = w * h * 0.12, thr = 1023;
+  let keep = total * 0.2, thr = 1023;
   while (thr > 30 && keep > 0) keep -= hist[thr--];
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
     const i = y * w + x, m = mags[i];
@@ -86,9 +161,18 @@ function strongLines(im, count = 40) {
 }
 
 /** Candidate frames as outer corners in image pixels, clockwise from top-left, best first. */
-export function findFrames(img, max = 6) {
+export function findFrames(img, max = 6, tex = texture(img)) {
   const im = shrink(img, 900), { data: g, width: w, height: h } = im;
-  const lines = strongLines(im);
+  const near = new Uint8Array(w * h);
+  if (tex.size < 12) return [];
+  { // edges only count close to the strokes
+    const r = 2;
+    for (let Y = 0; Y < tex.bh; Y++) for (let X = 0; X < tex.bw; X++) if (tex.on[Y * tex.bw + X]) {
+      const x0 = Math.max(0, Math.floor((X - r) * tex.B / im.f)), x1 = Math.min(w, Math.ceil((X + r + 1) * tex.B / im.f)), y1 = Math.min(h, Math.ceil((Y + r + 1) * tex.B / im.f));
+      for (let y = Math.max(0, Math.floor((Y - r) * tex.B / im.f)); y < y1; y++) near.fill(1, y * w + x0, y * w + x1);
+    }
+  }
+  const lines = strongLines(im, near);
   const turn = (a, b) => { let d = b.t - a.t; while (d <= -Math.PI) d += 2 * Math.PI; while (d > Math.PI) d -= 2 * Math.PI; return d; };
   const px = (x, y) => { x = Math.round(x); y = Math.round(y); return x < 0 || y < 0 || x >= w || y >= h ? -1 : g[y * w + x]; };
   const pairs = [];
@@ -125,8 +209,18 @@ export function findFrames(img, max = 6) {
         if (light > 0 && dark < 0.62 * light) good++;
       }
     }
-    const score = good / all;
-    if (score > 0.45) cands.push({ corners: c, score: score + 0.15 * Math.sqrt(area / (w * h)) + 0.0004 * Math.min(l.v + r.v + t.v + b.v, 400) });
+    // strokes should fill it and not spill out
+    let inside = 0, both = 0;
+    const sgn = Math.sign((c[1][0] - c[0][0]) * (cy - c[0][1]) - (c[1][1] - c[0][1]) * (cx - c[0][0]));
+    for (let Y = 0; Y < tex.bh; Y++) for (let X = 0; X < tex.bw; X++) {
+      const x = (X + 0.5) * tex.B / im.f, y = (Y + 0.5) * tex.B / im.f;
+      let ins = true;
+      for (let i = 0; i < 4 && ins; i++) { const p = c[i], n = c[(i + 1) % 4]; if (sgn * ((n[0] - p[0]) * (y - p[1]) - (n[1] - p[1]) * (x - p[0])) < 0) ins = false; }
+      if (ins) { inside++; both += tex.on[Y * tex.bw + X]; }
+    }
+    const iou = both / Math.max(1, inside + tex.size - both);
+    const score = good / all + 1.5 * iou;
+    if (good / all > 0.3 && iou > 0.25) cands.push({ corners: c, score: score + 0.0004 * Math.min(l.v + r.v + t.v + b.v, 400) });
   }
   cands.sort((a, b) => b.score - a.score);
   const out = [];
@@ -152,54 +246,108 @@ function bilinear(img, x, y) {
   return (data[i] * (1 - fx) + data[i + 1] * fx) * (1 - fy) + (data[i + w] * (1 - fx) + data[i + w + 1] * fx) * fy;
 }
 
-/** Slide each side onto the true outer edge at full resolution. */
-function sharpen(img, q, reach) {
+/**
+ * Follow each side of the frame at full resolution. Paper bends, so a side is a
+ * cubic, not a line. Returns corners plus how far each side bows.
+ */
+function traceSides(img, q) {
   const cx = (q[0][0] + q[1][0] + q[2][0] + q[3][0]) / 4, cy = (q[0][1] + q[1][1] + q[2][1] + q[3][1]) / 4;
   const sides = q.map((p, i) => {
-    const n = q[(i + 1) % 4], len = Math.hypot(n[0] - p[0], n[1] - p[1]);
-    let ox = (n[1] - p[1]) / len, oy = -(n[0] - p[0]) / len;
+    const n = q[(i + 1) % 4], len = Math.hypot(n[0] - p[0], n[1] - p[1]), dx = (n[0] - p[0]) / len, dy = (n[1] - p[1]) / len;
+    let ox = dy, oy = -dx;
     if (ox * (cx - p[0]) + oy * (cy - p[1]) > 0) { ox = -ox; oy = -oy; }
+    const R = Math.round(Math.max(10, len / 22)), N = 90, S = 2 * R + 1;
+    const E = new Float32Array(N * S), cost = new Float32Array(N * S), from = new Int16Array(N * S);
+    for (let j = 0; j < N; j++) {
+      const at = (0.015 + 0.97 * j / (N - 1)) * len, x = p[0] + at * dx, y = p[1] + at * dy;
+      for (let k = 0; k < S; k++) {
+        const o = k - R, v = (d) => bilinear(img, x + ox * (o + d), y + oy * (o + d));
+        const a = v(1.5), b = v(3), c = v(-1.5), d = v(-3);
+        E[j * S + k] = a < 0 || c < 0 || b < 0 || d < 0 ? 0 : Math.min(120, Math.max(0, Math.min(a, b) - Math.max(c, d))) / 120;
+      }
+    }
+    for (let j = 0; j < N; j++) for (let k = 0; k < S; k++) {
+      let best = 0, f = k;
+      if (j) { best = 1e9; for (let t = Math.max(0, k - 5); t <= Math.min(S - 1, k + 5); t++) { const c = cost[(j - 1) * S + t] + 0.04 * Math.abs(t - k); if (c < best) { best = c; f = t; } } }
+      cost[j * S + k] = best + 1 - E[j * S + k]; from[j * S + k] = f;
+    }
+    let k = 0;
+    for (let t = 1; t < S; t++) if (cost[(N - 1) * S + t] < cost[(N - 1) * S + k]) k = t;
     const pts = [];
-    for (let s = 0.02; s <= 0.98; s += 0.012) {
-      const x = p[0] + s * (n[0] - p[0]), y = p[1] + s * (n[1] - p[1]);
-      let best = 0, at = 0;
-      for (let k = -reach; k <= reach; k += 0.5) {
-        const a = bilinear(img, x + ox * (k + 1.5), y + oy * (k + 1.5)), b = bilinear(img, x + ox * (k - 1.5), y + oy * (k - 1.5));
-        if (a >= 0 && b >= 0 && a - b > best) { best = a - b; at = k; }
+    for (let j = N - 1; j >= 0; j--) {
+      const e = E[j * S + k];
+      if (e > 0.2) {
+        const l = k ? E[j * S + k - 1] : 0, r = k < S - 1 ? E[j * S + k + 1] : 0, bend = l + r - 2 * e;
+        pts.push([(0.015 + 0.97 * j / (N - 1)) * 2 - 1, k - R + (bend < -1e-6 ? Math.max(-0.5, Math.min(0.5, (l - r) / (2 * bend))) : 0), e]);
       }
-      if (best > 15) pts.push([s, at]);
+      k = from[j * S + k];
     }
-    // the ends hold the corners; bent paper bows in the middle, so weight the ends
-    let a = 0, b = 0;
-    for (let it = 0; it < 12 && pts.length > 8; it++) {
-      let S = 0, Sx = 0, Sy = 0, Sxx = 0, Sxy = 0;
-      for (const [s, v] of pts) {
-        const r = v - a - b * s, wt = (1 + 6 * (2 * s - 1) ** 2) / (1 + (r / (it < 4 ? 6 : 2)) ** 2);
-        S += wt; Sx += wt * s; Sy += wt * v; Sxx += wt * s * s; Sxy += wt * s * v;
+    const seen = new Set(pts.map((v) => Math.floor((v[0] + 1) * 5))).size; // tenths of the side that show an edge
+    const deg = seen >= 8 ? 3 : seen >= 6 ? 2 : 1;
+    let c = [0, 0, 0, 0];
+    for (let it = 0; it < 15 && pts.length > 10; it++) {
+      const A = Array.from({ length: deg + 1 }, () => new Float64Array(deg + 2));
+      for (const [s, v, e] of pts) {
+        const r = v - (c[0] + s * (c[1] + s * (c[2] + s * c[3])));
+        const w = it ? e / (1 + (r / (it < 5 ? 8 : 1.5)) ** 2) : e, pw = [1, s, s * s, s * s * s];
+        for (let a = 0; a <= deg; a++) { for (let b = 0; b <= deg; b++) A[a][b] += w * pw[a] * pw[b]; A[a][deg + 1] += w * pw[a] * v; }
       }
-      const D = S * Sxx - Sx * Sx;
-      b = (S * Sxy - Sx * Sy) / D; a = (Sy - b * Sx) / S;
+      for (let a = 0; a <= deg; a++) {
+        A[a][a] += 1e-6;
+        for (let r = 0; r <= deg; r++) if (r !== a) { const f = A[r][a] / A[a][a]; for (let b = a; b <= deg + 1; b++) A[r][b] -= f * A[a][b]; }
+      }
+      c = [0, 1, 2, 3].map((a) => (a <= deg ? A[a][deg + 1] / A[a][a] : 0));
     }
-    const x0 = p[0] + ox * a, y0 = p[1] + oy * a, x1 = n[0] + ox * (a + b), y1 = n[1] + oy * (a + b);
-    const L = Math.hypot(x1 - x0, y1 - y0), nx = (y1 - y0) / L, ny = -(x1 - x0) / L;
-    return { nx, ny, d: nx * x0 + ny * y0 };
+    const off = (s) => { const t = Math.max(-1.06, Math.min(1.06, s)); return c[0] + t * (c[1] + t * (c[2] + t * c[3])); };
+    // how far a point must move, along the normal, to sit on this side
+    const miss = (x, y) => off((((x - p[0]) * dx + (y - p[1]) * dy) / len) * 2 - 1) - ((x - p[0]) * ox + (y - p[1]) * oy);
+    return { ox, oy, miss };
   });
-  const c = sides.map((s, i) => meet(sides[(i + 3) % 4], s));
-  return c.some((p) => !p) ? q : c;
+  const corners = q.map((p, i) => {
+    let [x, y] = p;
+    for (let it = 0; it < 30; it++) for (const s of [sides[(i + 3) % 4], sides[i]]) { const m = s.miss(x, y); x += s.ox * m; y += s.oy * m; }
+    return Math.hypot(x - p[0], y - p[1]) < 0.12 * Math.hypot(p[0] - cx, p[1] - cy) ? [x, y] : p;
+  });
+  return { corners, sides };
+}
+
+/** Page position to photo position: a flat view plus the bow of each side, blended across. */
+function makeMap(H, sides, w, h) {
+  const W = w + 2 * (PAD - MARGIN), Hh = h + 2 * (PAD - MARGIN), N = 64;
+  const curve = (s, f) => Array.from({ length: N + 1 }, (_, i) => { const [x, y] = f(i / N), m = s.miss(x, y); return [s.ox * m, s.oy * m]; });
+  const [t, r, b, l] = [
+    curve(sides[0], (u) => apply(H, u * W, 0)), curve(sides[1], (v) => apply(H, W, v * Hh)),
+    curve(sides[2], (u) => apply(H, u * W, Hh)), curve(sides[3], (v) => apply(H, 0, v * Hh))];
+  const at = (c, u, k) => { const x = Math.max(0, Math.min(N - 1e-6, u * N)), i = x | 0; return c[i][k] + (c[i + 1][k] - c[i][k]) * (x - i); };
+  // the same bows, looked up at sixteenths of a cell
+  const fine = (n, a, b) => { const o = Array.from({ length: n * 16 + 1 }, (_, i) => { const p = i / (n * 16); return Float32Array.of(at(a, p, 0), at(a, p, 1), at(b, p, 0), at(b, p, 1)); }); return (c) => o[Math.max(0, Math.min(n * 16, Math.round(c * 16)))]; };
+  let rows, colsF;
+  return { H, rowAt: (cy) => (rows ||= fine(Hh, l, r))(cy), colAt: (cx) => (colsF ||= fine(W, t, b))(cx), row: (cy) => { const v = cy / Hh; return { v, l0: at(l, v, 0), l1: at(l, v, 1), r0: at(r, v, 0), r1: at(r, v, 1) }; }, col: (cx) => { const u = cx / W; return { u, t0: at(t, u, 0), t1: at(t, u, 1), b0: at(b, u, 0), b1: at(b, u, 1) }; } };
 }
 
 // ---------- the strokes ----------
 /** Flatten the picture and measure stroke lean everywhere. */
-function flatten(img, H, w, h, k) {
-  const pad = 3, W = (w + 2 * pad) * k, Hh = (h + 2 * pad) * k;
+/** x0, y0: first stroke cell of the patch to flatten. */
+function flatten(img, map, w, h, k, x0 = 0, y0 = 0, warp = null) {
+  const H = map.H, pad = 3, W = (w + 2 * pad) * k, Hh = (h + 2 * pad) * k;
   const r = new Float32Array(W * Hh);
-  for (let y = 0; y < Hh; y++) {
-    const cy = (y + 0.5) / k - pad + PAD - MARGIN;
-    for (let x = 0; x < W; x++) {
-      const cx = (x + 0.5) / k - pad + PAD - MARGIN;
-      const d = H[6] * cx + H[7] * cy + 1;
-      r[y * W + x] = bilinear(img, (H[0] * cx + H[1] * cy + H[2]) / d, (H[3] * cx + H[4] * cy + H[5]) / d);
+  if (warp) {
+    const o = PAD - MARGIN, line = new Float32Array(2);
+    for (let y = 0; y < Hh; y++) for (let x = 0; x < W; x++) {
+      const sx = (x + 0.5) / k - pad, sy = (y + 0.5) / k - pad;
+      warp(sx, sy, line);
+      const cx = sx + line[0] + o, cy = sy + line[1] + o, R = map.rowAt(cy), C = map.colAt(cx), d = H[6] * cx + H[7] * cy + 1, u = cx / (w + 2 * o), v = cy / (h + 2 * o);
+      r[y * W + x] = bilinear(img, (H[0] * cx + H[1] * cy + H[2]) / d + (1 - v) * C[0] + v * C[2] + (1 - u) * R[0] + u * R[2], (H[3] * cx + H[4] * cy + H[5]) / d + (1 - v) * C[1] + v * C[3] + (1 - u) * R[1] + u * R[3]);
     }
+  } else {
+  const cols = Array.from({ length: W }, (_, x) => { const cx = (x + 0.5) / k - pad + PAD - MARGIN + x0; return { cx, ...map.col(cx) }; });
+  for (let y = 0; y < Hh; y++) {
+    const cy = (y + 0.5) / k - pad + PAD - MARGIN + y0, { v, l0, l1, r0, r1 } = map.row(cy);
+    for (let x = 0; x < W; x++) {
+      const { cx, u, t0, t1, b0, b1 } = cols[x], d = H[6] * cx + H[7] * cy + 1;
+      r[y * W + x] = bilinear(img, (H[0] * cx + H[1] * cy + H[2]) / d + (1 - v) * t0 + v * b0 + (1 - u) * l0 + u * r0, (H[3] * cx + H[4] * cy + H[5]) / d + (1 - v) * t1 + v * b1 + (1 - u) * l1 + u * r1);
+    }
+  }
   }
   const P = new Float32Array(W * Hh), G = new Float32Array(W * Hh);
   for (let y = 1; y < Hh - 1; y++) for (let x = 1; x < W - 1; x++) {
@@ -299,6 +447,38 @@ function track(F, w, h, known) {
   return { B, nx, ny };
 }
 
+/** Smooth the tracked shifts into a gentle warp, in cells, on top of an earlier one. */
+function toWarp(F, T, before) {
+  const { B, nx, ny } = T, sx = new Float32Array(nx * ny), sy = new Float32Array(nx * ny);
+  for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
+    // a plane through the trustworthy neighbours, so slopes carry through
+    let S = 0, X = 0, Y = 0, XX = 0, YY = 0, XY = 0, U = 0, V = 0, XU = 0, YU = 0, XV = 0, YV = 0;
+    for (let r = 2; r <= 8; r += 3) {
+      S = X = Y = XX = YY = XY = U = V = XU = YU = XV = YV = 0;
+      for (let j = Math.max(0, y - r); j <= Math.min(ny - 1, y + r); j++) for (let i = Math.max(0, x - r); i <= Math.min(nx - 1, x + r); i++) {
+        const b = B[j * nx + i], p = Math.max(0, b.p - 0.15);
+        if (!p) continue;
+        const a = i - x, c = j - y, w = p * p * Math.exp(-(a * a + c * c) / (r * r * 0.4));
+        S += w; X += w * a; Y += w * c; XX += w * a * a; YY += w * c * c; XY += w * a * c;
+        U += w * b.dx; V += w * b.dy; XU += w * a * b.dx; YU += w * c * b.dx; XV += w * a * b.dy; YV += w * c * b.dy;
+      }
+      if (S > 0.15) break;
+    }
+    const q = 0.02 * S + 1e-9, a = XX + q, d = YY + q;
+    // solve for the value at the centre
+    const det = S * (a * d - XY * XY) - X * (X * d - XY * Y) + Y * (X * XY - a * Y);
+    const f = (u, xu, yu) => (Math.abs(det) < 1e-12 ? 0 : (u * (a * d - XY * XY) - X * (xu * d - XY * yu) + Y * (xu * XY - a * yu)) / det);
+    sx[y * nx + x] = f(U, XU, YU) / F.k; sy[y * nx + x] = f(V, XV, YV) / F.k;
+  }
+  return (cx, cy, out) => {
+    const fx = (cx - STEP / 2) / STEP, fy = (cy - STEP / 2) / STEP, x = Math.max(0, Math.min(nx - 2, Math.floor(fx))), y = Math.max(0, Math.min(ny - 2, Math.floor(fy)));
+    const u = Math.max(-0.7, Math.min(1.7, fx - x)), v = Math.max(-0.7, Math.min(1.7, fy - y)), i = y * nx + x;
+    const g = (a) => (a[i] * (1 - u) + a[i + 1] * u) * (1 - v) + (a[i + nx] * (1 - u) + a[i + nx + 1] * u) * v;
+    const dx = g(sx), dy = g(sy);
+    if (before) { before(cx + dx, cy + dy, out); out[0] += dx; out[1] += dy; } else { out[0] = dx; out[1] = dy; }
+  };
+}
+
 /** One reliability-weighted value per cell, ready for error correction. */
 function collect(F, T, w, h, known) {
   const { m, W, H, k, pad } = F, { B, nx, ny } = T;
@@ -340,29 +520,29 @@ function collect(F, T, w, h, known) {
 }
 
 /** Which grid is this and which way up? Tries each, looking for the known strokes. */
-function identify(img, corners) {
+function identify(img, { corners, sides }) {
   const len = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
-  const off = 2 * (PAD - MARGIN), k = 6, S = 24, tries = [];
+  const off = 2 * (PAD - MARGIN), k = 6, S = 24, REACH = 13, tries = [];
   for (const grid of GRIDS) for (let rot = 0; rot < 4; rot++) {
-    const c = [0, 1, 2, 3].map((i) => corners[(i + rot) % 4]);
+    const c = [0, 1, 2, 3].map((i) => corners[(i + rot) % 4]), sd = [0, 1, 2, 3].map((i) => sides[(i + rot) % 4]);
     const aspect = (len(c[0], c[1]) + len(c[2], c[3])) / (len(c[1], c[2]) + len(c[3], c[0]));
     const miss = Math.abs(Math.log((grid.w + off) / (grid.h + off) / aspect));
-    if (miss < 0.45) tries.push({ grid, rot, c, miss });
+    if (miss < 0.45) tries.push({ grid, rot, c, sd, miss });
   }
   tries.sort((a, b) => a.miss - b.miss);
   let best = null;
-  for (const { grid, rot, c } of tries) {
+  for (const { grid, rot, c, sd } of tries) {
     const { w, h } = grid;
     const H = homography([[0, 0], [w + off, 0], [w + off, h + off], [0, h + off]], c);
     if (!H) continue;
+    const map = makeMap(H, sd, w, h);
     const { pilot } = gridMap(grid.id);
     // patches close to the frame, where bent paper matters least
     const spots = [[4, 4], [w - S - 4, 4], [4, h - S - 4], [w - S - 4, h - S - 4], [4, (h - S) >> 1], [w - S - 4, (h - S) >> 1], [(w - S) >> 1, 4], [(w - S) >> 1, h - S - 4]];
     const z = spots.map(([sx, sy]) => {
-      const A = [H[0], H[1], H[2] + H[0] * sx + H[1] * sy, H[3], H[4], H[5] + H[3] * sx + H[4] * sy, H[6], H[7], 1 + H[6] * sx + H[7] * sy];
-      const F = flatten(img, A.map((v) => v / A[8]), S, S, k);
+      const F = flatten(img, map, S, S, k, sx, sy);
       let top = 0;
-      for (let dy = -8; dy <= 8; dy++) for (let dx = -8; dx <= 8; dx++) {
+      for (let dy = -REACH; dy <= REACH; dy++) for (let dx = -REACH; dx <= REACH; dx++) {
         let s = 0, n = 0, e = 0;
         for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
           const p = pilot[(sy + y) * w + sx + x];
@@ -375,7 +555,7 @@ function identify(img, corners) {
       return top; // about 3 by luck, about 6 when right
     }).sort((p, q) => q - p);
     const score = (z[0] + z[1] + z[2]) / 3;
-    if (!best || score > best.z) best = { grid, rot, corners: c, H, z: score };
+    if (!best || score > best.z) best = { grid, rot, corners: c, map, z: score };
     if (score > 5) break;
   }
   return best;
@@ -386,30 +566,37 @@ function identify(img, corners) {
  * plain `why` when the voice cannot be read.
  */
 export function read(img, opts = {}) {
-  const frames = opts.corners ? [{ corners: opts.corners, score: 1 }] : findFrames(img);
+  const tex = texture(img);
+  if (tex.size >= 12) img = level(img, tex);
+  const frames = opts.corners ? [{ corners: opts.corners, score: 1 }] : findFrames(img, 6, tex);
   if (!frames.length) return { ok: false, why: 'no-frame' };
   let best = null;
   for (const f of frames) {
-    const span = Math.max(...f.corners.map((p, i) => Math.hypot(p[0] - f.corners[(i + 1) % 4][0], p[1] - f.corners[(i + 1) % 4][1])));
-    const fine = sharpen(img, f.corners, Math.max(6, span / 90));
-    const id = identify(img, fine);
+    const id = identify(img, traceSides(img, f.corners));
     if (id && (!best || id.z > best.z)) best = id;
     if (id && id.z > 5) break;
   }
   if (!best || best.z < 3.8) return { ok: false, why: 'no-strokes', corners: best?.corners || frames[0].corners, z: best?.z };
-  const { corners, grid, rot, H } = best, { w, h } = grid;
+  const { corners, grid, rot, map } = best, { w, h } = grid;
   const cellPx = Math.sqrt(Math.abs(corners.reduce((s, p, i) => { const n = corners[(i + 1) % 4]; return s + p[0] * n[1] - n[0] * p[1]; }, 0)) / 2 / ((w + 6) * (h + 6)));
   const { pilot } = gridMap(grid.id);
   const known = new Int8Array(w * h);
   for (let i = 0; i < w * h; i++) known[i] = pilot[i] < 0 ? 0 : pilot[i] ? 1 : -1;
   const k = cellPx > 6.5 && w * h < 150000 ? 8 : 6;
-  const F = flatten(img, H, w, h, k);
-  const T = track(F, w, h, known);
-  if (!T) return { ok: false, why: 'blurry', corners, cellPx, grid };
-  const C = collect(F, T, w, h, known);
+  let out = null, warp = null;
+  for (let pass = 0; pass < 3; pass++) {
+    const F = flatten(img, map, w, h, k, 0, 0, warp);
+    const T = track(F, w, h, known);
+    if (!T) break;
+    const C = collect(F, T, w, h, known), d = decode(grid.id, C.llr);
+    if (!out || (d?.layers || 0) > (out.d?.layers || 0) || (!d?.layers && C.seen > out.C.seen)) out = { C, d, T };
+    // every group came back, or this picture simply is not going to improve
+    if (d && d.layers && d.groups.every(Boolean)) break;
+    warp = toWarp(F, T, warp);
+  }
+  if (!out) return { ok: false, why: 'blurry', corners, cellPx, grid };
+  const { C, d, T } = out;
   const info = { corners, cellPx, grid, rot, seen: C.seen, llr: C.llr, trust: C, bend: T };
-  const d = decode(grid.id, C.llr);
-  if (!d) return { ok: false, why: C.seen < 0.35 ? 'too-damaged' : 'blurry', ...info };
-  if (!d.layers) return { ok: false, why: C.seen < 0.45 ? 'too-damaged' : 'blurry', ...info, seconds: d.seconds };
+  if (!d || !d.layers) return { ok: false, why: C.seen < 0.45 ? 'too-damaged' : 'blurry', ...info, seconds: d?.seconds };
   return { ok: true, ...info, ...d };
 }
