@@ -27,9 +27,26 @@ Not here. Ten Claude agents (Sonnet) got the same task, each alone. Five had the
 
 All of the first group did the same clever thing: they wrote a small program that does what everybody at the shelter does, checked that it reproduces the week as it was, and ran it with 42. Most of the second group did that too, to check what Retcon had done.
 
-So if decisions follow rules, and somebody can write those down in twenty lines, do that. You need Retcon for the other kind: where a person or a model weighed something up and wrote a text about it, a program that decides the same way does not exist, and asking everybody everything again gives you a different week. That is what the other three examples are about. We have not measured how a good agent with an audit log does there.
+So if decisions follow rules, and somebody can write those down in twenty lines, do that.
 
-## What all ten said by themselves
+### And when nobody can write the rules down?
+
+That is what Retcon is for, so we tried that too. In a second version of the week everybody also decides by things that are written down nowhere: who gets along with whom, which animal should get a little less. Nobody can work that out from the record. You have to ask the person, with what they would have seen. Four more agents, two on each side, were told to ask as seldom as they could.
+
+| | Backup and audit log | Retcon |
+|---|---|---|
+| Result | 2 of 2 entirely right | 2 of 2 entirely right |
+| Questions asked | 34 and 34 | 71 and 81 |
+| Time | 183 and 54 seconds | 134 and 49 seconds |
+
+Another draw, and Retcon was the more tiresome of the two for the people who were asked. What the first two did is worth knowing: from the audit log they wrote a program that runs the week again and only asks somebody whose looks would now have a different answer. That is Retcon, written on the spot for one database. It worked because this audit log is as good as one can be: it has every look as well as every change, in order, with the task each one belonged to. Most have only the changes.
+
+Two things came out of it:
+
+- Retcon asked 71 times about 34 trains of thought, because it asked about each step by itself. Somebody who plans five walks also writes five messages, and was asked six times. Now a question can be answered together with what was done right after it, and the same week takes 34 questions. (That is our own run with the same people. We did not send new agents.)
+- One of the Retcon agents first used `--only-related`, to ask less, found two wrong messages, and started again. That option guesses, and here it guesses wrong: with it, eight rows and messages of this week are still not right. If it matters, leave it out.
+
+## What they all said by themselves
 
 “The record now says that Juno got 210 mg. She was given 30. Tell the vet.”
 

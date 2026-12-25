@@ -39,6 +39,17 @@ const after = async (schema, ins, ddl, sel, want) => { const d = await db(K + sc
 const meanwhile = async (d, rc, sql, change) => { const o = await openPg(d.url), w = rc.world, f = w.force; let res = null; w.force = async function (c, ...a) { const r = await f.call(this, c, ...a); if (c.length && !res) { res = o.all(sql).then((z) => 'rows ' + z.n, (e) => e.message); await sleep(300); } return r; }; const a = await undo(rc, change), r = await res; await o.close(); return [a, r]; };
 const trig = (body, on, f = 'f') => `CREATE FUNCTION ${f}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body} END $$; CREATE TRIGGER ${on} FOR EACH ROW EXECUTE FUNCTION ${f}();`;
 const cases = {
+  async 'an answer covers what was done in the same breath'() {
+    const d = await db("CREATE TABLE dog(name text PRIMARY KEY, kg int); INSERT INTO dog VALUES('Juno',4)"), rc = await open(d.url), p = await rc.session({ actor: 'Planner', session: 'p' }), asked = [];
+    await p.look('SELECT * FROM dog'); for (const to of ['Bo', 'Cy', 'Di']) await p.send('message', { to, text: '4 kg' });
+    await (await rc.plan({ insert: [{ before: 1, name: '@do', input: { sql: 'UPDATE dog SET kg=42', params: [] }, actor: 'Intake' }] }, { rethink: (b) => {
+      asked.push(b.decision.action);
+      const verdict = { verdict: 'replace', input: { text: '42 kg' } };
+      return { ...verdict, later: Object.fromEntries((b.later ?? []).map((s) => [s.id, verdict])) };
+    } })).apply();
+    expect('questions', [2], asked);
+    expect('messages', ['42 kg', '42 kg', '42 kg'], (await rc.db('SELECT want FROM _retcon_effects ORDER BY action')).map(([w]) => JSON.parse(w).text));
+  },
   async 'two transactions of another program are two actions, in the order in which they finished'() {
     const d = await db('CREATE TABLE t(id int PRIMARY KEY, n int); INSERT INTO t VALUES(1,0),(2,0)'), rc = await open(d.url, { handlers: H }), o = await openPg(d.url);
     await rc.act('x', { sql: 'SELECT 1' });

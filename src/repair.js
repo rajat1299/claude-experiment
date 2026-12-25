@@ -124,10 +124,13 @@ export async function recall(db, brief, pos, most = 20) {
     seen.splice(i < 0 ? seen.length : i, 0, ...(name !== '@tx' ? [{ id, did, saw }] : error ? [] : did.steps.flatMap((s, part) => (s.sql && !SETTING.test(s.sql) ? [{ id, part, did: s, saw: saw?.[part] ?? null }] : []))));
   }
   // And what this one went on to do, which is asked about by itself where it matters.
-  const later = (await db("SELECT id, input FROM _retcon_log WHERE ended IS NULL AND session=? AND pos > ? AND name IN ('@do','@tx','@effect') AND state = 'ok' ORDER BY pos LIMIT 12", [brief.session, pos])).map(([id, input]) => ({ id, did: load(input) }));
+  // `next`: without looking at anything again. Those can be answered for at the same time.
+  const all = (await db("SELECT id, name, input FROM _retcon_log WHERE ended IS NULL AND session=? AND pos > ? AND name IN ('@look','@do','@tx','@effect') AND state = 'ok' ORDER BY pos LIMIT 40", [brief.session, pos])), look = all.findIndex(([, name]) => name === '@look' || name === '@tx');
+  const later = all.flatMap(([id, name, input], i) => (name === '@look' ? [] : [{ id, did: load(input), ...((look < 0 || i < look) && { next: true }) }])).slice(0, 25);
   return { ...brief, seen, ...(rest.length > most && { more: rest.length - most }), ...(later.length && { later }) };
 }
 
+const ANSWERS = ['keep', 'drop', 'replace'];
 /** What somebody who is asked again would have done as well: [{ sql, params }] or [{ kind, payload }], as actions. */
 export const more = (also) => also.map((x) => {
   if (typeof x?.sql === 'string') return { name: '@do', input: { sql: x.sql, params: x.params ?? [] } };
@@ -141,9 +144,10 @@ function telling(seen) {
   const leaves = (v, to, name = '') => { if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) leaves(x, to, Array.isArray(v) ? name : k); else add(to, v, name); };
   const said = ({ sql, params, payload, steps }, to) => { for (const s of steps ?? []) said(s, to); leaves(params, to); leaves(payload, to); for (const [m] of (sql ?? '').matchAll(/'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b/g)) add(to, m.replace(/^'|'$/g, ''), ''); for (const f of sql ? fields('@do', { sql, params }) : []) add(to, f.value, f.name); };
   for (const s of seen) {
-    if ('was' in s) { // what this one had written itself, and what it should have been
+    const old = s.was ?? s.before;
+    if (old) { // what this one had written itself, and what it should have been
       const a = new Map(), b = new Map();
-      said(s.was, a); said(s.did, b);
+      said(old, a); said(s.did, b);
       for (const [x, y] of [[a, b], [b, a]]) for (const [v, names] of x) if (!y.has(v)) for (const n of names) add(out, v, n);
     }
     if (!s.outcome && !s.back && !('sawBefore' in s)) continue;
@@ -167,6 +171,8 @@ function related(brief, changes, drift, cols, mentions = false) {
   // Whoever looks at one small thing and then acts, acts on that. A refund of 13 does not mention the prices 1 and 14 it was worked out from.
   const upTo = brief.seen.slice(brief.seen.findLastIndex((s) => s.id !== brief.decision.action && /^\s*(insert|update|delete|replace|merge)\b/i.test(s.did.sql ?? '')) + 1);
   if (!mentions && upTo.some((s) => 'sawBefore' in s && [s.saw, s.sawBefore].every((r) => Array.isArray(r) && r.length < 3))) return true;
+  // Something to choose from that was not there, or that is gone: the choice need not mention it.
+  if (!mentions && upTo.some((s) => Array.isArray(s.sawBefore) && Array.isArray(s.saw) && s.saw.length !== s.sawBefore.length)) return true;
   const { out, said } = telling(brief.seen), mine = new Map(), { step, input } = brief.decision;
   delete brief.about;
   said(input, mine);
@@ -266,7 +272,7 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
   const db = async (sql, params) => (await world.raw.own(sql, params)).rows;
   const { jobs, inserts, patch, pins, calmed, free: spare } = await resolve(rc, db, change);
   if (!jobs.size && !inserts.length && !pins.size) throw new Error(change.back == null ? 'Nothing in history matches this change.' : 'Everything is already as it was before that repair.');
-  const grown = new Set(); // who added something to what they had done
+  const grown = new Set(), promised = new Map(); // who added something to what they had done, and what was answered ahead
   let free = spare;
   let first = Math.min(...inserts.map((i) => i.pos));
   for (const id of [...jobs.keys(), ...pins.keys()]) first = Math.min(first, (await db('SELECT pos FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0][0]);
@@ -466,7 +472,7 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
     pins.delete(a.id);
     if (a.state === 'removed' && job?.type !== 'restore' && job?.type !== 'amend') { count.untouched++; continue; }
 
-    let now, outcome, because = null, reason = null, input = old.input, brief = null, asked = !!job;
+    let now, outcome, because = null, reason = null, input = old.input, brief = null, asked = !!job, redid = false;
 
     if (job?.type === 'remove') {
       now = { rec: { reads: new Reads(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
@@ -489,12 +495,15 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
         because ??= shaken?.because ?? null;
         // Somebody has already said that this one stands, and knew then all that is different now.
         const kept = load(await rc.meta('kept:' + a.id) ?? 'null');
+        // Said along with an earlier step of the same train of thought.
+        if (promised.has(a.id)) { verdict = promised.get(a.id); if (verdict.verdict === 'replace') { input = corrected({ id: a.id, name: a.name, input }, load(dump(verdict.input)), columnsOf(world)); redid = true; } reason = verdict.reason ?? null; asked = true; if (verdict.verdict === 'keep') keeps.push([a.id, dump({ input, knew: differing(brief) })]); return; }
         if (kept && same(kept.input, input) && differing(brief).every((x) => kept.knew.includes(x))) { brief = because = null; asked = true; return; }
         if (!rethink) { verdict = { verdict: 'hold' }; return; }
         if (step && a.name !== '@effect') brief.kept = instead(old, await (handlers[a.name] ? execute : repeat)(a, old, job, input, true));
         brief.related = related(brief, old.changes, drift, columnsOf(world));
         const key = 'rethink' + dump(brief);
-        const whole = !memory.has(key) && a.talk ? await recall(db, brief, a.pos) : brief, ask = { id: a.id, key, fn: () => rethink(whole) };
+        if (a.talk && !memory.has('whole' + key)) memory.set('whole' + key, await recall(db, brief, a.pos));
+        const whole = memory.get('whole' + key) ?? brief, ask = { id: a.id, key, fn: () => rethink(whole) };
         if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });
         if (!memory.has(key)) memory.set(key, await ask.fn());
         verdict = memory.get(key);
@@ -503,13 +512,15 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
         count.rethought++;
         reason = verdict.reason ?? null;
         if (verdict.verdict === 'hold') return; // whoever was asked wants a person to look at it
+        for (const [n, v] of Object.entries(verdict.later ?? {})) { if (!whole.later?.some((x) => x.next && x.id === Number(n))) throw new Error(`#${n} did not come right after #${a.id}, so it cannot be answered along with it.`); if (!ANSWERS.includes(v?.verdict)) throw new Error(`The answer for #${n} must be keep, drop or replace.`); promised.set(Number(n), v); }
         if (verdict.also?.length && !grown.has(a.id)) {
           grown.add(a.id);
           const next = line[i + 1]?.pos ?? a.pos + 1, add = more(verdict.also).map((x, n, all) => ({ ...a, ...x, id: free++, rev: -1, pos: a.pos + ((next - a.pos) * (n + 1)) / (all.length + 1), state: 'ok', tables: [], reads: [], inserted: true, own: true }));
           line.splice(i + 1, 0, ...add);
           left += add.length;
         }
-        if (verdict.verdict === 'replace') input = corrected({ id: a.id, name: a.name, input }, load(dump(verdict.input)), columnsOf(world));
+        redid = verdict.verdict === 'replace';
+        if (redid) input = corrected({ id: a.id, name: a.name, input }, load(dump(verdict.input)), columnsOf(world));
         else if (verdict.verdict !== 'keep' && verdict.verdict !== 'drop') throw new Error(`rethink must answer keep, drop, replace or hold, not "${verdict.verdict}".`);
       };
       /** The statements of this one again. Same answers, same decision: then this is all there is to do. */
@@ -588,6 +599,8 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
         const was = s.part == null ? old.input : old.input.steps?.[s.part];
         if (was && !same(was, s.did)) { s.was = was; doubt.add(a.talk); }
       }
+      // It has thought better of this one just now. What it did next may still go by the old version.
+      if (step && redid) for (const s of mine) if (s.part == null) s.before = old.input;
       if (step) context.set(a.talk, [...context.get(a.talk) ?? [], ...mine]);
       if (!a.own && now.state !== 'removed' && !(a.state !== 'removed' && same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.talk)) {
         const n = a.name === '@tx' ? (old.result ?? []).findIndex((r, i) => !same(r, now.result?.[i])) : -1, at = n < 0 ? null : n;

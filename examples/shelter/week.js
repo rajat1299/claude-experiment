@@ -129,7 +129,10 @@ export async function byTheRules(b, taste) {
   const mine = plan.filter((p) => ('payload' in p.input) === message), same = message ? mine.find((p) => p.input.payload.to === d.input.payload.to) : mine[0];
   // Whoever plans the walks also tells everyone who has one, and now somebody has who had none.
   const told = [d.input, ...(b.later ?? []).map((s) => s.did)].map((x) => x.payload?.to ?? null), also = message ? [] : plan.filter((p) => p.input.payload && !told.includes(p.input.payload.to)).map((p) => ({ kind: 'message', payload: p.input.payload }));
-  return same ? { verdict: 'replace', input: same.input, reason: 'By the rules', ...(also.length && { also }) } : { verdict: 'drop', reason: 'By the rules' };
+  // What was done right after this is decided in the same breath.
+  const answer = (x) => (x ? { verdict: 'replace', input: x.input, reason: 'By the rules' } : { verdict: 'drop', reason: 'By the rules' });
+  const later = Object.fromEntries((b.later ?? []).filter((s) => s.next).map((s) => [s.id, answer(s.did.payload ? plan.find((p) => p.input.payload?.to === s.did.payload.to) : null)]));
+  return { ...answer(same), ...(same && also.length && { also }), later };
 }
 
 /** All rows, and all messages as they should be. Two weeks are the same if these are. */

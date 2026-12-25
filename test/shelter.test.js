@@ -37,15 +37,37 @@ test('a week at the shelter: with every question answered by the rules, it is th
 test('people who decide by what they know themselves: only those are asked who would see something else, and one can add what nobody did', async () => {
   const make = async (weight) => { const rc = await open(':memory:', { schema }); await week(rc, { weight, taste: true }); return rc; };
   const wrong = await make(4.2), should = await state(await make(42)), asked = new Set(), before = await state(wrong);
+  let times = 0;
   await wrong.dispatch({ message: async () => {} });
-  await (await wrong.plan({ amend: { 1: { weight_kg: 42 } } }, { rethink: (b) => { asked.add(b.task + b.actor); return byTheRules(b, true); } })).apply();
+  await (await wrong.plan({ amend: { 1: { weight_kg: 42 } } }, { rethink: (b) => { times++; asked.add(b.task + b.actor); return byTheRules(b, true); } })).apply();
   assert.deepEqual([await state(wrong)].map((s) => [...s].sort()), [[...should].sort()]);
-  assert.equal(asked.size, 34);
+  // Once each: what was done in the same breath is answered in the same breath.
+  assert.deepEqual([asked.size, times], [34, 34]);
   // Edda had nobody to walk on Tuesday, and heard nothing. Now she has Juno.
   assert.deepEqual((await wrong.amends()).filter((x) => x.type === 'send').map((x) => x.want), [{ to: 'Edda', text: 'Tuesday: you are walking Juno (42 kg).' }]);
   assert.deepEqual(await wrong.held(), []);
   await (await wrong.plan({ back: 1 })).apply();
   assert.deepEqual([...await state(wrong)].sort(), [...before].sort());
+});
+
+test('an answer for a later step has to be about one that came right after', async () => {
+  const rc = await open(':memory:', { schema: "CREATE TABLE dog(name TEXT PRIMARY KEY, kg REAL); INSERT INTO dog VALUES('Juno', 4)" });
+  const p = await rc.session({ actor: 'Planner', session: 'p' });
+  await p.look('SELECT * FROM dog');
+  await p.send('message', { to: 'Bo', text: '4 kg' });
+  await p.send('message', { to: 'Cy', text: '4 kg' });
+  await p.look('SELECT count(*) FROM dog');
+  await p.send('message', { to: 'Di', text: '1 dog' });
+  const insert = [{ before: 1, name: '@do', input: { sql: 'UPDATE dog SET kg=42', params: [] }, actor: 'Intake' }], briefs = [];
+  const go = (later) => rc.plan({ insert }, { rethink: (b) => { briefs.push(b); return { verdict: 'replace', input: { text: '42 kg' }, ...(b.decision.action === 2 && { later }) }; } });
+  await assert.rejects(go({ 5: { verdict: 'drop' } }), /#5 did not come right after #2/);
+  await assert.rejects(go({ 3: { verdict: 'maybe' } }), /answer for #3 must be/);
+  assert.deepEqual(briefs[0].later.map((x) => [x.id, x.next]), [[3, true], [5, undefined]]);
+  assert.match(question({ brief: briefs[0] }), /#3 message[^]*Answer them now as well/);
+  briefs.length = 0;
+  await (await go({ 3: { verdict: 'replace', input: { text: 'Hold tight, 42 kg' } } })).apply();
+  assert.equal(briefs.filter((b) => b.decision.action === 3).length, 0);
+  assert.deepEqual((await rc.db('SELECT want FROM _retcon_effects ORDER BY action')).map(([w]) => JSON.parse(w).text).slice(0, 2), ['42 kg', 'Hold tight, 42 kg']);
 });
 
 test('an answer can add what nobody did then', async () => {
