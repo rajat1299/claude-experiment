@@ -395,7 +395,7 @@ export class Retcon {
       if (name === '@effect') needMessage(input); else if (name !== '@tx' && name !== '@outside' && name[0] === '@') needSql(input);
     }
     for (let tries = 0; ; tries++) {
-      const plan = await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } });
+      const plan = await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } }, { answer: true });
       if (preview) return { plan };
       // Several agents may be answering at once.
       try { return Object.assign(await plan.apply({ by, reason }), { plan }); } catch (e) { await plan.discard(); if (!e.stale || tries > 20) throw e; }
@@ -410,11 +410,14 @@ export class Retcon {
   /** What is left to do, in numbers. */
   async status() {
     const n = async (sql) => (await this.db('SELECT count(*) FROM ' + sql))[0][0];
-    return { open: await n('_retcon_log WHERE ended IS NULL AND held IS NOT NULL'), correct: (await this.amends()).length, waiting: await n('_retcon_effects WHERE want IS NOT NULL AND sent IS NULL AND held = 0'), sent: await n('_retcon_effects WHERE sent IS NOT NULL') };
+    return { open: await n('_retcon_log WHERE ended IS NULL AND held IS NOT NULL'), correct: (await this.amends()).length, waiting: (await this.outbox()).length, onHold: (await this.onHold()).length, sent: await n('_retcon_effects WHERE sent IS NOT NULL') };
   }
 
   /** Effects waiting for a first delivery. */
-  outbox() { return this.effectRows('want IS NOT NULL AND sent IS NULL AND held = 0'); }
+  outbox() { return this.effectRows(`${WAITING} AND NOT ${ASKED}`); }
+
+  /** And those that go nowhere before somebody has answered the question about them. */
+  onHold() { return this.effectRows(`${WAITING} AND ${ASKED}`); }
 
   /** Where the outside world got something other than what history now says it should have. */
   async amends() {
@@ -460,7 +463,7 @@ export class Retcon {
         const one = async (sql, p) => (await this.db(sql, p))[0][0], LOG = '_retcon_log WHERE ended IS NULL';
         const last = await one(`SELECT max(pos) FROM ${LOG}`), wanted = Math.min(await one(`SELECT min(pos) FROM ${LOG} AND ts >= ?`, [before]) ?? Infinity, last ?? 0);
         // A question needs what the agent saw, and a message its own action.
-        const open = new Set([...await this.outbox(), ...await this.amends()].map((e) => e.action));
+        const open = new Set([...await this.outbox(), ...await this.onHold(), ...await this.amends()].map((e) => e.action));
         for (const h of await this.waiting()) for (const x of [h.id, ...(h.brief?.seen ?? []).map((s) => s.id)]) open.add(x);
         let from = wanted;
         for (const id of open) from = Math.min(from, await one(`SELECT max(pos) FROM ${LOG} AND id=?`, [id]) ?? from);
@@ -492,6 +495,7 @@ export class Retcon {
 }
 
 // Retcon's own steps (@look, @do, @effect) mean the same thing in every version, so upgrading must not look like new code.
+const WAITING = 'want IS NOT NULL AND sent IS NULL AND held = 0', ASKED = 'action IN (SELECT id FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL)';
 export const codeOf = (name, fn) => (name[0] === '@' ? name : hash(String(fn)).toString(36));
 
 const JSONS = new Set(['input', 'result', 'tables', 'ops', 'changes', 'pins', 'effects']);

@@ -188,3 +188,31 @@ test('who saw something else and did nothing after it is named in the report', a
   assert.match(report(plan), /did nothing after it: Vet \(#2\)/);
   await plan.discard();
 });
+
+test('who wrote something wrong and then told others is asked about that, and it does not go out before', async () => {
+  const rc = await make("CREATE TABLE plant(id INTEGER PRIMARY KEY, name TEXT, hardy INT); INSERT INTO plant VALUES(1,'Gunnera',-5),(2,'Fern',-2)");
+  const fern = await rc.session({ actor: 'Fern' }), moss = await rc.session({ actor: 'Moss' });
+  await fern.do('UPDATE plant SET hardy=-15 WHERE id=1');
+  await fern.send('email', { to: 'head', text: 'Gunnera is hardy to -15' });
+  await fern.send('email', { to: 'head', text: 'The bridge needs paint' });
+  await moss.look('SELECT * FROM plant');
+  await moss.send('email', { to: 'help', text: 'Leave it uncovered, it can take -15.' });
+  await repair(rc, { amend: { 1: { hardy: -5 } } });
+  assert.deepEqual((await rc.held()).map((h) => [h.id, h.brief.related]), [[2, true], [5, true]]);
+  assert.match(question((await rc.held())[0]), /written something else here, and it was corrected: .*-15.* → .*-5/);
+  const sent = [];
+  await rc.dispatch({ email: async (m) => sent.push(m.text) });
+  assert.deepEqual([sent, (await rc.status()).onHold], [['The bridge needs paint'], 2]);
+  await rc.decide(2, { verdict: 'replace', input: { text: 'Gunnera is hardy to -5' } });
+  await rc.decide(5, { verdict: 'drop' });
+  await rc.dispatch({ email: async (m) => sent.push(m.text) });
+  assert.deepEqual([sent.slice(1), await rc.held()], [['Gunnera is hardy to -5'], []]);
+  // Taking the correction back answers what it had asked.
+  const again = await make('CREATE TABLE plant(id INTEGER PRIMARY KEY, hardy INT); INSERT INTO plant VALUES(1,-5)'), f = await again.session({ actor: 'F' });
+  await f.do('UPDATE plant SET hardy=-15 WHERE id=1');
+  await f.send('email', { to: 'head', text: 'hardy to -15' });
+  await repair(again, { amend: { 1: { hardy: -5 } } });
+  assert.equal((await again.held()).length, 1);
+  await repair(again, { back: 1 });
+  assert.equal((await again.held()).length, 0);
+});

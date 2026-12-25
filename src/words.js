@@ -149,7 +149,7 @@ export const what = (c) => [c.remove && `took out ${c.remove.map((x) => '#' + x)
 export function status(s) {
   const n = (k, one, many = one + 's') => `${k} ${k === 1 ? one : many}`;
   const todo = [s.open && `${n(s.open, 'decision')} to make again`, s.correct && `${n(s.correct, 'message')} to put right`].filter(Boolean);
-  return (todo.length ? `Still to do: ${todo.join(', ')}.` : 'Nothing left to put right.') + (s.waiting ? ` ${n(s.waiting, 'message is', 'messages are')} waiting to be sent.` : '');
+  return (todo.length ? `Still to do: ${todo.join(', ')}.` : 'Nothing left to put right.') + (s.waiting ? ` ${n(s.waiting, 'message is', 'messages are')} waiting to be sent.` : '') + (s.onHold ? ` ${n(s.onHold, 'message waits', 'messages wait')} for one of those decisions.` : '');
 }
 
 /** What a decision does to rows now, where that is not what it did when it was made. */
@@ -160,13 +160,15 @@ export const kept = (b, max = 12) => {
   return out.length + more > max ? [...out.slice(0, max), `and ${out.length + more - max} more rows`] : out;
 };
 
+const written = (did) => (did.sql || did.steps ? spoken(did) : json(did.payload ?? did));
+
 /** What is different for an open question, in a few lines. */
 export function news(h, max = 5) {
   return [...(h.brief?.about ? [`where it says: …${h.brief.about}`] : []), ...changed(h, max), ...kept(h.brief, 3).map((l) => 'if it stands, ' + l)];
 }
 function changed(h, max) {
   if (!h.brief) return h.because ? contrast(h.because.before, h.because.after, max) : [h.reason];
-  return h.brief.seen.flatMap((s) => (s.outcome ? [`${clip(sentence({ name: s.did.sql || s.did.steps ? '@do' : '@effect', input: s.did }))}: ${s.outcome[0].toLowerCase()}${s.outcome.slice(1)}`] : s.back ? [`${clip(spoken(s.did))}: this had been taken out, and is back`] : 'sawBefore' in s ? contrast(s.sawBefore, s.saw, max) : []));
+  return h.brief.seen.flatMap((s) => (!('was' in s) ? [] : [`what it had written itself was corrected: ${change(written(s.was), written(s.did))}`]).concat(s.outcome ? [`${clip(sentence({ name: s.did.sql || s.did.steps ? '@do' : '@effect', input: s.did }))}: ${s.outcome[0].toLowerCase()}${s.outcome.slice(1)}`] : s.back ? [`${clip(spoken(s.did))}: this had been taken out, and is back`] : 'sawBefore' in s ? contrast(s.sawBefore, s.saw, max) : []));
 }
 
 /** What to ask an agent whose view of the world has changed. Works as a prompt for any model. */
@@ -176,7 +178,7 @@ export function question(h, command) {
   const mine = (s) => s.id === b.decision.action && s.part != null, own = b.seen.findIndex(mine);
   // At the command line a long answer is in the way: what differs is shown in full, the rest by its beginning.
   const told = (v) => { const t = json(v ?? null); return command && t.length > 300 ? `${t.slice(0, 300)}… (--json shows all of it)` : t; };
-  const steps = b.seen.map((s, i) => `${own > 0 && i === 0 ? 'Earlier in the same conversation:\n' : ''}${i === own ? 'Right before this decision, in the same transaction:\n' : ''}${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${json(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer: ${told(s.saw)}${s.back ? '\n   this step had been taken out of history when you last decided, and is back' : ''}${'sawBefore' in s ? `\n   what is different from what you saw then:${contrast(s.sawBefore, s.saw, 12).map((l) => '\n     ' + l).join('')}` : ''}`}`);
+  const steps = b.seen.map((s, i) => `${own > 0 && i === 0 ? 'Earlier in the same conversation:\n' : ''}${i === own ? 'Right before this decision, in the same transaction:\n' : ''}${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${json(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer: ${told(s.saw)}${s.back ? '\n   this step had been taken out of history when you last decided, and is back' : ''}${'was' in s ? `\n   you had written something else here, and it was corrected: ${change(written(s.was), written(s.did))}` : ''}${'sawBefore' in s ? `\n   what is different from what you saw then:${contrast(s.sawBefore, s.saw, 12).map((l) => '\n     ' + l).join('')}` : ''}`}`);
   const d = b.decision, sql = d.step !== 'effect', effect = kept(b);
   // In a transaction every statement goes by its number, and what it only looked at is already in the list above.
   const did = d.input?.steps ? d.input.steps.flatMap((s, i) => (s.sql && !/^\s*(select|set|show|table|values)\b/i.test(s.sql) ? [`\n  statement ${i + 1} of ${d.input.steps.length}: ${spoken(s).trim()}`] : [])).join('') : ' ' + spoken(d.input).trim();

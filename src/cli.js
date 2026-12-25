@@ -189,7 +189,7 @@ const commands = {
     const { gone, stay, waits } = await rc.shorten({ before: date(o.before), apply: o.apply });
     print({ gone, stay, waits, done: !!o.apply }, `${o.apply ? '' : 'This would delete the record of '}${gone} action(s)${o.apply ? ' deleted from history' : ', which can then no longer be repaired'}. ${stay} ${o.apply ? 'are left' : 'stay'}.${waits ? '\nIt stops there because something from then is still open (see retcon status), or matters to an action that was taken out and can still be put back.' : ''}${o.apply || !gone ? '' : ' Your own tables are left as they are. Add --apply to do it. It cannot be undone.'}`);
   },
-  async outbox(rc) { const l = await rc.outbox(); print(l, l.map((e) => `  ${e.kind} ${json(e.want)}  [${e.id}]`).join('\n') || 'Nothing is waiting to be sent.'); },
+  async outbox(rc) { const l = await rc.outbox(), wait = (await rc.onHold()).length; print(l, (l.map((e) => `  ${e.kind} ${json(e.want)}  [${e.id}]`).join('\n') || 'Nothing is waiting to be sent.') + (wait ? `\n${wait} more wait for a decision: retcon questions ${file}` : '')); },
   async deliver(rc) {
     if (!rest[0] || !o.with) throw new Error('Say what to deliver and how: retcon deliver app.db email --with "command"');
     const n = await rc.dispatch({ [rest[0]]: (message, key) => shell(o.with, json(message), { RETCON_ID: key }) });
