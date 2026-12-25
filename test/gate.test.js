@@ -140,3 +140,18 @@ for (const seed of [SEED, SEED + 1]) test(`gate: many programs at once are as go
   console.log(`  ${mine.length} transactions by 8 programs and ${theirs} changes by another; ${again} had to start over`);
   await slow.close();
 });
+
+test('gate: a long answer is kept as a fingerprint, and still noticed when it changes', { skip }, async () => {
+  const { rc, guest } = await start("CREATE TABLE big(id int PRIMARY KEY, a text); INSERT INTO big SELECT g, md5(g::text) FROM generate_series(1,6000) g; CREATE TABLE seen(id serial PRIMARY KEY, n int)");
+  const c = await guest('c');
+  await c.query("UPDATE big SET a='x' WHERE id=5000"); await c.query("UPDATE big SET a='y' WHERE id=5001");
+  await c.query('BEGIN'); assert.equal((await c.query('SELECT * FROM big')).rows.length, 6000); await c.query('INSERT INTO seen(n) VALUES(1)'); await c.query('COMMIT');
+  await c.query('SELECT a FROM big ORDER BY id'); await c.query('SELECT count(*) FROM seen');
+  assert.ok(JSON.stringify(await rc.action(3)).length < 20000);
+  const same = await rc.plan({ amend: { 1: { sql: "UPDATE big SET a='x' WHERE id = 5000", params: [] } } }, { brute: true });
+  assert.deepEqual(same.entries.map((e) => e.outcome), ['stands', 'stands', 'stands', 'stands', 'stands']);
+  await same.discard();
+  const p = await rc.plan({ remove: [1] });
+  assert.deepEqual(p.entries.map((e) => [e.id, e.outcome]), [[1, 'removed'], [3, 'held'], [4, 'changed']]);
+  await p.discard();
+});

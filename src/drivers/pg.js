@@ -20,9 +20,10 @@ export async function openPg(url) {
   await client.query("SET datestyle TO 'ISO'; SET intervalstyle TO 'postgres'; SET bytea_output TO 'hex'; SET extra_float_digits TO 1; SET application_name TO 'retcon'");
   // Someone else got there first: nothing is wrong, start over.
   const lost = (e) => { throw /^(40001|40P01|55P03)$/.test(e.code ?? '') ? Object.assign(e, { again: true }) : e; };
-  const all = async (sql, params) => {
+  /** With a name, the server prepares a statement once and remembers it. */
+  const all = async (sql, params, name) => {
     if (params && !Array.isArray(params)) throw new Error('Pass parameters as an array, for $1, $2 and so on.');
-    const r = await client.query({ text: sql, values: params?.map(given), rowMode: 'array', ...(params && { queryMode: 'extended' }) }).catch(lost);
+    const r = await client.query({ text: sql, values: params?.map(given), rowMode: 'array', ...(name && { name }), ...(params && { queryMode: 'extended' }) }).catch(lost);
     return { cols: r.fields.map((f) => f.name), rows: r.rows, n: r.rowCount };
   };
   let aside = null;

@@ -1,6 +1,6 @@
 import { dump, load, objects, same } from './codec.js';
 import { corrected, fields } from './fields.js';
-import { Recorder, memoOf, told } from './recorder.js';
+import { Recorder, memoOf, short, told } from './recorder.js';
 import { Reads, matters } from './reads.js';
 import { pause } from './pause.js';
 
@@ -399,7 +399,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
         because = { sql: d.sql, params: d.params, before: d.before, after: d.after, from: drift.sources(d) };
         now = null;
         // Whoever sent this transaction worked out the later statements from the answers to the earlier ones.
-        if (a.name === '@tx' && old.ops.slice(d.at + 1).some((o) => o.k === 'x')) return ops.slice(0, ops.findLastIndex((o) => o.k === 'x')).flatMap((o, i) => (o.k === 's' || (o.k === 'x' && !o.r?.c && !diffs.some((x) => x.at === i)) ? [] : [{ id: a.id, part: i, did: { sql: o.sql, params: o.p }, saw: told(o), ...(diffs.some((x) => x.at === i) && { sawBefore: told(old.ops[i]) }) }]));
+        if (a.name === '@tx' && old.ops.slice(d.at + 1).some((o) => o.k === 'x')) return ops.slice(0, ops.findLastIndex((o) => o.k === 'x')).flatMap((o, i) => (o.k === 's' || (o.k === 'x' && !o.r?.c && !diffs.some((x) => x.at === i)) ? [] : [{ id: a.id, part: i, did: { sql: o.sql, params: o.p }, saw: told({ ...o, r: short(o.r, o.sql) }), ...(diffs.some((x) => x.at === i) && { sawBefore: told(old.ops[i]) }) }]));
       };
       // Something that failed left nothing behind to reconsider.
       if (step && shaken && !job && a.name !== '@look' && a.state === 'ok' && !(await asFirst(a, input))) {
@@ -424,6 +424,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       }
     }
 
+    now.result = short(now.result);
     const broke = (job?.type === 'amend' || job?.type === 'insert') && !job.back && now.state === 'failed' && (a.inserted || a.state !== 'failed');
     if (broke && step) throw new Error(`The new version of action ${a.id} does not work: ${now.error}`);
     const wasEffects = job?.type === 'restore' ? [] : old.effects;
@@ -451,7 +452,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       }
     }
 
-    const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
+    const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.saved ?? now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], k === 'pins' ? old.had ?? old.pins : old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held' || !!job?.held;
     if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? stillOpen(old.held, { reason, brief: brief && { ...brief, related: related(brief, old.changes, drift) }, because }) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
     const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,

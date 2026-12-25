@@ -1,7 +1,7 @@
 import { dump, hash, load } from './codec.js';
 import { Reads } from './reads.js';
 import { corrected, fields, outsideFields } from './fields.js';
-import { Recorder, memoOf } from './recorder.js';
+import { Recorder, memoOf, short } from './recorder.js';
 import { plan } from './repair.js';
 import { pause } from './pause.js';
 
@@ -217,8 +217,8 @@ export class Retcon {
   async append(...list) {
     await this.db(`INSERT INTO _retcon_log(id,rev,pos,ts,actor,session,name,input,code,state,error,result,tables,ops,changes,pins,effects,note)
       VALUES${list.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')}`,
-    list.flatMap(({ rec, ...a }) => [a.id, a.rev, a.pos, a.ts, a.actor, a.session, a.name, dump(a.input), a.code, a.state, a.error, dump(a.result),
-      dump(rec.reads.save()), dump(rec.ops), dump(rec.changes), dump(rec.pins), dump(rec.effects), a.note]));
+    list.flatMap(({ rec, ...a }) => [a.id, a.rev, a.pos, a.ts, a.actor, a.session, a.name, dump(a.input), a.code, a.state, a.error, dump(short(a.result)),
+      dump(rec.reads.save()), dump(rec.saved ?? rec.ops), dump(rec.changes), dump(rec.pins), dump(rec.effects), a.note]));
   }
 
   /** Rows changed by something that is not Retcon (a person in a SQL console, another service) become one "@outside" action. */

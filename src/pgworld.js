@@ -219,13 +219,13 @@ export class PgWorld {
   async fingerprint() {
     return (await this.raw.all(`SELECT md5(string_agg(x, '|' ORDER BY x)) FROM (
       SELECT concat_ws(' ',c.oid,c.relname,a.attnum,a.attname,a.atttypid,a.atttypmod,a.attidentity,a.attnotnull,(SELECT d.xmin FROM pg_attrdef d WHERE d.adrelid=c.oid AND d.adnum=a.attnum)) AS x FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_attribute a ON a.attrelid=c.oid
-        WHERE c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND c.relname !~ '^_retcon_'
+        WHERE c.relkind='r' AND c.oid >= 16384 AND a.attrelid >= 16384 AND a.attnum>0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_(toast|temp)' AND c.relname !~ '^_retcon_'
       UNION ALL SELECT 'k'||oid::text FROM pg_constraint WHERE contype IN ('f','p','c','u','x') AND connamespace<>'pg_catalog'::regnamespace AND conrelid::regclass::text !~ '_retcon_'
       UNION ALL SELECT 'i'||indexrelid::text FROM pg_index WHERE indexrelid >= 16384 AND indisunique AND indrelid::regclass::text !~ '_retcon_'
       UNION ALL SELECT 'f'||oid||' '||xmin::text FROM pg_proc WHERE oid >= 16384 AND proname !~ '^_retcon_'
       UNION ALL SELECT 'v'||oid||' '||xmin::text FROM pg_rewrite WHERE oid >= 16384
       UNION ALL SELECT 'h'||inhrelid||' '||inhparent FROM pg_inherits
-      UNION ALL SELECT 't'||oid||tgenabled::text||' '||xmin::text FROM pg_trigger WHERE NOT tgisinternal AND tgname !~ '^[ ~]?_retcon_') y`)).rows[0][0] ?? 'empty';
+      UNION ALL SELECT 't'||oid||tgenabled::text||' '||xmin::text FROM pg_trigger WHERE NOT tgisinternal AND tgname !~ '^[ ~]?_retcon_') y`, null, 'retcon_schema')).rows[0][0] ?? 'empty';
   }
   version() { return this.fingerprint(); }
 

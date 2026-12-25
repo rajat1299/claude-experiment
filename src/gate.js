@@ -1,7 +1,7 @@
 import net from 'node:net';
 import { openPg, reader } from './drivers/pg.js';
 import { reopen } from './index.js';
-import { Recorder, told } from './recorder.js';
+import { Recorder, short, told } from './recorder.js';
 import { matters } from './reads.js';
 import { load } from './codec.js';
 import { pause } from './pause.js';
@@ -123,7 +123,8 @@ class Guest {
     if (this.inbox.length < 500 && this.socket.isPaused()) this.socket.resume();
     return this.inbox.shift();
   }
-  send(...frames) { this.out.push(...frames); if (this.out.length > 500) this.flush(); }
+  send(...frames) { this.sendAll(frames); }
+  sendAll(frames) { for (const f of frames) { this.out.push(f); if (this.out.length > 500) this.flush(); } }
   flush() { if (this.out.length && !this.gone) this.socket.write(Buffer.concat(this.out)); this.out = []; }
 
   async live() {
@@ -358,7 +359,7 @@ class Guest {
     if (k.verb === 'deallocate' || k.verb === 'discard') {
       const last = words(s.sql).filter((x) => x.t !== ';').at(-1), name = last.t[0] === '"' ? last.t.slice(1, -1) : last.low;
       if (this.statements.delete(name)) return this.send(done('DEALLOCATE'));
-      if (name === 'all') { this.statements.clear(); this.names.clear(); this.changed = true; }
+      if (name === 'all') { this.statements.clear(); this.names.clear(); this.changed = true; this.raw.client.connection.parsedStatements = {}; }
     }
     if (k.kind === 'other' && k.verb !== 'copy' && !this.tx && !this.block) {
       // Settings, changes to the schema, maintenance. Much of it is not even allowed in a transaction, and none of it is an action.
@@ -374,14 +375,14 @@ class Guest {
 
   /** Give the client its answer. A client that asked for a few rows at a time gets them from what is already here. */
   answer(s, r) {
-    if (!s.max || r.rows.length <= s.max) return this.send(...(s.portal ? r.frames.filter((f) => f[0] !== 84) : r.frames));
+    if (!s.max || r.rows.length <= s.max) return this.sendAll(s.portal ? r.frames.filter((f) => f[0] !== 84) : r.frames);
     const p = s.portal;
     p.left = r.frames.filter((f) => f[0] === 68);
     p.tail = r.frames.filter((f) => f[0] !== 68 && f[0] !== 84);
     this.more(p, s.max);
   }
   more(p, max) {
-    this.send(...p.left.splice(0, max || Infinity));
+    this.sendAll(p.left.splice(0, max || Infinity));
     if (p.left.length) return this.send(frame('s'));
     this.send(...p.tail);
     p.left = null;
@@ -617,8 +618,8 @@ class Guest {
     // Whatever only looked belongs at the moment it looked at.
     if (!wrote && pos > tx.top.pos) base.pos = tx.top.pos + 0.25 + Math.random() / 2;
     if (tx.outside) return { ...base, name: '@outside', input: null, result: null, rec: Object.assign(rec, { ops: [], effects: [] }), ...(rec.reads.changes(rec.world, rec.net.values()), {}) };
-    return one ? { ...base, name: ops[0].k === 'q' ? '@look' : '@do', input: { sql: ops[0].sql, params: ops[0].p }, result: told(ops[0]), code: ops[0].k === 'q' ? '@look' : '@do' }
-      : { ...base, name: '@tx', code: '@tx', input: { steps: rec.ops.map(step) }, result: rec.ops.map(told) };
+    return one ? { ...base, name: ops[0].k === 'q' ? '@look' : '@do', input: { sql: ops[0].sql, params: ops[0].p }, result: short(told(ops[0])), code: ops[0].k === 'q' ? '@look' : '@do' }
+      : { ...base, name: '@tx', code: '@tx', input: { steps: rec.ops.map(step) }, result: rec.ops.map((o) => short(told(o))) };
   }
 }
 

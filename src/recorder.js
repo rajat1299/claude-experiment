@@ -3,7 +3,22 @@ import { Reads } from './reads.js';
 import { insertParts, nameAt, words } from './sql.js';
 
 /** What a step tells the agent that asked for it. */
-export const told = (o) => (o.k === 's' ? null : o.e ? { error: o.e } : o.k === 'q' ? objects({ cols: o.r.c, rows: o.r.v }) : o.r.c && o.r.v.length ? objects({ cols: o.r.c, rows: o.r.v }) : { changes: o.r.n, id: o.r.id });
+export const told = (o) => (o.k === 's' ? null : o.e ? { error: o.e } : o.k === 'q' ? [...objects({ cols: o.r.c, rows: o.r.v }), ...(o.r.more ? [{ '…': o.r.more }] : [])] : o.r.c && o.r.v.length ? objects({ cols: o.r.c, rows: o.r.v }) : { changes: o.r.n, id: o.r.id });
+
+/**
+ * A long answer is written down as its first rows and a fingerprint of all of them. That is enough to see that it has changed.
+ * Works on answers as they are recorded ({ c, v }) and as they are handed out (rows as objects).
+ */
+export function short(r, sql = '') {
+  const list = Array.isArray(r) ? r : r?.v;
+  if (!list || list.length <= 200) return r;
+  const ordered = /\border\s+by\b/i.test(sql);
+  let h = 0, size = 0;
+  for (const x of list) { const s = dump(x); size += s.length; h = ordered ? hash(s, h) : (h + (hash(s) % 2 ** 51)) % 2 ** 51; }
+  if (size < 100_000) return r;
+  const more = `${list.length - 50} more rows (${h.toString(36)})`;
+  return Array.isArray(r) ? [...r.slice(0, 50), { '…': more }] : { ...r, v: r.v.slice(0, 50), more };
+}
 
 /**
  * Runs one action and writes down everything it saw and did.
@@ -101,7 +116,7 @@ export class Recorder {
     if (verb || /^\s*(re)?set\b/i.test(sql)) { await this.mark({ sql, verb, name }); return null; }
     const looks = await this.world.inspect(sql).then((i) => !i.writes.length, () => false);
     try { await (looks ? this.query(sql, params) : this.exec(sql, params)); } catch (e) { if (!fails) throw e; }
-    return told(this.ops.at(-1));
+    return short(told(this.ops.at(-1)));
   }
 
   /** SAVEPOINT, ROLLBACK TO and RELEASE, by name, and settings. */
@@ -155,14 +170,17 @@ export class Recorder {
       let e;
       try { if (old.k === 'q') await this.query(old.sql, old.p); else await this.exec(old.sql, old.p); } catch (err) { e = err.message; }
       const now = this.ops.at(-1);
-      if (now.r?.v && old.r?.v) now.r = narrow(now.r, old.r.c);
-      if (!compare || (e === old.e && this.world.sameAnswer(old.sql, now.r, old.r, same))) continue;
+      if (now.r?.v && old.r?.v) now.r = short(narrow(now.r, old.r.c), old.sql);
+      if (!compare || (e === old.e && now.r?.more === old.r?.more && (now.r?.more && !/\border\s+by\b/i.test(old.sql) || this.world.sameAnswer(old.sql, now.r, old.r, same)))) continue;
       const diff = { at: i, sql: old.sql, params: old.p, tables: this.reached, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
       if (!all) return diff;
       all.push(diff);
     }
     return all?.[0] ?? null;
   }
+
+  /** What it did and saw, short enough to keep. */
+  get saved() { return this.ops.map((o) => (o.r?.v ? { ...o, r: short(o.r, o.sql) } : o)); }
 
   get changes() { return [...this.net.values()].filter(([, , b, a]) => !same(b, a)); }
 }
