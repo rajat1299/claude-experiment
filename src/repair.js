@@ -526,7 +526,7 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
           if (handlers[a.name]) { now = await execute(a, old, job, input); now.by = rc.codeOf(a.name, handlers[a.name]); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(a.name, handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
           else if (job?.type === 'insert' || job?.type === 'amend') throw new Error(`No handler named "${a.name}", so this action cannot be run. At the command line, give the file that exports it: --code file.js`);
           else { now = await repeat(a, old, job); outcome = 'held'; count.held++; reason = 'No code is registered for this action, so it was repeated as it was.'; }
-          if (verdict?.verdict === 'hold') { if (step && a.name !== '@effect') brief.kept = instead(old, now); outcome = 'held'; count.held++; reason = 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
+          if (verdict?.verdict === 'hold') { if (step && a.name !== '@effect') brief.kept = instead(old, now); outcome = 'held'; count.held++; reason = suspect ? 'It had written the wrong thing itself, and this mentions it. Nobody has asked it again yet.' : 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
         }
       }
     }

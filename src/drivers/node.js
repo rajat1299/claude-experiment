@@ -52,9 +52,9 @@ export function openNode(path = ':memory:') {
   };
   const raw = {
     path, World, int: BigInt, clocks: true, during: null,
-    all(sql, params = []) {
-      const s = stmt(sql);
-      const rows = Array.isArray(params) ? s.all(...params) : s.all(params);
+    all(sql, params = [], most = Infinity) {
+      const s = stmt(sql), args = Array.isArray(params) ? params : [params], rows = most < Infinity ? [] : s.all(...args);
+      if (most < Infinity) for (const r of s.iterate(...args)) if (rows.push(r) > most) throw new Error(`This gives more than ${most.toLocaleString('en')} rows. Ask for fewer, or let the database do the counting.`);
       // Only what does not fit in a number stays a BigInt.
       for (const r of rows) for (let i = 0; i < r.length; i++) if (typeof r[i] === 'bigint' && r[i] <= Number.MAX_SAFE_INTEGER && r[i] >= Number.MIN_SAFE_INTEGER) r[i] = Number(r[i]);
       return { cols: s.columns().map((c) => c.name), rows };

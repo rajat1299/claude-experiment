@@ -173,11 +173,12 @@ function changed(h, max) {
 
 /** What to ask an agent whose view of the world has changed. Works as a prompt for any model. */
 export function question(h, command) {
+  const shell = typeof command === 'string';
   const b = h.brief;
   if (!b) return `Action ${h.id} was repeated as it was, but what it relied on has changed.\n${h.reason ?? ''}\n${contrast(h.because?.before, h.because?.after, 12).join('\n')}`;
   const mine = (s) => s.id === b.decision.action && s.part != null, own = b.seen.findIndex(mine);
   // At the command line a long answer is in the way: what differs is shown in full, the rest by its beginning.
-  const told = (v) => { const t = json(v ?? null); return command && t.length > 300 ? `${t.slice(0, 300)}… (--json shows all of it)` : t; };
+  const told = (v) => { const t = json(v ?? null); return command && t.length > 300 ? `${t.slice(0, 300)}…${shell ? ' (--json shows all of it)' : ''}` : t; };
   const steps = b.seen.map((s, i) => `${own > 0 && i === 0 ? 'Earlier in the same conversation:\n' : ''}${i === own ? 'Right before this decision, in the same transaction:\n' : ''}${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${json(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer: ${told(s.saw)}${s.back ? '\n   this step had been taken out of history when you last decided, and is back' : ''}${'was' in s ? `\n   you had written something else here, and it was corrected: ${change(written(s.was), written(s.did))}` : ''}${'sawBefore' in s ? `\n   what is different from what you saw then:${contrast(s.sawBefore, s.saw, 12).map((l) => '\n     ' + l).join('')}` : ''}`}`);
   const d = b.decision, sql = d.step !== 'effect', effect = kept(b);
   // In a transaction every statement goes by its number, and what it only looked at is already in the list above.
@@ -185,7 +186,24 @@ export function question(h, command) {
   return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected.' + (command && steps.length > 3 ? ` In short, this is different now:${news(h).map((l) => '\n  ' + l).join('')}\n\n` : ' ') + 'This is what you looked at, with the answers as they should have been at that moment:', ...steps, '',
     `At this point you decided to${sql ? ' do this:' + did : ` send this ${d.input.kind}: ${json(d.input.payload)}`}`, '',
     ...(sql && b.kept ? [effect.length ? `As it stands, it does this now, which is not what it did then:${effect.map((l) => '\n  ' + l).join('')}` : 'Done again as it is, it writes exactly what it wrote then. If any of that is wrong now, it stays wrong.', ''] : []),
+    ...(b.sent ? ['It has already been sent. Your answer is what it should have been: whoever takes care of messages will then put it right, so do not write a second message about it.', ''] : []),
     'Knowing what you know now, would you still do exactly that?',
-    ...(command ? [`Answer with one of these. With --preview, drop and a new input only show what would happen.`, `  ${command} keep`, `  ${command} drop`, `  ${command} '{…}' --reason "…"     (- instead of the braces reads them from standard input)`] : ['Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…},"reason":"…"}.']),
-    !sql ? `In the braces, give only what changes. The original was: ${json(d.input)}` : `In the braces, give only what changes: a value by its column's name, like {"grams":40}, or by what it says now, like {"merlin":"kestrel"} (a few words of a longer text are enough), or ${d.input?.steps ? 'a whole statement by its number, like {"2.sql":"UPDATE …"}' : 'a whole new statement, {"sql":"UPDATE …"}'}.`].join('\n');
+    ...(command && !shell ? [`Answer with the decide tool: action ${h.id}, and verdict keep, drop or replace. For replace, give the new input.`] : command ? [`Answer with one of these. With --preview, drop and a new input only show what would happen.`, `  ${command} keep`, `  ${command} drop`, `  ${command} '{…}' --reason "…"     (- instead of the braces reads them from standard input)`] : ['Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…},"reason":"…"}.']),
+    !sql ? `${shell || !command ? 'In the braces' : 'As input'}, give only what changes, by name. The original was: ${json(d.input.payload)}` : `${shell || !command ? 'In the braces' : 'As input'}, give only what changes: a value by its column's name, like {"grams":40}, or by what it says now, like {"merlin":"kestrel"} (a few words of a longer text are enough), or ${d.input?.steps ? 'a whole statement by its number, like {"2.sql":"UPDATE …"}' : 'a whole new statement, {"sql":"UPDATE …"}'}.`].join('\n');
 }
+
+export const stamp = (ts) => new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
+export const rowDiff = (before, after) => (!before ? `created ${clip(json(after), 200)}` : !after ? `deleted ${clip(json(before), 200)}` : Object.keys(after).filter((c) => before[c] !== after[c]).map((c) => `${c} ${before[c] ?? 'empty'} → ${after[c] ?? 'empty'}`).join(', '));
+
+/** Everything about one action. */
+export async function story(rc, a) {
+  const versions = await rc.versions(a.id), repairs = versions.length > 1 ? await rc.revisions() : [];
+  return [`#${a.id}  ${a.actor}  ${stamp(a.ts)}  ${a.state}${a.error ? `: ${a.error}` : ''}`, sentence(a), a.input != null && `Given    ${json(a.input)}`,
+      ...a.ops.filter((x) => x.k !== 's').map((x) => (x.k === 'o' ? `Asked    ${x.name} → ${json(x.r ?? x.e)}` : `${x.k === 'q' ? 'Looked  ' : 'Changed '} ${sentence({ name: '@do', input: x })} ${json(x.p)} → ${x.e ? 'error: ' + x.e : x.k === 'q' ? json(x.r.v).slice(0, 300) : `${x.r.n} row(s)`}`)),
+      ...(a.state === 'removed' ? [] : a.changes).map(([t, k, before, after]) => `Row      ${t} ${k}: ${rowDiff(rc.world.named(t, before), rc.world.named(t, after))}`),
+      ...(a.effects.length ? await rc.effectRows(`action=${a.id}`) : []).map((e) => `${e.sent == null ? 'To send ' : 'Sent    '} ${e.kind} ${json(e.sent ?? e.want)}${e.sent != null && json(e.sent) !== json(e.want) ? `\n         ${e.want == null ? 'it should not have gone out' : `it should say ${json(e.want)}`}${e.squared !== undefined ? ', and that has been dealt with' : ''}` : ''}${e.note ? `\n         note: ${e.note}` : ''}`),
+      ...versions.slice(0, -1).map((v, i) => { const n = versions[i + 1]; if (v.state === n.state && json(v.input) === json(n.input)) return null; const r = repairs.find((x) => x.rev === versions[i + 1].rev); return `Before repair ${r.rev}${r.by ? ` by ${r.by}` : ''}${r.reason ? ` (${r.reason})` : ''}: ${v.state === 'ok' ? '' : `[${v.state}] `}${v.input == null ? sentence(v) : json(v.input)}`; })].filter(Boolean).join('\n');
+}
+
+/** What tables there are, without Retcon's own. */
+export const tables = (rc) => [...rc.world.tables.values()].map((t) => `${t.name}(${t.cols.map((c, i) => [`${c} ${t.types?.[i] ?? ''}`.trim(), t.key?.length === 1 && t.key[0] === i && 'PRIMARY KEY'].filter(Boolean).join(' ')).join(', ')}${t.key?.length > 1 ? `, PRIMARY KEY(${t.key.map((i) => t.cols[i]).join(', ')})` : ''})`).join('\n') || 'No tables.';

@@ -84,6 +84,7 @@ export class Recorder {
         }
         this.reached = info.tables;
         this.guard?.(info);
+        if (op.k === 'x' && /_retcon_/i.test(sql) && !info.writes.some((t) => this.world.tables.has(t))) throw new Error('These are the notes Retcon keeps. They can be read, but not changed.');
         if (op.k === 'q' && info.writes.length) throw new Error('query() is for reading. Use exec() to change data.');
         ({ r: op.r, net } = await run({ info, reach, sql, params: op.p }));
         return op.r;

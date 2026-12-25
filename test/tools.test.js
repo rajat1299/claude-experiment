@@ -54,7 +54,18 @@ test('agents over MCP: a wrong price, a refund decided from it, and the question
   await stock.use('look', { sql: "SELECT stock FROM product WHERE id='mug'" });
   await stock.use('change', { sql: "UPDATE product SET stock=stock+5 WHERE id='mug'", why: 'Delivery' });
   assert.match((await stock.use('change', { sql: 'DROP TABLE product', why: 'x' })).text, /Not allowed/);
-  assert.match((await stock.use('look', { sql: 'DELETE FROM product' })).text, /for reading/);
+  assert.match((await stock.use('look', { sql: 'DELETE FROM product' })).text, /look is for reading/);
+  // What a model gets wrong is said, and nothing is done.
+  assert.match((await stock.use('change', { sql: "UPDATE product SET stock=? WHERE id='mug'", why: 'x' })).text, /needs 1 value .* got 0/);
+  assert.match((await stock.use('change', { sql: "UPDATE product SET stock=:n WHERE id='mug'", why: 'x', params: { m: 1 } })).text, /no value for :n/);
+  assert.match((await stock.use('change', { sql: "UPDATE product SET stock=:n WHERE id='mug'", why: 'x', parameters: { n: 1 } })).text, /change has no "parameters"/);
+  assert.match((await stock.use('change', { sql: "UPDATE product SET stock=1 WHERE id='mug'" })).text, /change needs "why"/);
+  assert.match((await stock.use('send', { kind: 'email', payload: 'hello', why: 'x' })).text, /"payload" must be an object/);
+  assert.match((await stock.use('change', { sql: 'DELETE FROM _retcon_log', why: 'x' })).text, /can be read, but not changed/);
+  assert.match((await stock.use('look', { sql: 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT i FROM n' })).text, /more than 1,000,000 rows/);
+  const wide = (await stock.use('look', { sql: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<150) SELECT i, printf('%5000d', i) t FROM n" })).text;
+  assert.ok(wide.length < 21000 && /1\d\d more rows not shown/.test(wide), wide.slice(-100));
+  assert.match((await stock.use('tables', {})).text, /^product\(id TEXT PRIMARY KEY, price REAL, stock INTEGER\)$/m);
   await Promise.all([pricing.stop(), stock.stop()]);
 
   const what = await run('undo', f, '1');
@@ -68,9 +79,14 @@ test('agents over MCP: a wrong price, a refund decided from it, and the question
   assert.equal(db.prepare("SELECT stock FROM product WHERE id='mug'").get().stock, 55, 'the stock agent keeps its work');
   const q = await support.use('open_questions', {});
   assert.match(q.text, /Handle price complaints[\s\S]*389[\s\S]*38\.9/);
-  const ids = [...q.text.matchAll(/^Action (\d+)$/gm)].map((m) => Number(m[1]));
+  const ids = [...q.text.matchAll(/^(?:Action |#)(\d+)/gm)].map((m) => Number(m[1]));
   assert.equal(ids.length, 2);
-  assert.match(q.text, /send this email: \{"to":"Dana"/);
+  assert.match((await support.use('open_questions', { action: ids[1] })).text, /send this email: \{"to":"Dana"/);
+  const other = agent(f, 'Other agent');
+  assert.equal((await other.use('open_questions', {})).text, 'None.');
+  assert.match((await other.use('decide', { action: ids[0], verdict: 'keep', reason: 'x' })).text, /for Support agent/);
+  assert.match((await other.use('show', { action: 1 })).text, /New supplier list[^]*taken out|removed/);
+  await other.stop();
   assert.match((await support.use('decide', { action: ids[1], verdict: 'replace', input: { amont: 12 }, reason: 'x' })).text, /was not given "amont"/);
   await support.use('decide', { action: ids[0], verdict: 'drop', reason: 'The price never fell' });
   assert.equal(db.prepare('SELECT count(*) n FROM refund').get().n, 0);

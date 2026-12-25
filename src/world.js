@@ -1,6 +1,8 @@
 import { Real, dump, hash, load } from './codec.js';
 import { bare, insertParts, onlyOne, sameBag, words } from './sql.js';
 
+/** The most rows one answer can have. It is all in memory for a moment, and everybody waits. */
+const MOST = 1e6;
 const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
 const DATES = 'datetime|date|time|julianday|unixepoch|strftime|timediff';
 const CLOCK = new RegExp(`\\bcurrent_(timestamp|date|time)\\b|\\b(${DATES})\\s*\\([^)]*'now'|\\brandom(blob)?\\s*\\(|\\b(${DATES})\\s*\\(\\s*\\)|\\bstrftime\\s*\\(\\s*'[^']*'\\s*\\)`, 'i');
@@ -329,7 +331,7 @@ export class World {
     this.raw.during = { ts: rec.action.ts, roll(make) { const mine = rec.pins.$random ??= [], v = rec.oldPins.$random?.[mine.length] ?? make(); mine.push(v); return v; } };
   }
 
-  async read(sql, params) { this.moment(sql, params); return this.raw.all(sql, params); }
+  async read(sql, params) { this.moment(sql, params); return this.raw.all(sql, params, MOST); }
 
   /** The clock can also come in as a value: datetime(?) with 'now'. */
   moment(sql, params) {

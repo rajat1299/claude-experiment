@@ -4,6 +4,7 @@ import { columnsOf, corrected, fields, outsideFields } from './fields.js';
 import { Recorder, memoOf, short } from './recorder.js';
 import { differing, plan } from './repair.js';
 import { pause } from './pause.js';
+import { words } from './sql.js';
 
 const needSql = (i) => { if (typeof i?.sql !== 'string' || !i.sql.trim()) throw new Error('This needs an input like {"sql": "…", "params": []}.'); return i; };
 const needMessage = (i) => { if (typeof i?.kind !== 'string' || i.payload === undefined) throw new Error('This needs an input like {"kind": "email", "payload": {…}}.'); return i; };
@@ -267,6 +268,7 @@ export class Retcon {
    */
   async session({ actor, session, id = session ?? crypto.randomUUID().slice(0, 8), task = null }) {
     const step = (name) => (input, opts) => {
+      if (name !== '@effect' && this.raw.dialect !== 'postgres') complete(input);
       const ts = opts?.ts ?? this.clock();
       // A statement may say :now. The moment is written down with it, so it means the same thing on replay.
       if (this.raw.dialect !== 'postgres' && /:now\b/.test(input.sql ?? '')) { if (Array.isArray(input.params) && input.params.length) throw new Error('With :now in it, the other values need names as well: VALUES(:n, :now) with {"n": 5}.'); input = { ...input, params: { ...(Array.isArray(input.params) ? {} : input.params), now: new Date(ts).toISOString() } }; }
@@ -345,6 +347,7 @@ export class Retcon {
     // An earlier decision may have been answered since, with something else.
     for (const id of new Set(out.flatMap((h) => h.brief?.seen.map((s) => s.id) ?? []))) given.set(id, load((await this.db('SELECT input FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0]?.[0] ?? 'null'));
     for (const h of out) for (const s of h.brief?.seen ?? []) s.did = (s.part == null ? given.get(s.id) : given.get(s.id)?.steps?.[s.part]) ?? s.did;
+    for (const h of out) if (h.brief?.decision.step === 'effect') h.brief.sent = (await this.effectRows(`action=${Number(h.id)} AND sent IS NOT NULL`)).length > 0;
     return out;
   }
   async waiting() {
@@ -495,6 +498,19 @@ export class Retcon {
 }
 
 // Retcon's own steps (@look, @do, @effect) mean the same thing in every version, so upgrading must not look like new code.
+/** SQLite takes a value that is missing for NULL. Hardly anybody means that. */
+function complete({ sql, params = [] }) {
+  const w = words(String(sql ?? '')), all = Array.isArray(params);
+  let top = 0;
+  for (const [i, x] of w.entries()) {
+    const next = w[i + 1], tight = next?.at === x.end ? next.t : '';
+    if (x.t === '?') { top = /^\d+$/.test(tight) ? Math.max(top, Number(tight)) : top + 1; continue; }
+    if (!/^[:@$]$/.test(x.t) || !/^[A-Za-z_]\w*$/.test(tight) || (x.t === ':' && (w[i - 1]?.t === ':' || tight === 'now'))) continue;
+    if (all || !(tight in params || x.t + tight in params)) throw new Error(`There is no value for ${x.t}${tight}. Give params like {"${tight}": …}.`);
+  }
+  if (all && params.length < top) throw new Error(`This needs ${top} value${top === 1 ? '' : 's'} for its ?, and got ${params.length}. Give them in params, as a list.`);
+}
+
 const WAITING = 'want IS NOT NULL AND sent IS NULL AND held = 0', ASKED = 'action IN (SELECT id FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL)';
 export const codeOf = (name, fn) => (name[0] === '@' ? name : hash(String(fn)).toString(36));
 
