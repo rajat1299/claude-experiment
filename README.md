@@ -18,7 +18,7 @@ In [the recorded rescue](examples/rescue), ten real agents took 86 actions betwe
 
 ## Try it
 
-**It has been tried on agents that did not know about it.** Five Claude agents ran a school kitchen with plain `psql`, and one child's allergy had been read wrongly before they began. [What happened, and what Retcon made of it](examples/kitchen/README.md).
+**It has been tried on agents that did not know about it.** Five Claude agents ran a school kitchen with plain `psql`, and one child's allergy had been read wrongly before they began. [What happened, and what Retcon made of it](examples/kitchen/README.md). Then six agents [moved a museum](examples/museum/README.md), four of them at the same time, and one word was wrong from the start.
 
 The [demo page](https://claude.ai/artifact/4vtpgCs3729H2HtMNzK9PR) runs all of this in your browser. On your own machine you need Node 22.16 or newer. SQLite is built in, so there is nothing else to install.
 
@@ -99,7 +99,7 @@ retcon amend app.db 2 '{"species": "merlin"}' --apply --reason "it was a merlin"
 retcon status app.db                                               # what is left to do
 ```
 
-Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A name that stands in more than one place gets a number (`id#2`), and Retcon says which is which. If you do not know what a value is called, what it says now does as well: `'{"soy": "sesame"}'`. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
+Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A name that stands in more than one place gets a number (`id#2`), and Retcon says which is which. If you do not know what a value is called, what it says now does as well: `'{"soy": "sesame"}'`. That also works for a few words in the middle of a longer text. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
 
 **Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers, and they count at once (`back` undoes them). Start with the oldest: a different answer there can bring back a later question that you had already answered. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON.
 

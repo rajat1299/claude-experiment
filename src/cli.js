@@ -30,6 +30,7 @@ Change the past (these only show what would happen; add --apply to make it real)
   retcon undo app.db 42 [43 …]           take actions out
   retcon restore app.db 42               put back what was taken out
   retcon amend app.db 42 '{"price": 389}'         correct what the action was given, by name; the rest stays as it was
+  retcon amend app.db 42 '{"bare wood": "painted wood"}'    the same by what it says, also inside a longer text
   retcon amend app.db 42 '{"sql": "UPDATE …"}'    put another statement in its place
   retcon distrust app.db --actor "Pricing agent" [--since 42]
   retcon repairs app.db                  repairs made so far

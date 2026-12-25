@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/index.js';
-import { contrast, question } from '../src/words.js';
+import { fields } from '../src/fields.js';
+import { contrast, question, report } from '../src/words.js';
 
 const make = (schema) => { let t = 1.7e12; return open(':memory:', { schema, clock: () => (t += 1000) }); };
 const repair = async (rc, change, opts) => (await rc.plan(change, opts)).apply();
@@ -99,7 +100,7 @@ test('a value without a name is corrected by what it says, and a question says w
   assert.deepEqual(held[0].brief.kept.rows, [{ at: 'swap ["Thu",2]', now: { day: 'Thu', child: 2, why: 'cannot have wheat' } }]);
   assert.match(question(held[0]), /does this now, which is not what it did then:\n {2}swap \["Thu",2\]: also writes day: Thu, child: 2, why: cannot have wheat/);
   assert.match(question(held[0]), /id 2 \(Farah\), to_what: soy → sesame/);
-  assert.match(question(held[1]), /the same effect as it had then/);
+  assert.match(question(held[1]), /writes exactly what it wrote then/);
   // Whoever is asked during the repair is told the same.
   const asked = [];
   await repair(rc, { back: 1 });
@@ -111,4 +112,32 @@ test('two long answers are compared by what is in them, not by where it stands',
   const rows = (l) => l.map(([t, x]) => ({ t, x }));
   assert.deepEqual(contrast(rows([['a', 1], ['a', 2], ['b', 1], ['b', 2]]), rows([['a', 1], ['a', 2], ['a', 3], ['b', 1], ['b', 2]])), ['now also there: t: a, x: 3']);
   assert.deepEqual(contrast(rows([['a', 1], ['a', 2]]), rows([['a', 2], ['a', 1]])), ['the same rows in another order']);
+});
+
+test('a decision that wrote about the corrected row is related, though its statement gives the id without a name', async () => {
+  const rc = await make("CREATE TABLE object(id INTEGER PRIMARY KEY, title TEXT, material TEXT); CREATE TABLE place(object_id INTEGER PRIMARY KEY, room TEXT, why TEXT); INSERT INTO object VALUES(1,'Chart','paper'),(2,'Flag','cloth')");
+  const desk = await rc.session({ actor: 'Desk' }), placer = await rc.session({ actor: 'Placer' });
+  await desk.do("INSERT INTO object VALUES(3,'Figurehead','bare wood')");
+  await placer.look('SELECT * FROM object');
+  await placer.do("INSERT INTO place SELECT v.column1, 'Hall', v.column2 FROM (VALUES(1,'There is enough space in the hall for this one, and it stays dry there'),(3,'Suits')) v");
+  await placer.do("INSERT INTO place SELECT v.column1, 'Tower', v.column2 FROM (VALUES(2,'Suits')) v");
+  const plan = await rc.plan({ amend: { 1: await rc.correct(1, { material: 'painted wood' }) } });
+  await plan.apply();
+  assert.deepEqual((await rc.held()).map((h) => [h.id, h.brief.related]), [[3, true], [4, false]]);
+  assert.match(report(plan, { rows: 20 }), /where it says: ….*3,'Suits'/);
+});
+
+test('a few words of a long text can be corrected, and what differs in it is shown', async () => {
+  const rc = await make('CREATE TABLE letter(id INTEGER PRIMARY KEY, who TEXT, body TEXT)'), s = await rc.session({ actor: 'S' });
+  const body = "Dear Oslo, for the move your figurehead, which is made of bare wood, will be wrapped in soft blankets. It's going to stand in the hall, and we'll keep the light below 300 lux for you.";
+  await s.do('INSERT INTO letter VALUES(1, ?, ?)', ['Oslo', body]);
+  await s.do(`INSERT INTO letter VALUES(2, 'Bergen', '${body.replaceAll("'", "''")}'), (3, 'Hald', 'Your portrait goes to the hall')`);
+  const right = body.replace('bare wood', () => 'painted $& wood').replace('300 lux', '150 lux'), words = { 'bare wood': 'painted $& wood', '300 lux': '150 lux' };
+  await assert.rejects(rc.correct(2, { the: 'a' }), /"the" is in 2 texts of action 2.*more of the words around it/s);
+  await assert.rejects(rc.correct(1, { iron: 'a' }), /was not given "iron"/);
+  assert.equal(fields('@do', { sql: String.raw`INSERT INTO letter VALUES(1, E'It\'s\na ''bell\\\x41')` })[1].value, "It's\na 'bell\\A");
+  const plan = await rc.plan({ amend: { 1: await rc.correct(1, words), 2: await rc.correct(2, words) } });
+  assert.match(report(plan), /body …which is made of bare wood, will.* → …which is made of painted \$& wood, will/);
+  await plan.apply();
+  assert.deepEqual(all(rc, 'SELECT body FROM letter ORDER BY id'), [[right], [right], ['Your portrait goes to the hall']]);
 });

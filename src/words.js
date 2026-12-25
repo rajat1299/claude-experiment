@@ -4,6 +4,16 @@ import { json } from './codec.js';
 
 export const clip = (s, n = 100) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const values = (v) => clip(typeof v === 'string' ? v : json(v), 90);
+/** One value and what became of it. Of two long texts, the part that differs. */
+const change = (a, b) => {
+  if (typeof a !== 'string' || typeof b !== 'string' || Math.max(a.length, b.length) <= 90) return `${values(a ?? 'empty')} → ${values(b ?? 'empty')}`;
+  let i = 0, n = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  while (n < Math.min(a.length, b.length) - i && a.at(-1 - n) === b.at(-1 - n)) n++;
+  // Whole words, with a little of what stands around them.
+  const from = i > 24 ? a.lastIndexOf(' ', i - 16) + 1 : 0, cut = (s) => { const end = s.length - n, to = n > 24 ? s.indexOf(' ', end + 8) : -1; return (from ? '…' : '') + clip(s.slice(from, to < 0 ? undefined : to), 240) + (to < 0 ? '' : '…'); };
+  return `${cut(a)} → ${cut(b)}`;
+};
 
 /** Does this step of a transaction change anything? */
 const writes = (s) => /\b(insert|update|delete|merge)\b/i.test(s.sql ?? '');
@@ -67,7 +77,7 @@ export function contrast(before, after, max = 4) {
   for (const [k, r] of was) {
     const n = now.get(k);
     if (!n) out.push(`no longer there: ${row(r)}`);
-    else for (const c of Object.keys(r)) if (json(r[c]) !== json(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}${called(r)}, ` : ''}${c}: ${values(r[c] ?? 'empty')} → ${values(n[c] ?? 'empty')}`);
+    else for (const c of Object.keys(r)) if (json(r[c]) !== json(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}${called(r)}, ` : ''}${c}: ${change(r[c], n[c])}`);
   }
   for (const [k, r] of now) if (!was.has(k)) out.push(`now also there: ${row(r)}`);
   if (!out.length) out.push('the same rows in another order');
@@ -86,20 +96,28 @@ export function report(plan, { rows = 20, done = false } = {}) {
   moved.sort((a, b) => (a.related === false) - (b.related === false));
   if (moved.length) out.push('', 'What goes differently');
   const far = moved.findIndex((e) => e.related === false);
+  // Many decisions of one conversation see the same difference. It is told once.
+  const told = new Set(), once = (text) => !told.has(text) && !!told.add(text);
   for (const [i, e] of moved.slice(0, rows).entries()) {
     if (i === far) out.push('', `  ${moved.length - far} more came later in the same conversation, but mention nothing that is different:`);
     out.push(`  #${e.id} ${e.actor ?? ''}: ${sentence({ ...e, note: e.note.before })}`);
     if (e.note.after && e.note.after !== e.note.before) out.push(`      now: ${clip(e.note.after)}`);
-    if (e.because) out.push(...contrast(e.because.before, e.because.after).map((l) => '      ' + l));
-    if ((e.newInput?.sql || e.newInput?.steps) && spoken(e.newInput) !== spoken(e.input ?? {})) out.push(`      now: ${clip(spoken(e.newInput), 200)}`);
+    if (e.about) out.push(`      where it says: …${e.about}`);
+    const lines = e.because ? contrast(e.because.before, e.because.after).map((l) => '      ' + l) : [];
+    if (e.related !== false || once(lines.join('\n'))) { out.push(...lines); told.add(lines.join('\n')); }
+    if ((e.newInput?.sql || e.newInput?.steps) && spoken(e.newInput) !== spoken(e.input ?? {})) {
+      const was = spoken(e.input ?? {}), now = spoken(e.newInput);
+      out.push(`      now: ${clip(now, 200)}`);
+      if (now.length > 200) out.push(`      which changes ${change(was, now)}`);
+    }
     else if (e.newInput && !e.newInput.sql && !e.newInput.steps) out.push(`      now: ${clip(json(e.newInput.payload ?? e.newInput), 200)}`);
     if (e.fails) out.push(`      This fails now: ${e.error}`);
-    if (e.reason) out.push(`      ${e.reason}`);
+    if (e.reason && (e.outcome !== 'held' || once(e.reason))) out.push(`      ${e.reason}`);
   }
   if (moved.length > rows) out.push(`  and ${moved.length - rows} more (--limit shows more)`);
   const d = plan.rows;
   out.push('', d.length ? `Rows that ${done ? 'are different now' : 'end up different today'} (${d.length})` : `No row ${done ? 'is different now' : 'ends up different today'}.`);
-  for (const r of d.slice(0, rows)) out.push(`  ${r.table} ${r.key}: ${!r.before ? 'appears ' + values(r.after) : !r.after ? 'goes away' : r.columns.map((c) => `${c} ${values(r.before[c] ?? 'empty')} → ${values(r.after[c] ?? 'empty')}`).join(', ')}`);
+  for (const r of d.slice(0, rows)) out.push(`  ${r.table} ${r.key}: ${!r.before ? 'appears ' + values(r.after) : !r.after ? 'goes away' : r.columns.map((c) => `${c} ${change(r.before[c], r.after[c])}`).join(', ')}`);
   if (d.length > rows) out.push(`  and ${d.length - rows} more (--limit shows more)`);
   const o = plan.outside.filter((x) => x.type !== 'cancel' && x.type !== 'waiting'), soon = plan.outside.length - o.length;
   if (o.length) out.push('', `Already out in the world and now wrong (${o.length})`, ...letters(o).slice(0, rows * 2));
@@ -136,16 +154,15 @@ export function status(s) {
 export const kept = (b, max = 12) => {
   const { rows, error, more = 0 } = b?.kept ?? {};
   if (error) return [`it fails now: ${error}`];
-  const out = (rows ?? []).map(({ at, then, now }) => (now === undefined ? `${at}: it no longer writes this row` : now === null ? `${at}: goes away` : then ? `${at}: ${Object.keys(now).filter((c) => json(then[c]) !== json(now[c])).map((c) => `${c} ${values(then[c] ?? 'empty')} → ${values(now[c] ?? 'empty')}`).join(', ')}` : `${at}: also writes ${row(now)}`));
+  const out = (rows ?? []).map(({ at, then, now }) => (now === undefined ? `${at}: it no longer writes this row` : now === null ? `${at}: goes away` : then ? `${at}: ${Object.keys(now).filter((c) => json(then[c]) !== json(now[c])).map((c) => `${c} ${change(then[c], now[c])}`).join(', ')}` : `${at}: also writes ${row(now)}`));
   return out.length + more > max ? [...out.slice(0, max), `and ${out.length + more - max} more rows`] : out;
 };
 
 /** What is different for an open question, in a few lines. */
 export function news(h, max = 5) {
-  return [...changed(h, max), ...kept(h.brief, 3).map((l) => 'if it stands, ' + l)];
+  return [...(h.brief?.about ? [`where it says: …${h.brief.about}`] : []), ...changed(h, max), ...kept(h.brief, 3).map((l) => 'if it stands, ' + l)];
 }
 function changed(h, max) {
-  if (h.brief?.seen.some((s) => s.id === h.id) && !h.brief.seen.some((s) => s.id === h.id && 'sawBefore' in s)) return ['its own reads are the same as before; only something earlier in the conversation is different'];
   if (!h.brief) return h.because ? contrast(h.because.before, h.because.after, max) : [h.reason];
   return h.brief.seen.flatMap((s) => (s.outcome ? [`${clip(sentence({ name: s.did.sql || s.did.steps ? '@do' : '@effect', input: s.did }))}: ${s.outcome[0].toLowerCase()}${s.outcome.slice(1)}`] : s.back ? [`${clip(spoken(s.did))}: this had been taken out, and is back`] : 'sawBefore' in s ? contrast(s.sawBefore, s.saw, max) : []));
 }
@@ -155,14 +172,16 @@ export function question(h, command) {
   const b = h.brief;
   if (!b) return `Action ${h.id} was repeated as it was, but what it relied on has changed.\n${h.reason ?? ''}\n${contrast(h.because?.before, h.because?.after, 12).join('\n')}`;
   const mine = (s) => s.id === b.decision.action && s.part != null, own = b.seen.findIndex(mine);
-  const steps = b.seen.map((s, i) => `${own > 0 && i === 0 ? 'Earlier in the same conversation:\n' : ''}${i === own ? 'Right before this decision, in the same transaction:\n' : ''}${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${json(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer: ${json(s.saw ?? null)}${s.back ? '\n   this step had been taken out of history when you last decided, and is back' : ''}${'sawBefore' in s ? `\n   what is different from what you saw then:${contrast(s.sawBefore, s.saw, 12).map((l) => '\n     ' + l).join('')}` : ''}`}`);
+  // At the command line a long answer is in the way: what differs is shown in full, the rest by its beginning.
+  const told = (v) => { const t = json(v ?? null); return command && t.length > 300 ? `${t.slice(0, 300)}… (--json shows all of it)` : t; };
+  const steps = b.seen.map((s, i) => `${own > 0 && i === 0 ? 'Earlier in the same conversation:\n' : ''}${i === own ? 'Right before this decision, in the same transaction:\n' : ''}${i + 1}. ${clip(s.did.sql || s.did.steps ? spoken(s.did) : `${s.did.kind} ${json(s.did.payload)}`, 400)}\n   ${s.outcome ?? `answer: ${told(s.saw)}${s.back ? '\n   this step had been taken out of history when you last decided, and is back' : ''}${'sawBefore' in s ? `\n   what is different from what you saw then:${contrast(s.sawBefore, s.saw, 12).map((l) => '\n     ' + l).join('')}` : ''}`}`);
   const d = b.decision, sql = d.step !== 'effect', effect = kept(b);
   // In a transaction every statement goes by its number, and what it only looked at is already in the list above.
-  const did = d.input?.steps ? d.input.steps.flatMap((s, i) => (s.sql && !/^\s*(select|set|show|table|values)\b/i.test(s.sql) ? [`\n  statement ${i + 1}: ${spoken(s).trim()}`] : [])).join('') : ' ' + spoken(d.input).trim();
-  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the answers as they should have been at that moment:', ...steps, '',
+  const did = d.input?.steps ? d.input.steps.flatMap((s, i) => (s.sql && !/^\s*(select|set|show|table|values)\b/i.test(s.sql) ? [`\n  statement ${i + 1} of ${d.input.steps.length}: ${spoken(s).trim()}`] : [])).join('') : ' ' + spoken(d.input).trim();
+  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected. This is what you looked at, with the answers as they should have been at that moment:', ...(command && steps.length > 3 ? ['In short, this is different now:', ...news(h).map((l) => '  ' + l), ''] : []), ...steps, '',
     `At this point you decided to${sql ? ' do this:' + did : ` send this ${d.input.kind}: ${json(d.input.payload)}`}`, '',
-    ...(sql && b.kept ? [effect.length ? `As it stands, it does this now, which is not what it did then:${effect.map((l) => '\n  ' + l).join('')}` : 'As it stands, it has the same effect as it had then.', ''] : []),
+    ...(sql && b.kept ? [effect.length ? `As it stands, it does this now, which is not what it did then:${effect.map((l) => '\n  ' + l).join('')}` : 'Done again as it is, it writes exactly what it wrote then. If any of that is wrong now, it stays wrong.', ''] : []),
     'Knowing what you know now, would you still do exactly that?',
-    ...(command ? [`Answer with one of these. With --preview, drop and a new input only show what would happen.`, `  ${command} keep`, `  ${command} drop`, `  ${command} '{…}' --reason "…"`] : ['Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…},"reason":"…"}.']),
-    !sql ? `In the braces, give only what changes. The original was: ${json(d.input)}` : `In the braces, give only what changes: a value by its column's name, like {"grams":40}, or by what it says now, like {"merlin":"kestrel"}, or ${d.input?.steps ? 'a whole statement by its number, like {"2.sql":"UPDATE …"}' : 'a whole new statement, {"sql":"UPDATE …"}'}.`].join('\n');
+    ...(command ? [`Answer with one of these. With --preview, drop and a new input only show what would happen.`, `  ${command} keep`, `  ${command} drop`, `  ${command} '{…}' --reason "…"     (- instead of the braces reads them from standard input)`] : ['Answer with one JSON object: {"verdict":"keep","reason":"…"}, {"verdict":"drop","reason":"…"} or {"verdict":"replace","input":{…},"reason":"…"}.']),
+    !sql ? `In the braces, give only what changes. The original was: ${json(d.input)}` : `In the braces, give only what changes: a value by its column's name, like {"grams":40}, or by what it says now, like {"merlin":"kestrel"} (a few words of a longer text are enough), or ${d.input?.steps ? 'a whole statement by its number, like {"2.sql":"UPDATE …"}' : 'a whole new statement, {"sql":"UPDATE …"}'}.`].join('\n');
 }

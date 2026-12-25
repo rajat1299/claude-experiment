@@ -3,6 +3,7 @@ import { bareName, columnsOf, corrected, fields } from './fields.js';
 import { Recorder, SETTING, memoOf, short, told } from './recorder.js';
 import { Reads, matters } from './reads.js';
 import { pause } from './pause.js';
+import { clip, spoken } from './words.js';
 
 /*
  * How a repair works
@@ -123,17 +124,24 @@ function telling(seen) {
 }
 
 /** A guess for sorting only: does this decision mention, or touch, anything that is different now? */
-function related(brief, changes, drift) {
+function related(brief, changes, drift, cols) {
   if (brief.kept?.error || brief.kept?.rows.length) return true;
   if (brief.seen.some((s) => s.id === brief.decision.action && 'sawBefore' in s) || changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
   // Of a long answer only the first rows are kept. What is different further on cannot be compared, so it counts.
   if (brief.seen.some((s) => 'sawBefore' in s && [s.saw, s.sawBefore].some((r) => Array.isArray(r) && r.at(-1)?.['…']))) return true;
   const { out, said } = telling(brief.seen), mine = new Map(), { step, input } = brief.decision;
+  delete brief.about;
   said(input, mine);
   const text = [...mine.keys()].join(' '), named = fields('@' + step, input).map((f) => ({ ...f, name: bareName(f.name) }));
+  // The rows it wrote know the names of values that the statement gives without one.
+  for (const [t, , before, after] of changes) for (const [i, name] of (cols(t) ?? []).entries()) for (const r of [before, after]) if (r?.[i] != null && (/id$/i.test(name) || !same(before?.[i], after?.[i]))) { named.push({ name, value: r[i] }); mine.set(String(r[i]).toLowerCase(), null); }
   // A 2 is in everything. A small number only counts under the same name: grams and grams, or id and animal_id.
   const small = (v) => /^-?\d{1,3}$/.test(v), alike = (a, b) => a === b || (a === 'id' && /id$/i.test(b)) || (b === 'id' && /id$/i.test(a));
-  return [...out].some(([v, cols]) => (small(v) ? named.some((f) => String(f.value) === v && [...cols].some((c) => alike(c, f.name.toLowerCase()))) : mine.has(v) || (v.length > 2 && !/^[\d.]+$/.test(v) && text.includes(v))));
+  const hits = [...out].filter(([v, cols]) => (small(v) ? named.some((f) => String(f.value) === v && [...cols].some((c) => alike(c, f.name.toLowerCase()))) : mine.has(v) || (v.length > 2 && !/^[\d.]+$/.test(v) && text.includes(v))));
+  // A long statement is shown by its beginning only, so say where in it the matter comes up.
+  const all = spoken(input).replace(/\s+/g, ' '), at = hits.map(([v]) => [small(v) ? all.search(new RegExp(`\\b${v}\\b`)) : all.toLowerCase().indexOf(v), v.length]).filter(([i]) => i >= 0).sort((a, b) => a[0] - b[0])[0];
+  if (at?.[0] > 100) brief.about = clip(all.slice(Math.max(0, at[0] - 20)), at[1] + 60);
+  return hits.length > 0;
 }
 
 async function resolve(db, change) {
@@ -387,7 +395,10 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     return !!me && same(load(me[0]), input);
   };
 
-  const sorted = (h, changes) => (h.brief ? { ...h, brief: { ...h.brief, related: related(h.brief, changes, drift) } } : h);
+  const sorted = (h, changes) => {
+    const brief = h.brief && { ...h.brief };
+    return brief ? { ...h, brief: { ...brief, related: related(brief, changes, drift, columnsOf(world)), about: brief.about } } : h;
+  };
 
   for (let i = 0; i < line.length; i++) {
     const a = line[i], job = a.inserted ? { type: 'insert', input: a.input } : jobs.get(a.id);
@@ -524,7 +535,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.saved ?? now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], k === 'pins' ? old.had ?? old.pins : old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held' || !!job?.held || (asked && !!old.held) || (a.name === '@outside' && !!old.held);
     if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: a.name === '@outside' && outcome !== 'held' ? null : outcome === 'held' ? sorted(stillOpen(old.held, { reason, brief, because, did: did(old) }), [...old.changes, ...now.changes]) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
-    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, fails: a.state === 'ok' && now.state === 'failed', broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
+    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, fails: a.state === 'ok' && now.state === 'failed', broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, about: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.about : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
       rows: { before: old.changes.length, after: now.changes.length }, effects: { before: wasEffects, after: now.effects } };
     entries.push(entry);
     onStep?.(entry);

@@ -10,6 +10,9 @@ const plain = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const list = (names) => names.map((n) => `"${n}"`).join(', ');
 const literal = (v) => (v == null ? 'NULL' : typeof v === 'number' || typeof v === 'bigint' ? String(v) : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : `'${String(typeof v === 'object' ? json(v) : v).replaceAll("'", "''")}'`);
 
+/** What PostgreSQL makes of E'one\\ntwo'. */
+const unescape = (t) => t.replace(/\\(?:([0-7]{1,3})|x([0-9a-f]{1,2})|u([0-9a-f]{4})|U([0-9a-f]{8})|([^]))|''/gi, (all, oct, hex, u, U, c) => (oct ? String.fromCharCode(parseInt(oct, 8)) : hex ?? u ?? U ? String.fromCodePoint(parseInt(hex ?? u ?? U, 16)) : c ? { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f' }[c] ?? c : "'"));
+
 /** The one value these words stand for, and how to put another in its place. Null if it is worked out from something else. */
 function slot(input, w) {
   const { params } = input;
@@ -29,7 +32,7 @@ function slot(input, w) {
   if (w.length === 2 && /^[:@$]$/.test(a.t)) return b.t === 'now' ? null : put(b.t in Object(params) ? b.t : a.t + b.t);
   const minus = a?.t === '-' && w.length === 2, x = minus ? b : a;
   if (w.length !== (minus ? 2 : 1)) return null;
-  const value = /^'/.test(x.t) ? x.t.slice(1, -1).replaceAll("''", "'") : /^\d/.test(x.t) ? (/^\d+$/.test(x.t) && !Number.isSafeInteger(Number(x.t)) ? BigInt((minus ? '-' : '') + x.t) : (minus ? -1 : 1) * Number(x.t)) : x.low === 'null' ? null : x.low === 'true' ? true : x.low === 'false' ? false : undefined;
+  const value = /^e'/i.test(x.t) ? unescape(x.t.slice(2, -1)) : /^'/.test(x.t) ? x.t.slice(1, -1).replaceAll("''", "'") : /^\d/.test(x.t) ? (/^\d+$/.test(x.t) && !Number.isSafeInteger(Number(x.t)) ? BigInt((minus ? '-' : '') + x.t) : (minus ? -1 : 1) * Number(x.t)) : x.low === 'null' ? null : x.low === 'true' ? true : x.low === 'false' ? false : undefined;
   // Written back to front, so that places further on in the text stay right.
   return value === undefined ? null : { value, at: a.at, set: (v) => (now) => { now.sql = now.sql.slice(0, a.at) + literal(v) + now.sql.slice(w.at(-1).end); } };
 }
@@ -45,7 +48,7 @@ function inStatement(input, cols) {
     if (!name || !w.length || (kind === 'set' && w[0].low === 'excluded')) return;
     const s = slot(input, w), list = found.get(name) ?? found.set(name, []).get(name);
     // Comparing two columns gives nobody a value.
-    if (!s && kind === 'where' && !w.some((x) => /^['\d?$]/.test(x.t))) return;
+    if (!s && kind === 'where' && !w.some((x) => /^(e?'|[\d?$])/i.test(x.t))) return;
     if (s?.no == null || !list.some((x) => x.no === s.no && x.kind === kind)) list.push({ kind, ...s });
   };
   // A plain ? is the one after the highest so far.
@@ -93,7 +96,7 @@ function inStatement(input, cols) {
   // Any other value in the text has no name but itself: 'soy' in a list of VALUES, say.
   const taken = new Set(out.map((x) => x.at)), bareOnes = new Map();
   for (const [i, x] of w.entries()) {
-    if (!/^['\d]/.test(x.t) || /^[$?.]$/.test(w[i - 1]?.t) || (w[i - 1]?.end === x.at && /^[a-z]$/i.test(w[i - 1].t))) continue;
+    if (!/^(e?'|\d)/i.test(x.t) || /^[$?.]$/.test(w[i - 1]?.t) || (w[i - 1]?.end === x.at && /^[a-z]$/i.test(w[i - 1].t))) continue;
     const f = slot(input, [x]);
     if (f && !taken.has(f.at) && !taken.has(f.at - 1)) (bareOnes.get(x.t) ?? bareOnes.set(x.t, []).get(x.t)).push(f);
   }
@@ -135,6 +138,15 @@ function byValue(has, k, { id }, step) {
   return all[0];
 }
 
+/** "Where it says bare wood": the one longer text with those words in it, for those who do not want to write it all again. */
+function byWords(has, k, v, { id }, step) {
+  if (!step || k.length < 3 || typeof v !== 'string') return undefined;
+  const all = has.filter((x) => typeof x.value === 'string' && x.value.includes(k));
+  if (all.length > 1) throw new Error(`"${k}" is in ${all.length} texts of action ${id}. Give more of the words around it, so that only one fits: ${all.slice(0, 6).map((x) => around(x.value, k)).join(', ')}${all.length > 6 ? ', …' : ''}.`);
+  return all[0];
+}
+const around = (text, k) => { const i = text.indexOf(k), from = Math.max(0, i - 30), to = i + k.length + 30; return json((from ? '…' : '') + text.slice(from, to) + (to < text.length ? '…' : '')); };
+
 /**
  * What an action would have been given, with some of it corrected. `say` is either in the shape of the original,
  * or just names and values. Anything that finds no place is refused: nobody should read "Done" when nothing changed.
@@ -162,16 +174,19 @@ export function corrected(action, say, cols) {
     if (name === '@effect') return { ...input, ...say, ...(plain(input.payload) && plain(say.payload) && { payload: { ...input.payload, ...say.payload } }) };
     return { ...input, ...(typeof say.sql === 'string' && say.sql !== input.sql ? { params: [] } : {}), ...say };
   }
-  const has = fields(name, input, cols), now = { ...input }, steps = [];
+  const has = fields(name, input, cols), now = { ...input }, to = new Map();
   for (const [k, v] of Object.entries(say)) {
     const f = has.find((x) => x.name === k || x.full === k) ?? has.find((x) => x.name.toLowerCase() === k.toLowerCase()) ?? byValue(has, k, action, step);
     if (!f && !step) { now[k] = v; continue; }
     const many = f ? [] : has.filter((x) => bareName(x.name) === k);
+    const text = f || many.length ? null : byWords(has, k, v, action, step);
+    if (text) { to.set(text, String(to.get(text) ?? text.value).replaceAll(k, () => v)); continue; }
     if (many.length) throw new Error(`"${k}" is in ${many.length} places of action ${id}. Say which one: ${many.map((x) => `"${x.name}" (now ${json(x.value)})`).join(', ')}.`);
     if (!f) throw new Error(`Action ${id} was not given "${k}". ${has.length ? `It was given ${list([...has.filter((x) => !x.nameless), ...has.filter((x) => x.nameless)].slice(0, 30).map((x) => x.name))}.` : 'None of its values has a name.'}${step && name !== '@effect' ? ` To change the statement itself, give ${name === '@tx' ? '{"3.sql": "…", "3.params": […]} for the third one, for example' : '{"sql": "…", "params": […]}'}.` : ''}`);
-    steps.push([f.at ?? -1, f.set(v)]);
+    to.set(f, v);
   }
-  for (const [, set] of steps.sort((a, b) => b[0] - a[0])) set(now);
+  // Back to front, so that places further on in a statement stay right.
+  for (const [f, v] of [...to].sort(([a], [b]) => (b.at ?? -1) - (a.at ?? -1))) f.set(v)(now);
   return now;
 }
 
