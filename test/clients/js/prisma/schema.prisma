@@ -1,0 +1,29 @@
+generator client { 
+  provider = "prisma-client"
+  output = "../pgen" 
+}
+datasource db {
+  provider = "postgresql"
+}
+model Boat { 
+  id Int @id @default(autoincrement())
+  name String @unique
+  len Decimal?
+  tags String[]
+  extra Json?
+  mood Mood @default(UP)
+  made DateTime @default(now())
+  at DateTime @updatedAt
+  trips Trip[] 
+}
+model Trip { 
+  id String @id @default(uuid())
+  no Int
+  crew Int
+  boat Boat @relation(fields:[boatId],references:[id],onDelete:Cascade)
+  boatId Int 
+}
+enum Mood { 
+  UP
+  DOWN 
+}

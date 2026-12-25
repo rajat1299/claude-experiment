@@ -1,0 +1,11 @@
+import postgres from 'postgres';
+const out=[],sql=postgres(process.argv[2],{max:4,connection:{application_name:'postgresjs'},onnotice(){}});
+await sql`create table t(id serial primary key,k text unique,v jsonb,a int[],n numeric,d timestamptz)`;
+out.push(await sql`insert into t ${sql([1,2,3].map(i=>({k:'k'+i,v:sql.json({i}),a:[i],n:i,d:new Date(i*1e9)})),'k','v','a','n','d')} returning *`);
+await sql.begin(async t=>{await t`update t set n=n+1 where id=${1}`;await t.savepoint(async s=>{await s`insert into t(k) values('k1')`}).catch(e=>out.push(e.code));await Promise.all([t`update t set n=0 where id=2`,t`select 1`,t`select count(*) from t`.then(r=>out.push(r))])});
+for await(const rows of sql`select id from t order by id`.cursor(2))out.push(rows.map(r=>r.id));
+await sql.begin(t=>[t`update t set n=5 where id=3`,t`select n from t where id=3`]).then(r=>out.push(r[1]));
+const w=await sql`copy t(k,n) from stdin`.writable();await new Promise((r,j)=>{w.on('finish',r).on('error',j);w.write('c1\t1\n');w.end('c2\t2\n')});
+let got;const l=await sql.listen('ch',p=>got=p);await sql.notify('ch','hi');await new Promise(r=>setTimeout(r,400));out.push(got??'NO NOTIFICATION');
+await Promise.all(Array.from({length:20},()=>sql`update t set n=n+1 where id=1`));
+out.push(await sql`select * from t order by id`);await sql.end();for(const o of out)console.log(JSON.stringify(o));

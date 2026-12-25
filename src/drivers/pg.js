@@ -29,8 +29,8 @@ export async function openPg(url) {
   let aside = null;
   const raw = {
     path: url, World: PgWorld, dialect: 'postgres', all, client, params, get lost() { return client.lost; },
-    /** Retcon's own statements are written once, with ? for values. */
-    own(sql, params) { let i = 0; return all(sql.replaceAll('?', () => '$' + ++i), params); },
+    /** Retcon's own statements are written once, with ? for values. Here its tables have a schema of their own, where migration tools do not look. */
+    own(sql, params) { let i = 0; return all(sql.replace(/(?<![\w.])_retcon_(meta|log|effects|revisions|changes|pins)\b/g, '_retcon.$&').replaceAll('?', () => '$' + ++i), params); },
     exec: async (sql) => { await client.query(sql).catch(lost); },
     /** Another connection that sees what everybody has committed so far. */
     async side() { return (await (aside ??= openPg(url))); },

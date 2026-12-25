@@ -13,7 +13,7 @@ process.on('warning', (w) => { if (!/SQLite is an experimental/.test(w.message))
 const HELP = `retcon: take one action out of history, keep everything that did not depend on it
 
 Start
-  retcon init app.db                     watch a database (adds tables and triggers named _retcon_*)
+  retcon init app.db                     watch a database (adds tables and triggers named _retcon_*, in PostgreSQL in a schema _retcon)
                                          app.db can also be postgres://… or env:DATABASE_URL
   retcon demo shop.db                    make a small shop with a mistake in it, to try things on
   retcon studio app.db                   see it in your browser

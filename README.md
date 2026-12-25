@@ -47,7 +47,7 @@ retcon amend shop.db 65 '{"product": "alta"}' --code examples/company.js
 retcon init app.db
 ```
 
-This adds tables and triggers whose names start with `_retcon_`, and leaves yours alone. Writes from programs that have never heard of Retcon are recorded too, as made by `outside` (on PostgreSQL under their `application_name`, if they have one). `retcon forget app.db --apply` removes every trace.
+This adds tables and triggers whose names start with `_retcon_`, and leaves yours alone. On PostgreSQL they are in a schema of their own, `_retcon`, so that migration tools do not take them for yours. Writes from programs that have never heard of Retcon are recorded too, as made by `outside` (on PostgreSQL under their `application_name`, if they have one). `retcon forget app.db --apply` removes every trace.
 
 **PostgreSQL** 16 or newer works the same way. Run `npm ci` first, then give an address instead of a file. `env:DATABASE_URL` keeps the password out of your shell history. Statements use `$1` where SQLite has `?`.
 
@@ -109,6 +109,8 @@ retcon serve postgres://localhost:5432          # listens on 127.0.0.1:5433
 ```
 
 Point the program at port 5433 instead of 5432, with the same user, password and database. Every transaction becomes one action, with everything it read. After a repair, a transaction whose reads would have been different comes up as a question, with the old and the new answers next to each other. Transactions that read nothing different are left as they are.
+
+We ran small but nosy programs with these libraries twice, straight to PostgreSQL and through Retcon, and each was told exactly the same both times: psycopg 2 and 3, asyncpg, SQLAlchemy and Django (with migrations and the admin pages) for Python, and node-postgres, postgres.js, Drizzle, Prisma, Kysely, Knex, Sequelize and TypeORM (with the commands that bring the schema up to date) for JavaScript. That includes prepared statements, pipelines, cursors, `COPY`, savepoints, `LISTEN` and pools. [Run them yourself](test/clients/run.sh). Commands that create a database of their own, like Django's `test` or `prisma migrate dev`, belong on the real port, because Retcon refuses a database that it was not told to watch.
 
 The name in the history is the program's `application_name`, for example `postgres://…@localhost:5433/db?application_name=Planner/monday`: that is Planner, in a conversation called monday. Without the second part, each connection is a conversation of its own. For ordinary programs, where one transaction has nothing to do with the next, add `--programs web,worker` to any command, also later: then each stands by itself, and you get far fewer questions. With a connection pool this is what you want.
 

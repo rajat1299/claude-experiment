@@ -13,39 +13,41 @@ const PLAIN = new Set(['text', 'character varying', 'character', 'smallint', 'in
 const NUMBERS = new Set(['smallint', 'integer', 'bigint', 'oid', 'real', 'double precision']);
 
 // Changes are numbered by the server's own log position: a sequence of ours would show up in other programs' lastval().
+// They have a schema of their own: migration tools compare the tables they find with the ones they know, and would offer to drop these.
 const LOG = `
-CREATE TABLE IF NOT EXISTS _retcon_meta(key text PRIMARY KEY, value text);
-CREATE TABLE IF NOT EXISTS _retcon_log(
+DO $$ BEGIN IF to_regnamespace('_retcon') IS NULL THEN CREATE SCHEMA _retcon; GRANT USAGE ON SCHEMA _retcon TO PUBLIC; END IF; END $$;
+CREATE TABLE IF NOT EXISTS _retcon._retcon_meta(key text PRIMARY KEY, value text);
+CREATE TABLE IF NOT EXISTS _retcon._retcon_log(
   id bigint NOT NULL, rev bigint NOT NULL DEFAULT 0, ended bigint,
   pos double precision NOT NULL, ts bigint NOT NULL, actor text, session text, name text NOT NULL, input text, code text,
   state text NOT NULL, error text, result text,
   tables text NOT NULL, ops text NOT NULL, changes text NOT NULL, pins text NOT NULL, effects text NOT NULL, note text, held text,
   PRIMARY KEY(id, rev));
-CREATE INDEX IF NOT EXISTS _retcon_log_now ON _retcon_log(pos) WHERE ended IS NULL;
-CREATE INDEX IF NOT EXISTS _retcon_log_session ON _retcon_log(session) WHERE session IS NOT NULL;
-CREATE TABLE IF NOT EXISTS _retcon_effects(
+CREATE INDEX IF NOT EXISTS _retcon_log_now ON _retcon._retcon_log(pos) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS _retcon_log_session ON _retcon._retcon_log(session) WHERE session IS NOT NULL;
+CREATE TABLE IF NOT EXISTS _retcon._retcon_effects(
   id text PRIMARY KEY, action bigint NOT NULL, kind text NOT NULL, want text, sent text, held int NOT NULL DEFAULT 0, note text, squared text, rowid bigint GENERATED ALWAYS AS IDENTITY);
-CREATE TABLE IF NOT EXISTS _retcon_revisions(
+CREATE TABLE IF NOT EXISTS _retcon._retcon_revisions(
   rev bigint PRIMARY KEY, ts bigint NOT NULL, by text, reason text, change text NOT NULL, stats text NOT NULL, entries text NOT NULL);
-CREATE TABLE IF NOT EXISTS _retcon_changes(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), tbl text NOT NULL, op text NOT NULL, o text, n text, tx xid8 NOT NULL DEFAULT pg_current_xact_id(), at timestamptz NOT NULL DEFAULT now(), who text DEFAULT nullif(current_setting('application_name'), 'retcon'));
-CREATE TABLE IF NOT EXISTS _retcon_pins(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), given boolean NOT NULL, tbl text NOT NULL, vals jsonb NOT NULL);`;
+CREATE TABLE IF NOT EXISTS _retcon._retcon_changes(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), tbl text NOT NULL, op text NOT NULL, o text, n text, tx xid8 NOT NULL DEFAULT pg_current_xact_id(), at timestamptz NOT NULL DEFAULT now(), who text DEFAULT nullif(current_setting('application_name'), 'retcon'));
+CREATE TABLE IF NOT EXISTS _retcon._retcon_pins(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), given boolean NOT NULL, tbl text NOT NULL, vals jsonb NOT NULL);`;
 
 /** The functions behind the triggers. Text forms are fixed here so that every program's changes are written the same way. */
-const functions = (home) => {
+const functions = () => {
   const plain = `SET datestyle TO 'ISO, YMD' SET intervalstyle TO 'postgres' SET bytea_output TO 'hex' SET extra_float_digits TO 1`;
   return `
-CREATE OR REPLACE FUNCTION ${home}._retcon_now() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('retcon.now', true), '')::timestamptz, pg_catalog.now()) $$;
-CREATE OR REPLACE FUNCTION ${home}._retcon_capture() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO ${home}, pg_catalog, pg_temp SET timezone TO 'UTC' ${plain} AS $$
+CREATE OR REPLACE FUNCTION _retcon._retcon_now() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('retcon.now', true), '')::timestamptz, pg_catalog.now()) $$;
+CREATE OR REPLACE FUNCTION _retcon._retcon_capture() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO _retcon, pg_catalog, pg_temp SET timezone TO 'UTC' ${plain} AS $$
 BEGIN
   IF TG_OP = 'TRUNCATE' THEN
-    EXECUTE format('INSERT INTO ${home}._retcon_changes(tbl,op,o) SELECT %L, ''DELETE'', (t.*)::text FROM ONLY %I.%I t', TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME);
+    EXECUTE format('INSERT INTO _retcon._retcon_changes(tbl,op,o) SELECT %L, ''DELETE'', (t.*)::text FROM ONLY %I.%I t', TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME);
   ELSE
-    INSERT INTO ${home}._retcon_changes(tbl,op,o,n) VALUES(TG_ARGV[0], TG_OP, CASE WHEN TG_OP <> 'INSERT' THEN OLD::text END, CASE WHEN TG_OP <> 'DELETE' THEN NEW::text END);
+    INSERT INTO _retcon._retcon_changes(tbl,op,o,n) VALUES(TG_ARGV[0], TG_OP, CASE WHEN TG_OP <> 'INSERT' THEN OLD::text END, CASE WHEN TG_OP <> 'DELETE' THEN NEW::text END);
   END IF;
   RETURN NULL;
 END $$;
 -- Values the database makes up by itself (serial ids, random uuids). Written down the first time, handed back in the same order on a replay.
-CREATE OR REPLACE FUNCTION ${home}._retcon_auto() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO ${home}, pg_catalog, pg_temp ${plain} AS $$
+CREATE OR REPLACE FUNCTION _retcon._retcon_auto() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO _retcon, pg_catalog, pg_temp ${plain} AS $$
 DECLARE mine jsonb := to_jsonb(NEW); made jsonb := '{}'; old jsonb; col text; auto boolean; named jsonb := nullif(current_setting('retcon.given', true), '')::jsonb;
 BEGIN
   FOR i IN 1 .. (TG_NARGS - 1) / 2 LOOP
@@ -56,15 +58,15 @@ BEGIN
     IF auto THEN made := made || jsonb_build_object(col, mine->>col); END IF;
   END LOOP;
   IF current_setting('retcon.mode', true) = 'replay' THEN
-    DELETE FROM _retcon_pins WHERE seq = (SELECT min(seq) FROM _retcon_pins WHERE given AND tbl = TG_ARGV[0]) RETURNING vals INTO old;
+    DELETE FROM _retcon._retcon_pins WHERE seq = (SELECT min(seq) FROM _retcon._retcon_pins WHERE given AND tbl = TG_ARGV[0]) RETURNING vals INTO old;
     FOR col IN SELECT jsonb_object_keys(made) LOOP IF old ? col THEN made := made || jsonb_build_object(col, old->>col); END IF; END LOOP;
     NEW := jsonb_populate_record(NEW, made);
   END IF;
-  INSERT INTO _retcon_pins(given,tbl,vals) VALUES(false, TG_ARGV[0], made);
+  INSERT INTO _retcon._retcon_pins(given,tbl,vals) VALUES(false, TG_ARGV[0], made);
   RETURN NEW;
 END $$;
 -- On a replay, "now" is the moment the action first ran, wherever it comes from: a default, a trigger, a statement.
-CREATE OR REPLACE FUNCTION ${home}._retcon_then() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION _retcon._retcon_then() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE mine jsonb := to_jsonb(NEW); was jsonb := CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(OLD) ELSE '{}' END; at timestamptz := current_setting('retcon.now')::timestamptz; said text := current_setting('retcon.said', true); fix jsonb := '{}'; v text;
 BEGIN
   FOR i IN 0 .. TG_NARGS / 2 - 1 LOOP
@@ -84,7 +86,7 @@ BEGIN
   IF fix <> '{}' THEN NEW := jsonb_populate_record(NEW, fix); END IF;
   RETURN NEW;
 END $$;
-REVOKE ALL ON FUNCTION ${home}._retcon_auto() FROM PUBLIC;`;
+REVOKE ALL ON FUNCTION _retcon._retcon_auto() FROM PUBLIC;`;
 };
 
 /** `(a,"b ""c""",,)`: how Postgres writes a whole row as text. Exact for every type, so it is what Retcon stores. */
@@ -241,12 +243,12 @@ export class PgWorld {
   }
 
   async installCapture() {
-    const { raw, home } = this;
+    const { raw } = this;
     const have = Map.groupBy((await raw.all("SELECT tgrelid::int, tgname, tgenabled, md5(tgargs) FROM pg_trigger WHERE tgname ~ '^[ ~]?_retcon_'")).rows, (x) => x[0]);
     // Our own come first and last, whatever the app's are called: triggers run in order of their names.
     const work = [];
     for (const t of this.tables.values()) {
-      const on = `ON ${t.full}`, make = (name, when, f, args) => ({ name, args, sql: `CREATE OR REPLACE TRIGGER ${q(name)} ${when} EXECUTE FUNCTION ${home}.${f}(${args.map(lit).join(',')})` });
+      const on = `ON ${t.full}`, make = (name, when, f, args) => ({ name, args, sql: `CREATE OR REPLACE TRIGGER ${q(name)} ${when} EXECUTE FUNCTION _retcon.${f}(${args.map(lit).join(',')})` });
       const want = [
         make(' _retcon_c', `AFTER INSERT OR UPDATE OR DELETE ${on} FOR EACH ROW`, '_retcon_capture', [t.name]),
         make('_retcon_t', `BEFORE TRUNCATE ${on} FOR EACH STATEMENT`, '_retcon_capture', [t.name]),
@@ -261,7 +263,7 @@ export class PgWorld {
       await raw.exec('BEGIN READ WRITE');
       try {
         try { await raw.exec('SET LOCAL session_replication_role = replica; SET LOCAL session_replication_role = origin'); } catch { throw new Error('This database user may not set session_replication_role, which a repair needs. As an administrator, run: GRANT SET ON PARAMETER session_replication_role TO ' + (await this.whoami()) + ';'); }
-        await raw.exec(functions(home));
+        await raw.exec(functions());
         // All tables at once and without waiting long, so that nobody who is in the middle of something gets stuck on us.
         if (work.length) await raw.exec(`SET LOCAL lock_timeout = '200ms'; LOCK TABLE ${work.map(([t]) => 'ONLY ' + t.full).join(', ')} IN ${work.some((w) => w[1].includes('DROP TRIGGER')) ? 'ACCESS' : 'SHARE ROW'} EXCLUSIVE MODE; ${work.map((w) => w[1]).join('\n')}`);
         await raw.exec('COMMIT');
@@ -279,17 +281,13 @@ export class PgWorld {
   /** Triggers survive a schema change here, and look() renews them. */
   async uninstall() {}
 
-  async forget() {
-    const mine = async (sql) => (await this.raw.all(sql)).rows.map((r) => r[0]);
-    const functions = await mine("SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace=current_schema()::regnamespace AND p.proname ~ '^_retcon_'"), tables = await mine("SELECT c.oid::regclass::text FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relname ~ '^_retcon_'");
-    // Dropping the functions takes the triggers that call them along.
-    await this.raw.exec(`BEGIN; ${functions.map((f) => `DROP FUNCTION ${f} CASCADE;`).join(' ')} ${tables.map((t) => `DROP TABLE ${t} CASCADE;`).join(' ')} COMMIT`);
-  }
+  /** This takes the functions along, and those the triggers that call them. */
+  async forget() { await this.raw.exec('DROP SCHEMA IF EXISTS _retcon CASCADE'); }
 
   // Transactions. The lock comes first because the snapshot is taken by the first statement after it.
   async begin(calm = []) {
     this.claimed = new Map();
-    await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE; SET LOCAL lock_timeout = '700ms'; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
+    await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE; LOCK TABLE _retcon._retcon_meta IN EXCLUSIVE MODE; SET LOCAL lock_timeout = '700ms'; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
   }
   /**
    * Normally nobody waits: if another program changes the same row at the same moment, Retcon starts over.
@@ -335,10 +333,10 @@ export class PgWorld {
         if (CLOCKS.test(t) && (call || /^(local|current)/i.test(t)) && last !== '.') throw new Error(`${t} gives a different answer on replay. Use now() for the time, or pass the value as a parameter.`);
         if (/^age$/i.test(t) && call && last !== '.' && lone(sql, m.index)) throw new Error('age() with one value gives a different answer each day. Use age(now(), …).');
         if (SESSION.test(t) && call) throw new Error(`Not allowed inside an action: ${t}.`);
-        if (/^now$/i.test(t) && last === ':' && !out.endsWith('::')) { out = out.slice(0, -1); put = `${this.home}._retcon_now()`; }
-        else if (call && /^(now|transaction_timestamp)$/i.test(t)) put = `${this.home}._retcon_now`;
-        else if (/^current_timestamp$/i.test(t)) put = `${this.home}._retcon_now()`;
-        else if (/^current_date$/i.test(t)) put = `(${this.home}._retcon_now())::date`;
+        if (/^now$/i.test(t) && last === ':' && !out.endsWith('::')) { out = out.slice(0, -1); put = `_retcon._retcon_now()`; }
+        else if (call && /^(now|transaction_timestamp)$/i.test(t)) put = `_retcon._retcon_now`;
+        else if (/^current_timestamp$/i.test(t)) put = `_retcon._retcon_now()`;
+        else if (/^current_date$/i.test(t)) put = `(_retcon._retcon_now())::date`;
       }
       out += put;
       if (/\S/.test(t) && !/^(--|\/\*)/.test(t)) last = t.at(-1) === ')' ? ')' : t;
@@ -427,7 +425,7 @@ export class PgWorld {
   /** Is this a clash with something that another program added to the same table since this transaction began? */
   async behind(e) {
     if (!/^23(505|P01)$/.test(e.code)) return false;
-    const mine = this.byName.get(e.schema + '\0' + e.table) ?? [], { rows } = await (await this.raw.side()).all('SELECT tbl, count(*)::int FROM _retcon_changes GROUP BY 1');
+    const mine = this.byName.get(e.schema + '\0' + e.table) ?? [], { rows } = await (await this.raw.side()).all('SELECT tbl, count(*)::int FROM _retcon._retcon_changes GROUP BY 1');
     return rows.some(([t, n]) => mine.includes(t) && n > (this.claimed.get(t) ?? 0));
   }
 
@@ -446,7 +444,7 @@ export class PgWorld {
     });
   }
 
-  async madeBy(rec) { for (const [t, v] of (await this.raw.all('WITH d AS (DELETE FROM _retcon_pins WHERE NOT given RETURNING *) SELECT tbl, vals FROM d ORDER BY seq')).rows) (rec.pins[t] ??= []).push(v); }
+  async madeBy(rec) { for (const [t, v] of (await this.raw.all('WITH d AS (DELETE FROM _retcon._retcon_pins WHERE NOT given RETURNING *) SELECT tbl, vals FROM d ORDER BY seq')).rows) (rec.pins[t] ??= []).push(v); }
 
   /** Called before an action is run, first time or again. */
   async prepare(rec, old) {
@@ -454,7 +452,7 @@ export class PgWorld {
     if (!raw.locks && !raw.past) { rec.pins.$now = (await raw.all("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")).rows[0][0]; return; }
     rec.pins.$now = old?.$now ?? new Date(rec.action.ts).toISOString();
     await raw.all("SELECT set_config('retcon.mode','replay',true), set_config('retcon.now',$1,true)", [rec.pins.$now]);
-    await raw.exec('DELETE FROM _retcon_pins');
+    await raw.exec('DELETE FROM _retcon._retcon_pins');
     // Settings its connection had made for itself, and none that an earlier one had.
     const set = rec.pins.$set = old?.$set;
     if (!set) delete rec.pins.$set;
@@ -465,7 +463,7 @@ export class PgWorld {
       const names = [...this.base.keys()], now = (await raw.all(`SELECT ${names.map((_, i) => `current_setting($${i + 1}, true)`).join()}`, names)).rows[0];
       for (const [i, n] of names.entries()) { const v = set?.[n] ?? this.base.get(n) ?? ''; if (v !== (now[i] ?? '')) await raw.all('SELECT set_config($1, $2, true)', [n, v]); }
     }
-    for (const [t, list] of Object.entries(old ?? {})) if (Array.isArray(list) && list.length) await raw.all('INSERT INTO _retcon_pins(given,tbl,vals) SELECT true, $1, v FROM jsonb_array_elements($2::jsonb) v', [t, JSON.stringify(list)]);
+    for (const [t, list] of Object.entries(old ?? {})) if (Array.isArray(list) && list.length) await raw.all('INSERT INTO _retcon._retcon_pins(given,tbl,vals) SELECT true, $1, v FROM jsonb_array_elements($2::jsonb) v', [t, JSON.stringify(list)]);
   }
 
   /** What a setting is before anything here touches it. */
@@ -483,19 +481,19 @@ export class PgWorld {
   }
 
   /** Values made up since a savepoint were made up, also when what they were for was taken back. */
-  async skip(tbl, n) { if (n > 0 && this.raw.locks) await this.raw.all('DELETE FROM _retcon_pins WHERE seq IN (SELECT seq FROM _retcon_pins WHERE given AND tbl=$1 ORDER BY seq LIMIT $2)', [tbl, n]); }
+  async skip(tbl, n) { if (n > 0 && this.raw.locks) await this.raw.all('DELETE FROM _retcon._retcon_pins WHERE seq IN (SELECT seq FROM _retcon._retcon_pins WHERE given AND tbl=$1 ORDER BY seq LIMIT $2)', [tbl, n]); }
 
   keyOf(t, img) { return t.key.length === 1 ? String(img[t.key[0]]) : dump(t.key.map((i) => img[i])); }
 
   async drain(outside, net = new Map(), inserted = null, moves = null) {
-    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n FROM d ORDER BY seq`);
+    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon._retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n FROM d ORDER BY seq`);
     if (outside) this.count(rows);
     return this.net(rows, net, inserted, moves);
   }
 
   /** What other programs did, one transaction at a time, in the order in which they finished: [{ at, net, moves }]. When there are many, neighbours are taken together. */
   async others() {
-    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8, who FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq`), out = [];
+    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon._retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8, who FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq`), out = [];
     this.count(rows);
     const by = [...Map.groupBy(rows, (r) => r[4]).values()], size = Math.ceil(by.length / 20);
     for (let i = 0; i < by.length; i += size) { const moves = [], some = by.slice(i, i + size).flat(); const who = new Set(some.map((r) => r[6])); out.push({ at: Math.round(some.at(-1)[5]), who: who.size === 1 ? some[0][6] : null, net: this.net(some, new Map(), null, moves), moves }); }
@@ -520,7 +518,7 @@ export class PgWorld {
     return net;
   }
 
-  async unclaimed() { return (await this.raw.all(`SELECT DISTINCT tbl FROM _retcon_changes ${this.only ?? ''}`)).rows.map((r) => r[0]); }
+  async unclaimed() { return (await this.raw.all(`SELECT DISTINCT tbl FROM _retcon._retcon_changes ${this.only ?? ''}`)).rows.map((r) => r[0]); }
 
   /** New ids come from the real sequences, so they are new to everyone. */
   async ids() { return { fresh: null, save: () => null, back() {} }; }

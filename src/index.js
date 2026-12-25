@@ -17,7 +17,7 @@ export const open = async (where = ':memory:', opts) => start(await raw(where), 
 export async function reopen(where, { code } = {}) {
   if (!isPg(where) && !existsSync(where)) throw new Error(`There is no file at ${where}.`);
   const db = await raw(where), shown = isPg(where) ? 'this database' : where;
-  const { rows } = await db.all(isPg(where) ? "SELECT 1 FROM pg_class WHERE oid=to_regclass('_retcon_meta')" : "SELECT 1 FROM sqlite_schema WHERE name='_retcon_meta'");
+  const { rows } = await db.all(isPg(where) ? "SELECT 1 FROM pg_class WHERE oid=to_regclass('_retcon._retcon_meta')" : "SELECT 1 FROM sqlite_schema WHERE name='_retcon_meta'");
   if (!rows.length) { await db.close(); throw new Error(`Retcon is not watching ${shown} yet. Run: retcon init ${isPg(where) ? '<address>' : where}`); }
   const handlers = code ? (await import(pathToFileURL(resolve(code)))).handlers : undefined;
   if (code && !handlers) throw new Error(`${code} does not export "handlers".`);

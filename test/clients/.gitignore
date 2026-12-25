@@ -1,0 +1,9 @@
+node_modules
+pgen
+dz-out
+dz.config.js
+venv
+out
+__pycache__
+django/shop/migrations/0*
+package-lock.json

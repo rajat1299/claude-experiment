@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.1", "@prisma/client": "7.10.1", "prisma": "7.10.1",
+    "drizzle-kit": "0.31.11", "drizzle-orm": "0.45.4", "knex": "3.3.0", "kysely": "0.29.10",
+    "pg": "8.23.1", "pg-query-stream": "4.17.1", "postgres": "4.3.0", "reflect-metadata": "0.2.2", "sequelize": "6.37.8", "typeorm": "1.1.4"
+  }
+}

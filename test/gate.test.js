@@ -315,3 +315,25 @@ test('gate: random transactions, repaired in random ways, end as if they had hap
   }
   assert.ok(forgotten);
 });
+
+test('gate: what is read through a cursor is a look like any other, and what drivers do on the side is no obstacle', { skip }, async () => {
+  const { rc, guest } = await start('CREATE TABLE boat(id int PRIMARY KEY, len int); CREATE TABLE total(id int PRIMARY KEY, n int)');
+  const desk = await guest('Desk'), c = await guest('Counter'), out = [];
+  await desk.query('INSERT INTO boat VALUES(1,5),(2,7)');
+  await c.query('BEGIN'); await c.query('SHOW transaction_isolation');
+  await c.query('DECLARE s CURSOR FOR SELECT len FROM boat ORDER BY id');
+  for (let r; (r = (await c.query('FETCH 1 FROM s')).rows).length;) out.push(r[0].len);
+  await c.query('CLOSE s'); await c.query('INSERT INTO total VALUES(1,$1)', [out.reduce((a, b) => a + b)]); await c.query('COMMIT');
+  // Outside a transaction, as Django does it.
+  await c.query('DECLARE h CURSOR WITH HOLD FOR SELECT max(len) AS m FROM boat');
+  await c.query('INSERT INTO total VALUES(2,$1)', [(await c.query('FETCH ALL FROM h')).rows[0].m]);
+  // This one cannot be done over.
+  await c.query('BEGIN'); await c.query('DECLARE u CURSOR FOR SELECT * FROM boat FOR UPDATE'); await c.query('FETCH 1 FROM u'); await c.query('UPDATE boat SET len=6 WHERE CURRENT OF u'); await c.query('COMMIT');
+  assert.deepEqual((await rc.history()).map((a) => [a.name, /^Not all/.test(a.note ?? '')]), [['@do', false], ['@tx', false], ['@look', false], ['@do', false], ['@outside', true]]);
+  await (await rc.plan({ amend: { 1: { sql: 'INSERT INTO boat VALUES(1,5),(2,70)' } } })).apply();
+  const [a, b] = await rc.held();
+  assert.deepEqual([a.id, b.id, a.brief.seen.at(-1).saw, b.brief.seen.at(-1).saw], [2, 4, [{ len: 5 }, { len: 70 }], [{ m: 70 }]]);
+  // Whoever compares the tables here with the ones it knows sees none of ours.
+  assert.deepEqual((await c.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY 1")).rows.map((r) => r.tablename), ['boat', 'total']);
+  assert.deepEqual((await c.query("SELECT proname FROM pg_proc WHERE pronamespace='public'::regnamespace")).rows, []);
+});

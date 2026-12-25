@@ -22,7 +22,7 @@ after(async () => { if (!made.length) return; const a = await openPg(URL_); for 
 
 /** The same nasty shop, plus everything Postgres schemas do behind your back: identity ids, random uuids, default timestamps, touch triggers, cascades, functions. */
 const schema = (auto) => `
-DROP SCHEMA public CASCADE; CREATE SCHEMA public;
+DROP SCHEMA IF EXISTS _retcon CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public;
 CREATE TABLE acct(id text PRIMARY KEY, bal numeric NOT NULL CHECK(bal > -500), tier int NOT NULL DEFAULT 0, touched timestamptz NOT NULL DEFAULT now());
 CREATE TABLE item(id text PRIMARY KEY, qty int NOT NULL, price numeric NOT NULL, tags text[] NOT NULL DEFAULT '{"a b","c\\"d"}', half numeric GENERATED ALWAYS AS (price/2) STORED);
 CREATE TABLE ord(id ${auto ? 'bigint GENERATED ALWAYS AS IDENTITY' : 'text'} PRIMARY KEY, acct text REFERENCES acct(id) ON DELETE CASCADE, item text, n int, total numeric, ref uuid NOT NULL DEFAULT gen_random_uuid(), at timestamp NOT NULL DEFAULT now(), day date DEFAULT current_date);

@@ -65,6 +65,8 @@ const CONTROL = /^(begin|start|commit|end|rollback|abort|savepoint|release)$/;
 const LOOKS = /^(application_name|client_\w+|datestyle|intervalstyle|bytea_output|extra_float_digits|\w+_timeout|jit\w*|options|user|database|replication|_pq_\..*)$/i;
 
 const access = (rest) => (/read only/.test(rest) ? true : /read write/.test(rest) ? false : null);
+/** These change no rows, and doing the transaction over goes just as well without them. */
+const QUIET = /^(fetch|move|close|deallocate|show|explain|listen|unlisten|notify|lock|analyze)$/;
 /** These cannot be part of a transaction, whatever else is in the same message. */
 const ALONE = /^\s*(vacuum|cluster|checkpoint|discard|call|do|alter\s+(system|database)|(create|drop)\s+(database|tablespace|subscription)|(create|drop|reindex)\b.*\bconcurrently|reindex\s+(\(.*?\)\s*)?(schema|database|system))\b/is;
 
@@ -397,7 +399,8 @@ class Guest {
       if (this.statements.delete(name)) return this.send(done('DEALLOCATE'));
       if (name === 'all') { this.statements.clear(); this.names.clear(); this.changed = true; this.raw.client.connection.parsedStatements = {}; }
     }
-    if (k.kind === 'other' && k.verb !== 'copy' && !this.tx && !this.block && (s.single || ALONE.test(s.sql))) {
+    // A cursor that outlives its transaction is a look like any other. The rest that is not in a transaction is not.
+    if (k.kind === 'other' && k.verb !== 'copy' && !(k.verb === 'declare' && /\bwith\s+hold\b/i.test(s.sql)) && !this.tx && !this.block && (s.single || ALONE.test(s.sql))) {
       // Settings, changes to the schema, maintenance. Much of it is not even allowed in a transaction, and none of it is an action.
       this.notice(s.sql);
       const r = await this.as(s.sql, () => this.relay(s));
@@ -564,6 +567,7 @@ class Guest {
     let info = null, why = null;
     const params = s.sort.kind === 'data' ? await this.given(s) : [], sql = s.text ?? s.sql;
     if (s.sort.kind === 'data') try { info = await world.inspect(sql); } catch (e) { if (e.again) throw e; why = e.message; }
+    if (/\bcurrent\s+of\b/i.test(sql)) { info = null; why = 'It changed the row that a cursor stands on.'; }
     if (info?.writes.length && this.mayNotWrite) throw oops('25006', `cannot execute ${words(sql)[0].t.toUpperCase()} in a read-only transaction`);
     const read = s.sort.kind === 'other' && underneath(s.sql), made = info ? null : configs(sql, params);
     // Whoever waits for a lock wants to see what the one before it did.
@@ -585,11 +589,12 @@ class Guest {
           if (info.opaque && world.sets.length) this.changed = true;
         } else {
           // What a cursor or a COPY is going to hand out is looked at here first, to have it on record.
-          if (read) await tx.rec.query(read, params).catch(() => { tx.rec.ops.pop(); });
+          let known = QUIET.test(s.sort.verb);
+          if (read) await tx.rec.query(read, params).then(() => { known = true; }, () => { tx.rec.ops.pop(); });
           await this.guard(() => this.as(made ?? s.sql, go));
           if (made || s.sort.verb === 'set' || s.sort.verb === 'reset') { tx.rec.ops.push({ k: 's', sql: made ?? sql }); this.notice(made ?? sql); }
           else if (!info) for (const n of settingsIn(sql)) tx.rec.ops.push({ k: 's', sql: `SELECT set_config('${n}', '${((await this.raw.all('SELECT current_setting($1, true)', [n])).rows[0][0] ?? '').replaceAll("'", "''")}', true)` });
-          if (!info && !made && !/^(re)?set$/.test(s.sort.verb)) await this.unseen(why ?? `It used ${s.sort.verb.toUpperCase()}, which Retcon cannot do over.`);
+          if (!info && !made && !/^(re)?set$/.test(s.sort.verb)) await this.unseen(why ?? `It used ${s.sort.verb.toUpperCase()}, which Retcon cannot do over.`, known);
         }
         return r;
       } catch (e) {
@@ -611,11 +616,13 @@ class Guest {
     }
   }
 
-  /** Something was done that Retcon could not follow. If it changed rows, then the whole transaction can only be kept as it was. */
-  async unseen(why) {
+  /** Something was done that Retcon could not follow. If it changed rows, then the whole transaction can only be kept as it was. With what is `known`, only that would be news. */
+  async unseen(why, known = false) {
     const { tx } = this, { world } = this.rc, before = [...tx.rec.net.values()].length, net = await world.drain();
     tx.rec.add(net);
     await world.madeBy(tx.rec);
+    // The cursor would be gone, and what was copied is with the client already.
+    if (known && !net.size) { tx.once = true; return; }
     tx.blind ??= why;
     if (net.size || tx.rec.net.size !== before) tx.outside ??= why;
   }
@@ -624,7 +631,7 @@ class Guest {
   async again(tries, e) {
     const { tx } = this, { ops } = tx.rec;
     // What could not be followed cannot be done over either, whether it changed rows or not.
-    if (tries > 20 || tx.outside || tx.blind) throw e.code === '40001' ? Object.assign(e, { refused: true }) : e;
+    if (tries > 20 || tx.outside || tx.blind || tx.once) throw e.code === '40001' ? Object.assign(e, { refused: true }) : e;
     await this.raw.exec('ROLLBACK');
     await pause(tries);
     this.rc.world.path = tx.path;
@@ -659,13 +666,13 @@ class Guest {
         const ops = rec.ops.filter((o) => o.k !== 's'), wrote = tx.outside || ops.some((o) => o.k === 'x');
         const keep = wrote || ((session || this.gate.looks) && ops.length > 0);
         if (keep || tx.strict) {
-          await raw.exec('SET LOCAL lock_timeout = 0; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE');
+          await raw.exec('SET LOCAL lock_timeout = 0; LOCK TABLE _retcon._retcon_meta IN EXCLUSIVE MODE');
           // This transaction still sees the world as it was when it began. Somebody has to look at it as it is now.
           const side = await raw.side(), [[id, pos, rev, floor]] = (await side.all(HEAD)).rows;
-          const theirs = id > tx.top.id ? (await side.all('SELECT changes FROM _retcon_log WHERE id > $1 AND ended IS NULL', [tx.top.id])).rows.flatMap((r) => load(r[0])) : [];
+          const theirs = id > tx.top.id ? (await side.all('SELECT changes FROM _retcon._retcon_log WHERE id > $1 AND ended IS NULL', [tx.top.id])).rows.flatMap((r) => load(r[0])) : [];
           if ((wrote || tx.strict) && (rev !== tx.top.rev || floor !== tx.top.floor || touched(rec.reads, theirs))) throw Object.assign(oops('40001', 'could not serialize access due to concurrent changes'), { again: true });
           rc.top = Math.floor(Math.max(id, pos));
-          const open = (await side.all('SELECT seq::text FROM _retcon_changes')).rows.map((r) => r[0]);
+          const open = (await side.all('SELECT seq::text FROM _retcon._retcon_changes')).rows.map((r) => r[0]);
           if (open.length) {
             const only = world.only;
             world.only = `WHERE seq = ANY('{${open.join()}}'::pg_lsn[])`;
@@ -698,7 +705,7 @@ class Guest {
   }
 }
 
-const HEAD = 'SELECT coalesce(max(id),0), coalesce(max(pos),0), (SELECT coalesce(max(rev),0) FROM _retcon_revisions), (SELECT value FROM _retcon_meta WHERE key = \'floor\') FROM _retcon_log';
+const HEAD = 'SELECT coalesce(max(id),0), coalesce(max(pos),0), (SELECT coalesce(max(rev),0) FROM _retcon._retcon_revisions), (SELECT value FROM _retcon._retcon_meta WHERE key = \'floor\') FROM _retcon._retcon_log';
 
 const touched = (reads, changes) => [...reads.tables].some(([t, m]) => { const mine = changes.filter((c) => c[0] === t); return mine.length > 0 && (!m || matters(mine.map((c) => ({ old: c[2], now: c[3] })), [...m.values()])); });
 

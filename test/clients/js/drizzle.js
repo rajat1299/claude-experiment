@@ -1,0 +1,12 @@
+import {drizzle} from 'drizzle-orm/node-postgres';import pg from 'pg';import {eq,sql,inArray,relations} from 'drizzle-orm';import {boat,trip,boatR,tripR} from './dz-schema.js';import {execFileSync} from 'node:child_process';import fs from 'node:fs';
+const url=process.argv[2],out=[];
+fs.writeFileSync('dz.config.js',`export default {dialect:'postgresql',schema:'./dz-schema.js',dbCredentials:{url:${JSON.stringify(url)}},out:'./dz-out',strict:false}`);
+const kit=(...a)=>execFileSync('node',['node_modules/drizzle-kit/bin.cjs',...a,'--config=dz.config.js'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).replace(/\[.*?\]|\x1b\[[\d;]*m|\r/g,'').split('\n').filter(l=>/change|applied|drop|warn|error/i.test(l));
+out.push(kit('push','--force'));out.push(kit('push','--force'));
+const db=drizzle(new pg.Pool({connectionString:url,application_name:'drizzle'}),{schema:{boat,trip,boatR,tripR}});
+out.push(await db.insert(boat).values([{name:'a',tags:['x']},{name:'b',extra:{q:1}}]).returning());
+await db.transaction(async t=>{const[b]=await t.select().from(boat).where(eq(boat.name,'a')).for('update');await t.insert(trip).values([1,2,3].map(i=>({boatId:b.id,crew:i})));await t.transaction(async s=>{await s.insert(boat).values({name:'a'})}).catch(e=>out.push((e.cause??e).code))});
+out.push(await db.insert(boat).values({name:'a',tags:['new']}).onConflictDoUpdate({target:boat.name,set:{tags:['upd']}}).returning());
+out.push((await db.query.boat.findMany({with:{trips:true},orderBy:boat.id})));
+await db.update(trip).set({crew:sql`${trip.crew}+10`}).where(inArray(trip.crew,[1,2]));out.push(await db.select().from(trip).orderBy(trip.id));
+await db.$client.end();for(const o of out)console.log(JSON.stringify(o));

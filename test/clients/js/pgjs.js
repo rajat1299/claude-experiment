@@ -1,0 +1,13 @@
+import pg from 'pg'; import QS from 'pg-query-stream';
+const out=[],P=new pg.Pool({connectionString:process.argv[2],application_name:'node-pg',max:5});
+await P.query('create table t(id serial primary key,k text unique,v jsonb,a int[],n numeric,d timestamptz,b bytea)');
+for(let i=0;i<4;i++)out.push((await P.query('insert into t(k,v,a,n,d,b) values($1,$2,$3,$4,$5,$6) returning id,k,v,a,n,d,b',['k'+i,{i},[i,null],'1.10',new Date(i*1e9),Buffer.from([i,255])])).rows);
+const c=await P.connect(); await c.query('begin'); await c.query({name:'up',text:'update t set n=n+$1 where id=$2',values:[1,1]}); await c.query({name:'up',text:'update t set n=n+$1 where id=$2',values:[2,2]});
+try{await c.query('insert into t(k) values($1)',['k1'])}catch(e){out.push([e.code,e.detail,e.constraint])} await c.query('rollback');
+await c.query('begin isolation level serializable'); await c.query('update t set n=9 where id=3'); await c.query('commit');
+const s=c.query(new QS('select id from t order by id',[],{batchSize:2})); let z=[];for await(const r of s)z.push(r.id);out.push(z);
+const m=await c.query('select 1 a; select 2 b; insert into t(k) values(\'multi\')');out.push(m.map(r=>[r.command,r.rowCount]));
+await c.query('listen ch');const got=new Promise(r=>c.once('notification',n=>r(n.payload)));await P.query("select pg_notify('ch','hello')");out.push(await Promise.race([got,new Promise(r=>setTimeout(r,1500,'NO NOTIFICATION'))]));
+c.release();
+await Promise.all(Array.from({length:20},()=>P.query('update t set n=coalesce(n,0)+1 where id=4')));out.push((await P.query('select * from t order by id')).rows);
+await P.end();for(const o of out)console.log(JSON.stringify(o));
