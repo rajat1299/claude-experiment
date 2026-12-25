@@ -85,3 +85,30 @@ test('an answer can add what nobody did then', async () => {
   await rc.decide(3, { verdict: 'drop' });
   assert.deepEqual([rc.raw.all('SELECT * FROM walk').rows, (await rc.amends()).map((x) => [x.type, x.want.to]), await rc.held()], [[['Cy', 'Juno'], ['Di', null]], [['send', 'Cy']], []]);
 });
+
+test('answered one by one, every question that is still open shows what is there now', async () => {
+  const rc = await open(':memory:', { schema });
+  await week(rc, { weight: 4.2, taste: true });
+  await (await rc.plan({ amend: { 1: { weight_kg: 42 } } })).apply();
+  let failed = 0;
+  for (let h; (h = (await rc.held())[0]);) {
+    for (const x of await rc.held()) {
+      if ((await rc.action(x.id)).state === 'failed') failed++;
+      for (const s of x.brief.seen) if (s.id !== x.id && s.did.sql && 'saw' in s) { const { result, error } = await rc.action(s.id); assert.deepEqual(s.saw, error ? { error } : result, `#${x.id} about #${s.id}`); }
+    }
+    await rc.decide(h.id, await byTheRules(h.brief, true));
+  }
+  assert.ok(failed, 'an answer that takes a pen makes a later one fail until it is answered as well');
+  const good = await open(':memory:', { schema });
+  await week(good, { weight: 42, taste: true });
+  assert.deepEqual([...await state(rc)].sort(), [...await state(good)].sort());
+});
+
+test('asking only about what looks related counts a pen that is free instead of another one', async () => {
+  const rc = await open(':memory:', { schema }), good = await open(':memory:', { schema });
+  await week(rc, { weight: 4.2, taste: true }); await week(good, { weight: 42, taste: true });
+  let asked = 0;
+  await (await rc.plan({ amend: { 1: { weight_kg: 42 } } }, { rethink: (b) => (b.related ? (asked++, byTheRules(b, true)) : { verdict: 'keep' }) })).apply();
+  assert.deepEqual([...await state(rc)].sort(), [...await state(good)].sort());
+  assert.equal(asked, 30);
+});

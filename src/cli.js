@@ -90,8 +90,8 @@ Agents
 
 Options
   --code file.js   a module exporting "handlers", so actions done by code can run again
-  --ask "command"  ask agents again right away: the question goes to stdin, the answer is JSON on stdout
-  --only-related   with --ask: do not ask about decisions that mention nothing that changed, and keep them
+  --ask "command"  ask agents again right away: the question goes to stdin (and as JSON in $RETCON_QUESTION), the answer is JSON on stdout
+  --only-related   with --ask: keep the decisions that mention nothing that changed, without asking. That is a guess
   --by, --reason   written down with the repair
   --json           for scripts`;
 
@@ -256,8 +256,8 @@ const commands = {
     const done = new Map();
     for (const x of h) done.set(x.id, await rc.action(x.id));
     const show = (x) => `#${x.id}  ${x.actor}: ${sentence(done.get(x.id))}`, far = h.filter((x) => x.brief?.related === false), near = h.filter((x) => !far.includes(x));
-    // Whoever said which conversation this is has said that it is one.
-    const free = far.filter((x) => x.session !== x.actor && !x.session?.startsWith(x.actor + '/'));
+    // Whoever said which conversation this is has said that it is one, and so has somebody who looks first and then acts.
+    const free = far.filter((x) => x.session !== x.actor && !x.session?.startsWith(x.actor + '/') && !x.brief.seen.some((s) => s.id !== x.id && /^\s*(select|with|table)\b/i.test(s.did.sql ?? '')));
     print(h, [...near.map((x) => [show(x), ...news(x).map((l) => '      ' + l)].join('\n')),
       far.length && `\nThese came after the change but do not mention what is different.${near.length ? ' Leave them until the ones above are answered: this list is worked out again after each answer.' : ''} Then read them once: a choice can rest on something without mentioning it, like a room that was only taken because another was full. To keep all that are left: retcon decide ${file} unrelated keep\n${far.map(show).join('\n')}`,
       free.length > 4 && `\nIs ${[...new Set(free.map((x) => x.actor))].join(' or ')} an ordinary program, where one transaction has nothing to do with the next? Say so with --programs ${[...new Set(free.map((x) => x.actor))].join(',')} and it is never asked about these again.`,

@@ -159,6 +159,9 @@ function telling(seen) {
   return { out, said };
 }
 
+/** Which rows an answer has, whatever else it says about them. People look at a name or a number first. */
+const whose = (rows) => rows.map((r) => dump(Object.values(r)[0])).sort();
+
 /** A guess for sorting only: does this decision mention, or touch, anything that is different now? */
 function related(brief, changes, drift, cols, mentions = false) {
   // What is about to be asked anyway is related in more ways than something that is only asked about if it `mentions` it.
@@ -172,7 +175,7 @@ function related(brief, changes, drift, cols, mentions = false) {
   const upTo = brief.seen.slice(brief.seen.findLastIndex((s) => s.id !== brief.decision.action && /^\s*(insert|update|delete|replace|merge)\b/i.test(s.did.sql ?? '')) + 1);
   if (!mentions && upTo.some((s) => 'sawBefore' in s && [s.saw, s.sawBefore].every((r) => Array.isArray(r) && r.length < 3))) return true;
   // Something to choose from that was not there, or that is gone: the choice need not mention it.
-  if (!mentions && upTo.some((s) => Array.isArray(s.sawBefore) && Array.isArray(s.saw) && s.saw.length !== s.sawBefore.length)) return true;
+  if (!mentions && upTo.some((s) => Array.isArray(s.sawBefore) && Array.isArray(s.saw) && !same(whose(s.saw), whose(s.sawBefore)))) return true;
   const { out, said } = telling(brief.seen), mine = new Map(), { step, input } = brief.decision;
   delete brief.about;
   said(input, mine);
@@ -549,8 +552,8 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
         // Whoever sent this transaction worked out the later statements from the answers to the earlier ones.
         if (peek || (a.name === '@tx' && old.ops.slice(d.at + 1).some((o) => o.k === 'x'))) return views();
       };
-      // Something that failed left nothing behind to reconsider.
-      if (step && (shaken || suspect) && !job && a.name !== '@look' && a.state === 'ok' && (suspect || !(await asFirst(a, input)))) {
+      // Something that failed left nothing behind to reconsider, unless it only fails because its question is still open.
+      if (step && (shaken || suspect) && !job && a.name !== '@look' && (a.state === 'ok' || old.held) && (suspect || !(await asFirst(a, input)))) {
         await consult(a.name === '@tx' ? await again(true) : []);
         if (!verdict) await again();
       } else if (job?.type === 'restore' && !('held' in job) && step && a.name !== '@look' && a.name !== '@effect') {

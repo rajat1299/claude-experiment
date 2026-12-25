@@ -43,8 +43,21 @@ Another draw, and Retcon was the more tiresome of the two for the people who wer
 
 Two things came out of it:
 
-- Retcon asked 71 times about 34 trains of thought, because it asked about each step by itself. Somebody who plans five walks also writes five messages, and was asked six times. Now a question can be answered together with what was done right after it, and the same week takes 34 questions. (That is our own run with the same people. We did not send new agents.)
-- One of the Retcon agents first used `--only-related`, to ask less, found two wrong messages, and started again. That option guesses, and here it guesses wrong: with it, eight rows and messages of this week are still not right. If it matters, leave it out.
+- Retcon asked 71 times about 34 trains of thought, because it asked about each step by itself. Somebody who plans five walks also writes five messages, and was asked six times. Now a question can be answered together with what was done right after it, and the same week takes 34 questions.
+- One of the Retcon agents first used `--only-related`, to ask less, found two wrong messages, and started again. That option guesses, and it guessed wrong: with it, eight rows and messages of this week were still not right.
+
+So we changed the first thing and sent four new agents, all with Retcon. For the first two we got the name of the dog wrong in the task ("Rufus" for Juno). One looked, found that Rufus had never weighed 4.2 kg, changed nothing and said so. The other saw that Juno must be meant, and went on. All three that did the repair got the week entirely right:
+
+| | Questions asked | Time |
+|---|---|---|
+| Worked out the right dog by itself | 34 | 199 seconds |
+| | 35 | 152 seconds |
+| Used `--only-related`, did not trust the result, and asked again by hand | 55 | 217 seconds |
+
+They are no faster than the ones before. Two of them passed every question on by hand, one at a time. What they found is fixed:
+
+- An open question could show what somebody had seen one correction ago. That happened when an answer took away the pen that a later decision had been given, so that it failed in the meantime.
+- `--only-related` left out decisions where one pen was gone and another was free instead, because there were as many as before. It now looks at which ones there are. With that, this week comes out entirely right with 30 questions. It is still a guess, and there are weeks where it is a wrong one.
 
 ## What if the shelter had no Retcon that week?
 
