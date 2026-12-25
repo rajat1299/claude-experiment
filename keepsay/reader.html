@@ -62,7 +62,7 @@ canvas{max-width:100%;display:block}[hidden]{display:none}
     const files = [...e.target.files]; e.target.value = '';
     src?.stop(); if (found?.part.all) await ask('clear');
     for (const f of files) {
-      $('say').textContent = 'Looking for strokes…';
+      $('say').textContent = 'Looking for a voice in it…';
       try {
         const b = await createImageBitmap(f), k = Math.min(1, 3600 / Math.max(b.width, b.height)), c = document.createElement('canvas'); c.width = b.width * k; c.height = b.height * k;
         const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(b, 0, 0, c.width, c.height);

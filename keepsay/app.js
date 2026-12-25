@@ -22,7 +22,7 @@ worker.onerror = () => { for (const j of jobs.values()) j.no(new Error('This bro
 const ask = (op, args, note) => new Promise((yes, no) => { const job = nextJob++; jobs.set(job, { yes, no, note }); worker.postMessage({ job, op, args }); });
 const progress = (el) => (n) => {
   const mb = (v) => Math.round(v / 1e6);
-  el.textContent = n.kind === 'fetch' ? `Fetching the voice model, only this once: ${mb(n.at)} of ${mb(n.total)} MB` : n.kind === 'encode' ? 'Listening to the recording…' : 'Turning strokes back into sound…';
+  el.textContent = n.kind === 'fetch' ? `${/quiet/.test(n.name) ? 'Fetching the noise remover' : `Fetching the voice model, part ${/codes/.test(n.name) ? 1 : 2} of 2`}: ${mb(n.at)} of ${mb(n.total)} MB. It’s only needed once.` : n.kind === 'encode' ? 'Listening to the recording…' : 'Turning strokes back into sound…';
 };
 
 // ---- sound ----
@@ -133,11 +133,11 @@ const sample = async (name) => {
 };
 const WHY = {
   'no-frame': 'No Keepsay picture found in that photo. Move closer so the strokes show, and hold still.',
-  'no-strokes': 'No voice found. If the picture is made of tiny leaning strokes, move closer or hold steadier. If it isn’t, it’s an ordinary picture.',
+  'no-strokes': 'No voice found. If you photographed a print, move closer or hold steadier. If someone sent you the picture, save the picture itself from the chat and choose that, because a screenshot is often too small. A picture without tiny leaning strokes is just an ordinary picture.',
   blurry: 'Found it, but it’s too blurry to read. Move closer, or tap the print to focus.',
   'too-damaged': 'Found it, but too much is missing or unclear to hear the voice. Try a sharper photo in even light.',
 };
-const spoke = (r) => `${r.seconds.toFixed(1)} seconds of voice. ${r.wrong < 0.0005 ? 'Every stroke was legible' : `${(r.wrong * 100).toFixed(r.wrong < 0.01 ? 1 : 0)}% of the strokes were lost or misread, and repaired`}.${r.whole === false ? ' Some of the finer detail is gone for good.' : ''}`;
+const spoke = (r) => `${r.seconds.toFixed(1)} seconds of voice. ${r.wrong < 0.0005 ? 'Nothing was lost' : `${(r.wrong * 100).toFixed(r.wrong < 0.01 ? 1 : 0)}% of the strokes were lost or misread, and repaired`}.${r.whole === false ? ' Some of the finer detail is gone for good.' : ''}`;
 
 // ---- hero ----
 let hero;
@@ -254,7 +254,26 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
   const id = () => SIZES[size.value].id, words = () => new TextEncoder().encode($('caption').value.trim()).length;
   let busy = false;
   const longest = () => maxSeconds(id(), 8, words());
-  const part = () => { const n = Math.min(voice.length, Math.floor(longest() * RATE)), a = Math.min(voice.length - n, Math.round($('from').value * RATE)); return voice.subarray(a, a + n); };
+  /** The stretch of the recording to keep, in seconds. A picture too small for it all cuts the end short. */
+  const cut = [0, 0], LEAST = 0.5;
+  const ends = () => [cut[0], Math.min(cut[1], cut[0] + longest())];
+  const part = () => { const [a, b] = ends(); return voice.subarray(Math.round(a * RATE), Math.round(b * RATE)); };
+  const setCut = (end, v) => {
+    const all = voice.length / RATE;
+    if (end) { cut[1] = Math.max(LEAST, Math.min(all, v)); cut[0] = Math.max(cut[1] - longest(), Math.min(cut[0], cut[1] - LEAST), 0); }
+    else { cut[0] = Math.max(0, Math.min(all - LEAST, v)); cut[1] = Math.max(cut[1], cut[0] + LEAST); }
+    if (playing?.button === $('try')) stop();
+    refresh();
+  };
+  /** The recording as bars, with what will be left out greyed. head: the moment being heard, in seconds. */
+  const wave = (head = -1) => {
+    const c = $('wave'), g = c.getContext('2d'), all = voice.length / RATE, [a, b] = ends(), col = getComputedStyle(c).color;
+    c.width = c.clientWidth * 2; c.height = 180; g.fillStyle = col;
+    for (let x = 0; x < c.width; x += 6) { let m = 0; const i0 = Math.floor(x / c.width * voice.length), i1 = Math.floor((x + 6) / c.width * voice.length); for (let i = i0; i < i1; i += 8) m = Math.max(m, Math.abs(voice[i])); const y = Math.max(2, m * 86), t = x / c.width * all; g.globalAlpha = t >= a - 0.01 && t <= b ? 1 : 0.2; g.fillRect(x, 90 - y, 4, 2 * y); }
+    g.globalAlpha = 1;
+    for (const t of [a, b]) { const x = Math.max(3, Math.min(c.width - 3, t / all * c.width)); g.fillRect(x - 3, 0, 6, 180); g.fillRect(x - 9, 0, 18, 18); g.fillRect(x - 9, 162, 18, 18); }
+    if (head >= 0) { g.fillStyle = '#ff3b1d'; g.fillRect(head / all * c.width - 2, 0, 5, 180); }
+  };
 
   const refresh = () => {
     if (pic) {
@@ -263,17 +282,26 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
       const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); shrink(g, pic, within(pic, w, h, frame), c.width, c.height);
     }
     if (voice) {
-      const secs = voice.length / RATE, max = longest(), over = secs > max + 0.05;
-      $('fromBox').hidden = !over; $('from').max = Math.max(0, secs - max).toFixed(1);
-      const c = $('wave'), g = c.getContext('2d'); c.hidden = false; c.width = c.clientWidth * 2; c.height = 180;
-      const a = over ? +$('from').value / secs : 0, b = over ? a + max / secs : 1, col = getComputedStyle(c).color;
-      for (let x = 0; x < c.width; x += 6) { let m = 0; const i0 = Math.floor(x / c.width * voice.length), i1 = Math.floor((x + 6) / c.width * voice.length); for (let i = i0; i < i1; i += 8) m = Math.max(m, Math.abs(voice[i])); const y = Math.max(2, m * 86), q = x / c.width; g.globalAlpha = q >= a && q <= b ? 1 : 0.2; g.fillStyle = col; g.fillRect(x, 90 - y, 4, 2 * y); }
+      const all = voice.length / RATE, [a, b] = ends(), full = maxSeconds(id(), 16, words());
+      $('cutBox').hidden = $('wave').hidden = false;
+      for (const [k, v] of [['from', a], ['to', b]]) { $(k).max = all; $(k).value = v; $(k + 'At').textContent = v.toFixed(1) + ' s'; $(k).ariaValueText = v.toFixed(1) + ' seconds'; }
+      wave();
+      say.textContent = `Keeping ${(b - a).toFixed(1)} of ${all.toFixed(1)} seconds. ${cut[1] - b > 0.05 ? `This print size holds ${longest().toFixed(0)}.` : 'Drag the two ends to leave out a beep, a gap or anything else.'}`;
       const n = part().length, p = plan(id(), Math.ceil(n / HOP), words());
-      $('fit').textContent = `${(n / RATE).toFixed(1)} seconds at this size keeps ${p.layers === 16 ? 'the words, the person and the fine detail' : 'the words and the person, with a rougher sound. A bigger print or a shorter recording keeps more'}.`;
+      $('fit').textContent = `${(n / RATE).toFixed(1)} seconds at this size keeps ${p.layers === 16 ? 'the words, the person and the fine detail' : `the words and the person, with a rougher sound. To keep the fine detail too, cut it to ${Math.floor(full)} seconds or pick a bigger print`}.`;
     }
     go.disabled = busy || !(pic && voice);
   };
-  for (const e of ['size', 'from', 'caption']) $(e).addEventListener('input', refresh);
+  for (const e of ['size', 'caption']) $(e).addEventListener('input', refresh);
+  for (const [k, end] of [['from', 0], ['to', 1]]) $(k).addEventListener('input', (e) => setCut(end, +e.target.value));
+  { // drag either end on the drawing itself
+    const c = $('wave'); let end = 0;
+    const at = (e) => (e.clientX - c.getBoundingClientRect().left) / c.clientWidth * voice.length / RATE;
+    c.addEventListener('pointerdown', (e) => { c.setPointerCapture(e.pointerId); const t = at(e), [a, b] = ends(); end = Math.abs(t - a) <= Math.abs(t - b) ? 0 : 1; setCut(end, t); });
+    c.addEventListener('pointermove', (e) => { if (c.hasPointerCapture(e.pointerId)) setCut(end, at(e)); });
+  }
+  // whatever is changed after a picture is made, the one below is the old one
+  for (const t of ['input', 'pointerup']) document.querySelector('.steps').addEventListener(t, () => { if (made && !busy) goSay.textContent = 'You’ve changed something. The picture below is still the earlier one until you make it again.'; });
 
   const takePic = async (file) => { if (!file) return; try { pic = await createImageBitmap(file); Object.assign(frame, { x: 0.5, y: 0.5, zoom: 1 }); $('zoom').value = 1; refresh(); } catch { $('picHint').hidden = false; $('picHint').textContent = 'This browser can’t open that picture. Try a JPEG or PNG.'; } };
   $('pic').addEventListener('change', (e) => takePic(e.target.files[0]));
@@ -309,11 +337,11 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
     return y.map((v) => v * gain);
   }
   let raw, turn = 0;
-  const takeSound = async (blob) => { const mine = ++turn; say.classList.remove('rec'); say.textContent = 'Opening it…'; try { if (blob) raw = await sound().decodeAudioData(await blob.arrayBuffer()); if ($('hush').checked) say.textContent = 'Taking the noise out…'; const v = await tidy(raw); if (turn !== mine) return; voice = v; $('hushBox').hidden = $('try').hidden = false; say.textContent = `${(voice.length / RATE).toFixed(1)} seconds, with the silence trimmed off the ends.`; $('from').value = 0; refresh(); } catch (e) { say.textContent = e.name === 'EncodingError' ? 'This browser can’t open that sound file. Try an MP3, M4A or WAV.' : e.message; } };
+  const takeSound = async (blob) => { const mine = ++turn; say.classList.remove('rec'); say.textContent = 'Opening it…'; try { if (blob) raw = await sound().decodeAudioData(await blob.arrayBuffer()); if ($('hush').checked) say.textContent = 'Taking the noise out…'; const v = await tidy(raw); if (turn !== mine) return; if (!voice || blob) { cut[0] = 0; cut[1] = v.length / RATE; } voice = v; cut[1] = Math.min(cut[1], v.length / RATE); cut[0] = Math.max(0, Math.min(cut[0], cut[1] - LEAST)); $('hushBox').hidden = $('try').hidden = false; refresh(); } catch (e) { say.textContent = e.name === 'EncodingError' ? 'This browser can’t open that sound file. Try an MP3, M4A or WAV.' : e.message; } };
   $('snd').addEventListener('change', (e) => e.target.files[0] && takeSound(e.target.files[0]));
 
   $('hush').addEventListener('change', () => raw && takeSound());
-  speaker($('try'), say, async () => part().slice());
+  speaker($('try'), say, async () => part().slice(), (f) => wave(f < 0 ? -1 : ends()[0] + Math.max(0, f) * HOP / RATE));
 
   let tape;
   $('rec').addEventListener('click', async () => {
@@ -343,7 +371,7 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
       goSay.textContent = 'Reading it back to make sure…';
       const r = await ask('read', greyOf(image));
       if (!r.ok || r.codes.slice(0, r.layers * r.frames).some((c, i) => c !== codes[i])) throw new Error('the picture did not read back correctly');
-      made = { job, r, pcm, inches };
+      made = { job, r, pcm, inches }; $('note').textContent = letter(r, text);
       $('made').hidden = false; show($('out'), image, gid);
       $('madeTitle').textContent = text || 'Listen before you print it';
       $('madeSay').textContent = `Read back correctly from the picture. ${spoke(r)}`;
@@ -364,6 +392,8 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
   const fine = () => ask('engrave', { ...made.job, px: made.job.id === 4 ? 9 : 10 });
   // where to hear it: the page's own address once it has a public one
   const where = !window.claude && location.protocol === 'https:' ? `at ${location.host}${location.pathname.replace(/(index\.html)?$/, '').replace(/\/$/, '')}` : 'with the Keepsay reader';
+  /** What to tell the person who gets it. */
+  const letter = (r, text) => `This picture has ${r.seconds.toFixed(0)} seconds of a voice in it${text ? ` (${text})` : ''}. To hear it, open ${window.claude ? 'the Keepsay page' : location.href.replace(/[?#].*/, '')}, press “I was given one”, then “Choose pictures”, and pick this picture. If you have it on paper, take a sharp photo of it and pick that. Then press “Hear it”. The first time, it downloads about 76 MB. Use the picture itself, not a screenshot of it.`;
   /** The picture with a strip below it that says what it is. shape: paper to fill, with margins a photo lab can trim. */
   const framed = async (px, verb, quality, shape) => {
     const { image } = await ask('engrave', { ...made.job, px }), c = document.createElement('canvas'), pic = document.createElement('canvas'), g = c.getContext('2d');
@@ -424,6 +454,7 @@ let found;
     say.textContent = !r.part || r.seen < 0.03 ? `${WHY[r.why] || WHY['no-frame']}${r.part ? ` That photo added nothing. The earlier ${r.part.photos === 1 ? 'one still counts' : 'ones still count'}.` : ''}`
       : !r.ok ? `${whole}That’s ${pct(r.part.share)} of the picture, not enough to hear it yet. Add a photo of another part.`
       : `${r.text ? `“${r.text}” ` : ''}${whole}${r.part.all ? spoke(r) : `${r.seconds.toFixed(1)} seconds of voice.`}${r.part.all ? '' : ` ${pct(r.part.share)} of the picture seen so far. Another photo would bring back more detail.`}`;
+    if (r.ok) btn.scrollIntoView({ block: 'nearest' });
   };
   /** The picture as far as it has been seen, put together from every photo so far. */
   const assemble = (p) => {
@@ -441,7 +472,7 @@ let found;
     if (!files.length) return;
     halt(); stop(); if (found?.part?.all) forget(); btn.hidden = true;
     for (const [i, f] of files.entries()) {
-      say.textContent = files.length > 1 ? `Looking for strokes in photo ${i + 1} of ${files.length}…` : 'Looking for strokes…';
+      say.textContent = files.length > 1 ? `Looking for a voice in photo ${i + 1} of ${files.length}…` : 'Looking for a voice in it…';
       try { const b = await createImageBitmap(f); report(await look(b, b.width, b.height)); } catch (err) { console.error(err); say.textContent = 'This browser can’t open that photo. Try a JPEG or PNG.'; }
     }
   };
@@ -493,7 +524,7 @@ let found;
 
   // a ready-made bad photo, so there is something to try without a printer
   const ex = $('again'); ex.hidden = false;
-  ex.addEventListener('click', async () => { halt(); stop(); forget(); say.textContent = 'Looking for strokes…'; try { const b = await createImageBitmap(await (await fetch('samples/photo.jpg')).blob()); report(await look(b, b.width, b.height)); } catch (e) { console.error(e); say.textContent = 'The example didn’t load. Try again.'; } });
+  ex.addEventListener('click', async () => { halt(); stop(); forget(); say.textContent = 'Looking for a voice in it…'; try { const b = await createImageBitmap(await (await fetch('samples/photo.jpg')).blob()); report(await look(b, b.width, b.height)); } catch (e) { console.error(e); say.textContent = 'The example didn’t load. Try again.'; } });
 }
 
 // ---- how it works ----
