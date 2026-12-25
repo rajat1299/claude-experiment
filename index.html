@@ -10,7 +10,7 @@
 </head>
 <body>
 <section class="night" id="night">
-  <header><b>Retcon</b><nav><a href="#agents">The ten agents</a><a href="#shop">Try it live</a><a href="#proof">Check it</a><a href="#how">How it works</a><a href="#yours">Use it</a></nav></header>
+  <header><b>Retcon</b><nav><a href="#agents">The ten agents</a><a href="#shop">Try it live</a><a href="#proof">Check it</a><a href="#kitchen">Real agents</a><a href="#how">How it works</a><a href="#yours">Use it</a></nav></header>
   <div class="open">
     <h1>One wrong word sent the rope team up the wrong mountain</h1>
     <p>Ten AI agents ran a night search for a missing hiker, in a simulation. They shared one database. The first note in it said her phone was last seen on Raven Ridge. It was in Mill Gully, and nobody noticed.</p>
@@ -81,6 +81,20 @@
   <div id="checked" aria-live="polite"></div>
 </div></section>
 
+<section class="kitchen" id="kitchen"><div class="in">
+  <h2>Farah is allergic to sesame. The slip was read as soy.</h2>
+  <p>This one was no simulation. Five Claude agents ran a made-up school kitchen for a morning, with an ordinary database command line, and did not know that Retcon was there. The first one typed in the slips from the parents. The others planned, shopped and wrote letters on top of that.</p>
+  <ol class="week">
+    <li><b>Monday</b>Bean chilli</li><li><b>Tuesday</b>Chicken and potatoes</li><li><b>Wednesday</b>Lentil soup</li>
+    <li class="bad"><b>Thursday</b>Hummus plate, which is full of sesame<em>Farah now gets bean chilli</em></li><li><b>Friday</b>Pasta with tomato</li>
+  </ol>
+  <div class="mail">
+    <figure><figcaption>The letter home, that morning</figcaption><p>Dear Samir, we have noted that Farah has a <mark>soy</mark> allergy, that it is very serious and that Farah carries a pen. We have checked the menu for the week of 11 January, and <mark>every dish from Monday to Friday is safe for Farah</mark>, as none of them contains soy.</p></figure>
+    <figure><figcaption>The letter after one word was corrected</figcaption><p>Dear Samir, we have noted that Farah has a <mark>sesame</mark> allergy, that it is very serious and that Farah carries a pen. In the week of 11 January, <mark>Farah will have bean chilli with rice on Thursday instead of hummus plate with carrots</mark>, which contains sesame.</p></figure>
+  </div>
+  <p>Of the 24 things on record from that moment on, 17 were not affected. Farah's other dish and the new shopping list followed by themselves. Six decisions came up for a second look, and agents who knew only what the questions told them answered those. The letters about the other three children were right, and stayed as they were. <a href="https://github.com/rajat1299/claude-experiment/blob/main/examples/kitchen/README.md">The whole morning, step by step</a></p>
+</div></section>
+
 <section class="white" id="others"><div class="in">
   <h2>Four more ways to change the past</h2>
   <p>Each one runs on the same week. You can also pick any stop on the map above.</p>
@@ -112,6 +126,7 @@ node retcon/src/cli.js init app.db</pre></div>
     <div><h3>Let your agents work through it</h3><p>Any agent that speaks MCP gets tools to look, change and send. It never needs to know Retcon is there.</p><pre>{ "command": "node",
   "args": ["retcon/src/cli.js", "mcp", "app.db",
            "--as", "Dispatcher"] }</pre></div>
+    <div><h3>Or change nothing at all</h3><p>With PostgreSQL, any program can come in through Retcon without knowing it. Point it at port 5433 instead of 5432, and every transaction is recorded with what it read.</p><pre>node retcon/src/cli.js serve postgres://localhost:5432</pre></div>
     <div><h3>Fix something from last Tuesday</h3><p>Without <code>--apply</code> it only tells you what would happen.</p><pre>node retcon/src/cli.js log app.db
 node retcon/src/cli.js undo app.db 65
 node retcon/src/cli.js undo app.db 65 --apply
