@@ -35,7 +35,7 @@ export async function studio(rc, { file, port = 0, quiet = false }) {
   /** A repair of one action says whose it was and what it was about. */
   const about = async (c) => { const ids = [...(c.remove ?? []), ...Object.keys(c.amend ?? {}), ...(c.restore ?? [])], a = ids.length === 1 && await rc.action(Number(ids[0])); return a ? `${what(c)}: ${sentence(a)} (${a.actor})` : what(c); };
   const api = {
-    overview: async ({ before }) => ({ file, size: await rc.size(), actions: (await rc.history({ limit: 1500, before: before ?? Infinity })).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: await rc.amends(), held: await Promise.all((await rc.held()).map(async (h) => { const a = await rc.action(h.id); return { ...h, actor: a.actor, note: sentence(a), fields: await rc.named(h.id) }; })), revisions: await Promise.all((await rc.revisions()).map(async ({ entries, ...r }) => ({ ...r, touched: entries.length, what: await about(r.change) }))), queue: await rc.outbox(), names: await names(rc) }),
+    overview: async ({ before }) => ({ file, size: await rc.size(), actions: (await rc.history({ limit: 1500, before: before ?? Infinity })).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: await rc.amends(), held: await Promise.all((await rc.held()).map(async (h) => { const a = await rc.action(h.id); return { ...h, actor: a.actor, note: sentence(a), fields: await rc.named(h.id) }; })), revisions: await Promise.all((await rc.revisions()).map(async ({ entries, ...r }) => ({ ...r, touched: entries.length, what: await about(r.change) }))), queue: await rc.outbox(), happened: await rc.happened(), tables: [...rc.world.tables.keys()], names: await names(rc) }),
     async action({ id }) {
       let a = await rc.action(id);
       if (!a) return null;
@@ -50,6 +50,7 @@ export async function studio(rc, { file, port = 0, quiet = false }) {
     async apply({ reason }) { if (!plan) throw new Error('Nothing is planned.'); const p = plan; plan = null; return p.apply({ by: process.env.USER ?? null, reason: reason || null }); },
     discard: async () => { await plan?.discard(); plan = null; return {}; },
     settle: async ({ id, note }) => { await rc.settle(id, note || null); return {}; },
+    happened: ({ name, not }) => rc.happened([name], { not }),
     async decide({ id, verdict, input }) { const done = await rc.decide(id, { verdict, input: verdict === 'replace' ? await rc.correct(id, input) : undefined, by: process.env.USER ?? null }); return { rev: done?.rev ?? null }; },
   };
   const server = createServer(async (req, res) => {

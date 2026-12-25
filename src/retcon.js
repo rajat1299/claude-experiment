@@ -2,7 +2,7 @@ import { dump, hash, load } from './codec.js';
 import { Reads } from './reads.js';
 import { columnsOf, corrected, fields, outsideFields } from './fields.js';
 import { Recorder, memoOf, short } from './recorder.js';
-import { differing, plan } from './repair.js';
+import { differing, plan, recall } from './repair.js';
 import { pause } from './pause.js';
 import { words } from './sql.js';
 
@@ -346,12 +346,14 @@ export class Retcon {
     const out = await this.waiting(), given = new Map();
     // An earlier decision may have been answered since, with something else.
     for (const id of new Set(out.flatMap((h) => h.brief?.seen.map((s) => s.id) ?? []))) given.set(id, load((await this.db('SELECT input FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0]?.[0] ?? 'null'));
+    const alone = await this.programs();
     for (const h of out) for (const s of h.brief?.seen ?? []) s.did = (s.part == null ? given.get(s.id) : given.get(s.id)?.steps?.[s.part]) ?? s.did;
     for (const h of out) if (h.brief?.decision.step === 'effect') h.brief.sent = (await this.effectRows(`action=${Number(h.id)} AND sent IS NOT NULL`)).length > 0;
-    return out;
+    for (const h of out) if (h.brief && !alone.includes(h.actor)) h.brief = await recall((...x) => this.db(...x), h.brief, h.pos);
+    return out.map(({ pos, ...h }) => h);
   }
   async waiting() {
-    return (await this.db('SELECT id, actor, held FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL ORDER BY pos')).map(([id, actor, held]) => ({ id, actor, ...load(held) }));
+    return (await this.db('SELECT id, actor, held, pos FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL ORDER BY pos')).map(([id, actor, held, pos]) => ({ id, actor, pos, ...load(held) }));
   }
 
   /** Names of ordinary programs, whose transactions have nothing to do with each other. */
@@ -413,7 +415,7 @@ export class Retcon {
   /** What is left to do, in numbers. */
   async status() {
     const n = async (sql) => (await this.db('SELECT count(*) FROM ' + sql))[0][0];
-    return { open: await n('_retcon_log WHERE ended IS NULL AND held IS NOT NULL'), correct: (await this.amends()).length, waiting: (await this.outbox()).length, onHold: (await this.onHold()).length, sent: await n('_retcon_effects WHERE sent IS NOT NULL') };
+    return { open: await n('_retcon_log WHERE ended IS NULL AND held IS NOT NULL'), ...(([rows, all]) => ({ correct: all - rows, done: rows }))(await this.amends().then((l) => [l.filter((x) => x.row).length, l.length])), waiting: (await this.outbox()).length, onHold: (await this.onHold()).length, sent: await n('_retcon_effects WHERE sent IS NOT NULL') };
   }
 
   /** Effects waiting for a first delivery. */
@@ -425,7 +427,38 @@ export class Retcon {
   /** Where the outside world got something other than what history now says it should have. */
   async amends() {
     return (await this.effectRows("(sent IS NOT NULL AND coalesce(want,'null') != coalesce(squared,sent)) OR (held = 1 AND sent IS NULL AND want IS NOT NULL)"))
-      .map((e) => ({ ...e, type: e.want == null ? 'retract' : e.sent == null ? 'send' : e.squared === null ? 'again' : 'correct' }));
+      .map((e) => ({ ...e, type: e.want == null ? 'retract' : e.sent == null ? 'send' : e.squared === null ? 'again' : 'correct' })).concat(await this.deeds());
+  }
+
+  /**
+   * Tables whose rows say what was done in the world: a dose given, a walk taken. History can say afterwards what should have been
+   * done, but it was done all the same. Give names to add them, or to take them off again with `not`.
+   */
+  async happened(names = [], { not = false } = {}) {
+    const list = new Set(JSON.parse(await this.meta('happened') ?? '[]'));
+    for (const n of names) { const t = this.world.find(n)?.name; if (!t) throw new Error(`There is no table "${n}" here that Retcon watches.`); if (not) list.delete(t); else list.add(t); }
+    if (names.length) await this.meta('happened', JSON.stringify([...list]));
+    return [...list];
+  }
+
+  /** What was really done, as it was written down at the time, where history now says something else. Same shape as a message. */
+  async deeds() {
+    const tables = new Set(await this.happened()), out = [];
+    if (!tables.size) return out;
+    // What one action made of a row: all of a new one, and of an older one only what it changed.
+    const did = (changes) => new Map(changes.filter(([t]) => tables.has(t)).map(([t, key, before, after]) => {
+      const now = this.world.named(t, after), was = this.world.named(t, before);
+      return [`${t}:${key}`, { t, key, row: !now ? { deleted: true } : !was ? now : Object.fromEntries(Object.entries(now).filter(([c, v]) => dump(v) !== dump(was[c]))) }];
+    }));
+    for (const [action, changes] of await this.db('SELECT id, changes FROM _retcon_log WHERE ended IS NULL AND rev > 0 ORDER BY pos')) {
+      const then = did(load((await this.db('SELECT changes FROM _retcon_log WHERE id=? AND rev=0', [action]))[0]?.[0] ?? '[]')), now = did(load(changes));
+      for (const k of new Set([...then.keys(), ...now.keys()])) {
+        const sent = then.get(k)?.row ?? null, want = now.get(k)?.row ?? null, id = `row:${action}:${k}`, { t, key } = then.get(k) ?? now.get(k);
+        if (dump(sent) === dump(want) || await this.meta('done:' + id) === dump(want)) continue;
+        out.push({ id, action, kind: t, row: key, want, sent, note: null, type: !want ? 'retract' : !sent ? 'send' : 'correct' });
+      }
+    }
+    return out;
   }
 
   async effectRows(where) {
@@ -446,7 +479,10 @@ export class Retcon {
   }
 
   /** Mark an effect as matching the outside world again: delivered, refunded, apologised for. */
-  async settle(id, note = null) { await this.db("UPDATE _retcon_effects SET squared=coalesce(want,'null'), sent=coalesce(sent,want), held=0, note=coalesce(?,note) WHERE id=?", [note, id]); }
+  async settle(id, note = null) {
+    if (id.startsWith('row:')) { const d = (await this.deeds()).find((x) => x.id === id); if (d) await this.meta('done:' + id, dump(d.want)); return; }
+    await this.db("UPDATE _retcon_effects SET squared=coalesce(want,'null'), sent=coalesce(sent,want), held=0, note=coalesce(?,note) WHERE id=?", [note, id]);
+  }
 
   /** Settled history can be long. This is how much of it there is. */
   async size() { return (await this.db('SELECT count(*) FROM _retcon_log WHERE ended IS NULL'))[0][0]; }

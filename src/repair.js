@@ -110,6 +110,22 @@ async function undoing(db, back, put, pins, codeNow) {
   return load(revs[0][1]).last ?? 0;
 }
 
+/**
+ * A question is kept with what is different in it. Whoever answers needs the rest of the conversation as well:
+ * which pen to take also depends on what the animal weighs. The last `most` unchanged steps are put back where they were.
+ */
+export async function recall(db, brief, pos, most = 20) {
+  if (!brief?.session) return brief;
+  const at = new Map(await db("SELECT id, pos FROM _retcon_log WHERE ended IS NULL AND session=? AND pos < ? AND name IN ('@look','@do','@tx') AND state != 'removed' ORDER BY pos", [brief.session, pos]));
+  const have = new Set(brief.seen.map((s) => s.id)), rest = [...at.keys()].filter((id) => !have.has(id)), seen = [...brief.seen];
+  for (const id of rest.slice(-most)) {
+    const [[name, input, result, error]] = await db('SELECT name, input, result, error FROM _retcon_log WHERE id=? AND ended IS NULL', [id]), did = load(input), saw = error ? { error } : load(result);
+    const i = seen.findIndex((s) => (at.get(s.id) ?? pos) > at.get(id));
+    seen.splice(i < 0 ? seen.length : i, 0, ...(name !== '@tx' ? [{ id, did, saw }] : error ? [] : did.steps.flatMap((s, part) => (s.sql && !SETTING.test(s.sql) ? [{ id, part, did: s, saw: saw?.[part] ?? null }] : []))));
+  }
+  return { ...brief, seen, ...(rest.length > most && { more: rest.length - most }) };
+}
+
 /** The values that tell a changed answer apart from an unchanged one, and the ones a removed step was about: each with the names it had. */
 function telling(seen) {
   const out = new Map(), add = (to, v, name) => { if (v != null && v !== '' && typeof v !== 'boolean') { const k = String(v).toLowerCase(); (to.get(k) ?? to.set(k, new Set()).get(k)).add(String(name).toLowerCase()); } };
@@ -467,7 +483,7 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
         if (step && a.name !== '@effect') brief.kept = instead(old, await (handlers[a.name] ? execute : repeat)(a, old, job, input, true));
         brief.related = related(brief, old.changes, drift, columnsOf(world));
         const key = 'rethink' + dump(brief);
-        const ask = { id: a.id, key, fn: () => rethink(brief) };
+        const whole = !memory.has(key) && a.talk ? await recall(db, brief, a.pos) : brief, ask = { id: a.id, key, fn: () => rethink(whole) };
         if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });
         if (!memory.has(key)) memory.set(key, await ask.fn());
         verdict = memory.get(key);
@@ -475,8 +491,9 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
         if (verdict.verdict === 'keep') keeps.push([a.id, dump({ input, knew: differing(brief) })]);
         count.rethought++;
         reason = verdict.reason ?? null;
+        if (verdict.verdict === 'hold') return; // whoever was asked wants a person to look at it
         if (verdict.verdict === 'replace') input = corrected({ id: a.id, name: a.name, input }, load(dump(verdict.input)), columnsOf(world));
-        else if (verdict.verdict !== 'keep' && verdict.verdict !== 'drop') throw new Error(`rethink must answer keep, drop or replace, not "${verdict.verdict}".`);
+        else if (verdict.verdict !== 'keep' && verdict.verdict !== 'drop') throw new Error(`rethink must answer keep, drop, replace or hold, not "${verdict.verdict}".`);
       };
       /** The statements of this one again. Same answers, same decision: then this is all there is to do. */
       const again = async (peek = false) => {

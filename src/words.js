@@ -135,13 +135,17 @@ function whole(o, before, after) {
   const lines = (v, w) => (v && typeof v === 'object' ? Object.entries(v).filter(([k]) => !w || json(v[k]) !== json(w[k])).map(([k, x]) => [k, typeof x === 'string' ? x : json(x)]) : [['', typeof v === 'string' ? v : json(v)]]);
   if (o.type !== 'correct' || typeof before !== 'object' || typeof after !== 'object') return lines(before ?? after).map(([k, v]) => `      ${k}: ${v}`);
   const now = Object.fromEntries(lines(after, before)), was = Object.fromEntries(lines(before, after)), same = lines(before).filter(([k]) => !(k in was) && !(k in now));
-  return [...same.map(([k, v]) => `      ${k}: ${v}`), ...Object.keys({ ...was, ...now }).flatMap((k) => [`      ${k} said:       ${was[k] ?? 'nothing'}`, `      ${' '.repeat(k.length)} should say: ${now[k] ?? 'nothing'}`])];
+  const [a, b] = o.row ? ['was:      ', 'should be:'] : ['said:      ', 'should say:'];
+  return [...same.map(([k, v]) => `      ${k}: ${v}`), ...Object.keys({ ...was, ...now }).flatMap((k) => [`      ${k} ${a} ${was[k] ?? 'nothing'}`, `      ${' '.repeat(k.length)} ${b} ${now[k] ?? 'nothing'}`])];
 }
+
+/** What is wrong with something that left the building, or was done there. */
+export const amiss = (o) => (o.row ? { retract: 'Was done, and should not have been', correct: 'Was done differently', send: 'Was not done' } : { retract: 'Should not have gone out', correct: 'Went out wrong', send: 'Never went out', again: 'Was taken back, but should stand after all' })[o.type];
 
 export const letters = (list, full = false) => list.map((o) => {
   const before = o.before ?? o.sent, after = o.after ?? o.want;
-  if (full) return [`  ${{ retract: 'Should not have gone out', correct: 'Went out wrong', send: 'Never went out', again: 'Was taken back, but should stand after all' }[o.type]}: ${o.kind}${o.action ? ` from #${o.action}` : ''}  [${o.id}]`, ...whole(o, before, after), ...(o.note ? [`      note: ${o.note}`] : [])].join('\n');
-  return `  ${{ retract: 'should not have gone out', correct: 'went out wrong', send: 'never went out', again: 'was taken back, but should stand after all' }[o.type]}: ${o.kind} ${values(before ?? after)}${o.type === 'correct' ? ` → ${values(after)}` : ''}  [${o.id}]`;
+  if (full) return [`  ${amiss(o)}: ${o.kind}${o.row ? ` ${o.row[0] === '[' ? JSON.parse(o.row).join(' ') : o.row}` : ''}${o.action ? ` from #${o.action}` : ''}  [${o.id}]`, ...whole(o, before, after), ...(o.note ? [`      note: ${o.note}`] : [])].join('\n');
+  return `  ${amiss(o).replace(/^./, (c) => c.toLowerCase())}: ${o.kind} ${values(before ?? after)}${o.type === 'correct' ? ` → ${values(after)}` : ''}  [${o.id}]`;
 });
 
 /** What a repair was asked to do. */
@@ -151,7 +155,7 @@ export const what = (c) => [c.remove && `took out ${c.remove.map((x) => '#' + x)
 /** What is left to do. Never says that all is well while something is open. */
 export function status(s) {
   const n = (k, one, many = one + 's') => `${k} ${k === 1 ? one : many}`;
-  const todo = [s.open && `${n(s.open, 'decision')} to make again`, s.correct && `${n(s.correct, 'message')} to put right`].filter(Boolean);
+  const todo = [s.open && `${n(s.open, 'decision')} to make again`, s.correct && `${n(s.correct, 'message')} to put right`, s.done && `${n(s.done, 'thing')} that ${s.done === 1 ? 'was' : 'were'} done differently`].filter(Boolean);
   return (todo.length ? `Still to do: ${todo.join(', ')}.` : 'Nothing left to put right.') + (s.waiting ? ` ${n(s.waiting, 'message is', 'messages are')} waiting to be sent.` : '') + (s.onHold ? ` ${n(s.onHold, 'message waits', 'messages wait')} for one of those decisions.` : '');
 }
 
@@ -186,7 +190,7 @@ export function question(h, command) {
   const d = b.decision, sql = d.step !== 'effect', effect = kept(b);
   // In a transaction every statement goes by its number, and what it only looked at is already in the list above.
   const did = d.input?.steps ? d.input.steps.flatMap((s, i) => (s.sql && !/^\s*(select|set|show|table|values)\b/i.test(s.sql) ? [`\n  statement ${i + 1} of ${d.input.steps.length}: ${spoken(s).trim()}`] : [])).join('') : ' ' + spoken(d.input).trim();
-  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected.' + (command && steps.length > 3 ? ` In short, this is different now:${news(h).map((l) => '\n  ' + l).join('')}\n\n` : ' ') + 'This is what you looked at, with the answers as they should have been at that moment:', ...steps, '',
+  return [`You are ${b.actor ?? 'an agent'}.${b.task ? ` Your task was: ${b.task}` : ''}`, 'Something you relied on turned out to be wrong, and history has been corrected.' + (command && steps.length > 3 ? ` In short, this is different now:${news(h).map((l) => '\n  ' + l).join('')}\n\n` : ' ') + 'This is what you looked at, with the answers as they should have been at that moment:', ...(b.more ? [`(${b.more} earlier steps without a difference are left out.)`] : []), ...steps, '',
     `At this point you decided to${sql ? ' do this:' + did : ` send this ${d.input.kind}: ${json(d.input.payload)}`}`, '',
     ...(sql && b.kept ? [effect.length ? `As it stands, it does this now, which is not what it did then:${effect.map((l) => '\n  ' + l).join('')}` : 'Done again as it is, it writes exactly what it wrote then. If any of that is wrong now, it stays wrong.', ''] : []),
     ...(b.sent ? ['It has already been sent. Your answer is what it should have been: whoever takes care of messages will then put it right, so do not write a second message about it.', ''] : []),

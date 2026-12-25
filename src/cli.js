@@ -50,6 +50,8 @@ Afterwards
   retcon letters app.db [--with "command"]   messages that went out and no longer match what should have been said;
                                          the command gets each as JSON, and those it succeeds for are settled
   retcon settle app.db <id> [--note …]   mark one as dealt with
+  retcon happened app.db dose walk       rows of these tables say what was done in the world (a dose given). Where a repair
+                                         makes them say something else, that is on the list of letters too (--not to unmark)
 
 Messages
   retcon outbox app.db                   what is waiting to be sent
@@ -77,7 +79,7 @@ Options
 
 const OPTIONS = { allowPositionals: true, options: {
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
-  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
+  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, not: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
 const { values: o, positionals: [cmd, given, ...rest] } = parsed;
@@ -120,7 +122,7 @@ async function change(rc, what) {
   if (o.apply) {
     if (broken.length) { await plan.discard(); throw new Error(`Nothing was changed, because the new version of action ${broken[0].id} fails: ${broken[0].error}`); }
     const text = report(plan, { rows: LIMIT, done: true }), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
-    print({ applied: done, rows, outside, status: s }, `${text}\n${rest}${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev} --apply\n${status(s)}${hints(s)}`);
+    print({ applied: done, rows, outside, status: s }, `${text}\n${rest}${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev} --apply\n${status(s)}${hints(s)}${await deeds(rc, rows)}`);
   } else {
     print({ summary, rows, outside, entries: plan.entries }, `${report(plan, { rows: LIMIT })}\n${rest}${lost}\nNothing has been changed. Add --apply to make it real.`);
     await plan.discard();
@@ -129,7 +131,9 @@ async function change(rc, what) {
 /** Corrected in one place, and still there in another. */
 const forgotten = (rc, name, was, now) => leftovers(name, was, now, columnsOf(rc.world)).map((f) => `\nNote: ${json(f.value)} is still there as "${f.name}". If that should change too, give both.`);
 const code = o.code ? ` --code ${o.code}` : '';
-const hints = (s) => (s.open ? `\n  retcon questions ${file}${code}` : '') + (s.correct ? `\n  retcon letters ${file}` : '') + ((s.open || s.correct) && file.includes(':…@') ? '\n(… stands for your password)' : '');
+const hints = (s) => (s.open ? `\n  retcon questions ${file}${code}` : '') + (s.correct || s.done ? `\n  retcon letters ${file}` : '') + ((s.open || s.correct) && file.includes(':…@') ? '\n(… stands for your password)' : '');
+/** Six agents out of six said it by themselves: the record now says 210 mg, but the dog was given 30. */
+const deeds = async (rc, rows) => (rows.length && !(await rc.happened()).length ? `\n\nIf some of these rows say what was done in the world (a dose given, a walk taken), they now say what should have been done.\nName those tables once, and the difference is on the list of things to put right: retcon happened ${file} ${rows[0].table}` : '');
 const byCode = (plan) => (plan.entries.some((e) => /^No code is registered/.test(e.reason ?? '')) ? '\nSome of these actions were done by code. Add --code with the file that exports it, and they run again instead of waiting for you.' : '');
 
 /** One step of an agent that works from a shell. */
@@ -197,10 +201,14 @@ const commands = {
   async letters(rc) {
     if (o.with) {
       let n = 0;
-      for (const { id: key, action, kind, type, sent, want } of await rc.amends()) { await shell(o.with, json({ id: key, action, kind, type, sent, want }), { RETCON_ID: key }); await rc.settle(key, o.note); n++; }
+      for (const { id: key, action, kind, row, type, sent, want } of await rc.amends()) { await shell(o.with, json({ id: key, action, kind, row, type, sent, want }), { RETCON_ID: key }); await rc.settle(key, o.note); n++; }
       return print({ settled: n }, `${n} dealt with.`);
     }
-    const l = await rc.amends(); const s = await rc.status(); print(l, `${l.length ? letters(l, true).join('\n') : `None of the ${s.sent} message(s) sent so far need correcting.`}${s.open ? `\n${s.open} decision(s) are still open and may add to this: retcon questions ${file}` : ''}${s.waiting ? `\n${s.waiting} message(s) have not been sent yet: retcon outbox ${file}` : ''}`);
+    const l = await rc.amends(); const s = await rc.status(); print(l, `${l.length ? letters(l, true).join('\n') : (await rc.happened()).length ? 'Nothing to put right.' : `None of the ${s.sent} message(s) sent so far need correcting.`}${s.open ? `\n${s.open} decision(s) are still open and may add to this: retcon questions ${file}` : ''}${s.waiting ? `\n${s.waiting} message(s) have not been sent yet: retcon outbox ${file}` : ''}`);
+  },
+  async happened(rc) {
+    const all = await rc.happened(rest, { not: !!o.not }), n = (await rc.deeds()).length;
+    print(all, all.length ? `Rows of ${all.join(', ')} say what was done in the world.${n ? ` ${n} of them ${n === 1 ? 'says' : 'say'} something else now than when it was done: retcon letters ${file}` : ''}` : `No table is marked as a record of things done in the world. To mark one: retcon happened ${file} dose`);
   },
   async settle(rc) { if (!rest[0]) throw new Error(`Which one? retcon letters ${file} shows an id at the end of each line.`); if (!(await rc.amends()).some((e) => e.id === rest[0])) throw new Error(`Nothing open has the id ${rest[0]}.`); await rc.settle(rest[0], o.note); print({ settled: rest[0] }, 'Marked as dealt with.'); },
   async questions(rc) {

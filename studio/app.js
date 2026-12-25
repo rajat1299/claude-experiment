@@ -2,7 +2,7 @@ import { $, called, dates, el, grid, letter, names, plural, rowName, say, when }
 import { timeline } from './timeline.js';
 import { inspector } from './inspect.js';
 import { editor } from './edit.js';
-import { change as differ, news, spoken } from '../src/words.js';
+import { amiss, change as differ, news, spoken } from '../src/words.js';
 
 const key = location.hash.slice(1);
 const call = async (name, body = {}) => {
@@ -89,7 +89,9 @@ async function afterwards() {
     near.length > 0 && el('div', { class: 'sub' }, el('h3', {}, `${near.length === 1 ? 'A decision that needs' : `${near.length} decisions that need`} another look`), near.length > 1 && el('p', {}, 'Start at the top. What comes later may rest on what you answer first.'), near.map((h, i) => open(h, i > 0))),
     far.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Probably fine as they are'), el('p', {}, `${plural(far.length, 'decision')} came after the change but mention nothing that is different now.${near.length ? ' Answer the ones above first: a different answer there can bring these back.' : ''}`),
       el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => guard(async () => { for (const h of far) await call('decide', { id: h.id, verdict: 'keep' }); await load(); }) }, 'Keep them all')), el('details', { style: 'margin-top:16px' }, el('summary', {}, 'Look at them one by one'), far.map((h) => open(h)))),
-    letters.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Still to put right outside'), letters.map((l) => el('div', { class: 'todo' }, el('p', {}, el('b', {}, `${{ retract: 'Should not have gone out', correct: 'Went out wrong', send: 'Never went out', again: 'Taken back, but was right after all' }[l.type]}: ${l.kind}`), to(l) && ` to ${to(l)}`), wrongs(l), el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => guard(async () => { await call('settle', { id: l.id }); await load(); }) }, 'Dealt with'))))),
+    letters.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Still to put right outside'), letters.map((l) => el('div', { class: 'todo' }, el('p', {}, el('b', {}, `${amiss(l)}: ${l.kind}${l.row ? ` ${rowName(l.kind, l.row)}` : ''}`), to(l) && ` to ${to(l)}`), wrongs(l), el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => guard(async () => { await call('settle', { id: l.id }); await load(); }) }, 'Dealt with'))))),
+    home.size > 0 && el('details', { class: 'sub' }, el('summary', {}, el('b', {}, 'Tables that say what was done in the world')), el('p', {}, 'A dose that was given, a walk that was taken: history can say afterwards what should have been done, but it was done all the same. Tick such tables, and where a repair makes them say something else, it is on the list of things to put right.'),
+      el('div', { class: 'ticklist' }, home.tables.map((t) => { const box = el('input', { type: 'checkbox', onchange: () => guard(async () => { await call('happened', { name: t, not: !box.checked }); await load(); }) }); box.checked = home.happened.includes(t); return el('label', {}, box, t); }))),
     home.queue.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Waiting to be sent'), el('details', { style: 'margin-top:12px' }, el('summary', {}, plural(home.queue.length, 'message')), home.queue.map((l) => el('div', { class: 'todo' }, el('p', {}, el('b', {}, l.kind), ' ', say(l.want)))))),
     revisions.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Repairs so far'), grid(['', 'when', 'by', 'what', 'why', 'rows changed', ''], revisions.toReversed().map((r) => [r.rev, when(r.ts), r.by ?? '', el('span', { class: 'wrap' }, r.what), el('span', { class: 'wrap' }, r.reason ?? ''), r.stats.rows, el('button', { type: 'button', onclick: () => guard(() => run({ back: r.rev })) }, r === revisions.at(-1) ? 'Undo' : 'Undo from here')]), 50)),
   ].filter(Boolean));
@@ -99,6 +101,6 @@ const to = (l) => { const p = l.want ?? l.sent; return typeof p?.to === 'string'
 function wrongs({ sent, want }) {
   const both = sent && want && typeof sent === 'object' && typeof want === 'object';
   if (!both) return letter(want ?? sent);
-  return [el('ul', { class: 'diff' }, [...new Set([...Object.keys(sent), ...Object.keys(want)])].filter((k) => JSON.stringify(sent[k]) !== JSON.stringify(want[k])).map((k) => el('li', {}, `${k}: ${differ(sent[k], want[k])}`))), el('details', {}, el('summary', {}, 'What it should have said, in full'), letter(want))];
+  return [el('ul', { class: 'diff' }, [...new Set([...Object.keys(sent), ...Object.keys(want)])].filter((k) => JSON.stringify(sent[k]) !== JSON.stringify(want[k])).map((k) => el('li', {}, `${k}: ${differ(sent[k], want[k])}`))), el('details', {}, el('summary', {}, 'What it should have been, in full'), letter(want))];
 }
 guard(load);
