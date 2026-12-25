@@ -15,9 +15,9 @@ test('a piece of furniture tips when the rocking equation says it should', () =>
     assert.ok(Math.abs(got / want - 1) < 0.12, `${w} x ${h} at ${f} Hz: ${got.toFixed(2)} g, equation ${want.toFixed(2)} g`);
   }
 });
-test('a loaded shelf against a wall falls about where the Kyoto shake table had it (0.77 g)', () => {
+test('a loaded shelf against a wall falls before the 0.77 g it took on the Kyoto shake table, but not at half of that', () => {
   const at = (g) => run(R, alone(T('a', 'bookcase', 3, 0.16, 0, { w: 0.9, d: 0.3, h: 1.8 })), wave(3000, (t) => g * G * Math.min(1, t / 4) * Math.sin(2 * Math.PI * 1.5 * t)), { vary: false, STEP: 1 / 120, chunk: 0.4 }).fell.includes('a');
-  assert.equal(at(0.4), false); assert.equal(at(0.95), true);
+  assert.equal(at(0.38), false); assert.equal(at(0.77), true);
 });
 const room = { w: 3.7, d: 3.5, h: 2.5, door: { wall: 2, at: 0.9 }, things: [T('t1', 'double', 1.8, 1.04, 0), T('t4', 'bookcase', 3.55, 1.05, 3), T('t7', 'bedside', 0.8, 0.2, 0)] };
 test('the same shake gives the same answer, still rooms stay still, and straps hold', () => {
@@ -43,4 +43,9 @@ test('a child is hurt by less, bigger furniture weighs more, and a TV on drawers
 test('the bed is never moved to where a loose wardrobe would fall on the pillows', () => {
   const r = { ...room, things: [T('b', 'double', 1.8, 1.04, 0), T('w', 'wardrobe', 3.4, 2.7, 3)] }, calm = { share: new Float32Array(37 * 35), nx: 37, nz: 35 }, pillows = (o) => o.map((c) => c.things.find((t) => t.id === 'b')).filter((b) => b.turn === 3 && b.z > 2);
   assert.equal(pillows(moves(r, r.things[0], calm)).length, 0);
+});
+test('over many real shakes, a tall cupboard falls about as often as the rocking equation says', () => {
+  const D = 0.3, H = 1.8, falls = (z, rate) => { const r = Math.hypot(D, H) / 2, a = Math.atan(D / H), p2 = 3 * G / (4 * r), e = 1 - 1.5 * Math.sin(a) ** 2, dt = 5e-4; let th = 0, w = 0; for (let t = 0; t < z.length / rate; t += dt) { const j = Math.floor(t * rate), u = -(z[j] + ((z[j + 1] ?? 0) - z[j]) * (t * rate - j)); if (!th && !w && Math.abs(u) <= G * Math.tan(a)) continue; const s = th > 0 || (!th && (w > 0 || (!w && u < 0))) ? 1 : -1, o = th; w += -p2 / G * (G * Math.sin(a * s - th) + u * Math.cos(a * s - th)) * dt; th += w * dt; if (o && o * th <= 0) { th = 0; w *= e; } if (Math.abs(th) > 0.8) return 1; } return 0; };
+  let here = 0, want = 0; for (let k = 0; k < 104; k += 2) { const q = shake(recs[k >> 3], { turn: (k % 8) * Math.PI / 4 }); q.x = new Float32Array(q.n); q.up = new Float32Array(q.n); want += falls(q.z, q.rate); here += run(R, alone(T('a', 'wardrobe', 3, 3, 0, { d: D, h: H, w: 1 })), q, { vary: false, STEP: 1 / 120, chunk: 0.4 }).fell.length; }
+  assert.ok(want > 20 && Math.abs(here / want - 1) < 0.13, `${here} fell, the equation says ${want}`);
 });

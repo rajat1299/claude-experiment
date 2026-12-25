@@ -22,6 +22,8 @@ const spin = (q, x, y, z) => { const tx = 2 * (q.y * z - q.z * y), ty = 2 * (q.z
 export function run(R, room, quake, { seed = 1, film = false, vary = true, tail = 1.5, STEP = 1 / 240, chunk = 0.25 } = {}) {
   const rnd = dice(seed), wob = (v, by) => (vary ? v * (1 + (rnd() * 2 - 1) * by) : v);
   const world = new R.World({ x: 0, y: -G, z: 0 }); world.timestep = STEP;
+  // By default the engine starts resisting 2 mm before things touch. That eats the energy of a rocking wardrobe, and it falls too rarely.
+  world.integrationParameters.normalizedPredictionDistance = 0.0002;
   const grip = vary ? 0.35 + rnd() * 0.3 : 0.5; // furniture feet on floorboards, up to carpet
   const wall = (x, y, z, w, h, d) => world.createCollider(R.ColliderDesc.cuboid(w / 2, h / 2, d / 2).setTranslation(x, y, z).setFriction(grip));
   const T = 0.5, tall = room.h || 2.5;

@@ -26,8 +26,10 @@ python3 -m http.server   # then open the page
 
 | Check | Result |
 | --- | --- |
-| Twelve block and shaking combinations against Housner's 1963 rocking equation | tips within about 4% of the predicted strength for slow shaking (0.75 to 1 Hz); at 2 Hz it needs 7 to 18% more |
-| A loaded 180 × 90 × 30 cm shelf against a wall, shaken at 1.5 Hz, [on a shake table in Kyoto](https://www.dpri.kyoto-u.ac.jp/nenpo/no50/ronbunB/a50b0p11.pdf) | fell at 0.77 g there, 0.6 to 0.7 g here |
+| One jolt, 0.75 to 2 Hz, four sizes of cupboard, against Housner's 1963 rocking equation | tips within 8% of the predicted strength |
+| 468 runs of the real recordings, free-standing cupboards of three sizes, against the same equation | 242 fell here, 265 in the equation |
+| Two loaded shelves against a wall at 1.5 Hz, [on a shake table in Kyoto](https://www.dpri.kyoto-u.ac.jp/nenpo/no50/ronbunB/a50b0p11.pdf) | fell at 0.77 g and 0.46 g there, about 0.5 g and 0.35 g here |
+| Upper floors against sensors in two Caltech buildings (CI.CBC and CI.MIK), four earthquakes, 24 comparisons | peak shaking 1.2 times the real one on average, single floors from 0.7 to 2.5 times. All weak shaking, up to 0.11 g at the ground |
 | Quick settings against ones twice as fine, 120 shakes each | same share of people hit, within a few in a hundred |
 
 ## What it can't tell you
@@ -52,4 +54,4 @@ python3 -m http.server   # then open the page
 
 ## Credits
 
-Darfield, Christchurch and Kaikōura recordings: GeoNet Aotearoa New Zealand, CC BY 3.0 NZ, accessed 25 December 2026 from https://registry.opendata.aws/geonet. Ridgecrest: Southern California Earthquake Data Center, Caltech. Shortened, resampled and tapered here. Rapier (Apache 2.0), three.js (MIT).
+Darfield, Christchurch and Kaikōura recordings: GeoNet Aotearoa New Zealand, CC BY 3.0 NZ, accessed 25 December 2026 from https://registry.opendata.aws/geonet. Ridgecrest and the Caltech buildings: Southern California Earthquake Data Center, Caltech. Shortened, resampled and tapered here. Rapier (Apache 2.0), three.js (MIT).
