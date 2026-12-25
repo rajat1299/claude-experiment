@@ -43,6 +43,7 @@ Everything here is simulated (`tools/camera.py`, `tools/output.py`). No real pri
 - 200 random photos, each with tilt, blur, noise, bad light and usually damage, never used while building the reader: 199 read, 198 of them in full. Median 2.9 seconds in Node on a 4-core machine with four running at once.
 - 186 single-problem photos: 183 read. The three misses each show less than half the picture.
 - Photos processed the way phones do it (noise removal, local contrast, heavy sharpening) or taken from far away: 54 of 54.
+- Prints from a simulated photo lab (300 dots per inch, contrast pushed, up to 5% trimmed off each edge), photographed: 45 of 45 across all five sizes.
 - The digital picture, shrunk to 1600 pixels and saved twice as a poor JPEG: 15 of 15 across every print size. The 4 × 6 also survives 1280 pixels. No real chat app has been tried.
 - No photo in any set gave a wrong voice. Each part of the recording carries a checksum and is dropped if it doesn't match.
 - Phone-quality recordings: a speaker-recognition model matched the rebuilt voice to the right person for 38 of 40. Word errors rose from 3.6% to 7.7%.

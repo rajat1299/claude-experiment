@@ -231,6 +231,8 @@ const SIZES = [
   { id: 0, name: '4 × 6 in, upright', w: 4 }, { id: 6, name: '6 × 4 in, sideways', w: 6 }, { id: 2, name: '5 × 7 in, upright', w: 5 },
   { id: 3, name: '5 × 5 in, square', w: 5 }, { id: 4, name: '8 × 10 in, upright', w: 7.6 },
 ];
+/** Paper each grid is meant for, in inches. */
+const PAPER = { 0: [4, 6], 2: [5, 7], 3: [5, 5], 4: [8, 10], 6: [6, 4] };
 let pic, voice, made;
 {
   const size = $('size'), say = $('sndSay'), go = $('go'), goSay = $('goSay');
@@ -319,13 +321,26 @@ let pic, voice, made;
 
   // ---- take it away ----
   const saver = window.claude ? window.claude.use('downloads') : Promise.resolve({ save: async ({ filename, data }) => { const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); } });
-  saver.then((s) => { if (!s) for (const b of ['savePdf', 'saveJpg', 'keep']) $(b).hidden = true; });
+  saver.then((s) => { if (!s) for (const b of ['saveLab', 'savePdf', 'saveJpg', 'keep']) $(b).hidden = true; });
   const save = (button, name, build) => $(button).addEventListener('click', async () => {
     const b = $(button), label = b.textContent; b.disabled = true; b.textContent = 'Preparing…';
     try { const data = await build(); await (await saver).save({ filename: name, data }); } catch (e) { console.error(e); $('madeSay').textContent = 'It wasn’t saved. Press the button again if you still want it.'; } finally { b.disabled = false; b.textContent = label; }
   });
   const fine = () => ask('engrave', { ...made.job, px: made.job.id === 4 ? 9 : 10 });
   save('saveJpg', 'keepsay.jpg', async () => { const { image } = await ask('engrave', { ...made.job, px: 6 }), c = document.createElement('canvas'); put(c, image); return new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.92)); });
+  // a finished photo print: paper margins a lab can trim, and a strip that says what this is
+  save('saveLab', 'keepsay-print.jpg', async () => {
+    const { image } = await ask('engrave', { ...made.job, px: made.job.id === 4 ? 6 : 8 }), [pw, ph] = PAPER[made.job.id], c = document.createElement('canvas'), pic = document.createElement('canvas'), g = c.getContext('2d');
+    put(pic, image);
+    const m = Math.round(image.width * 0.055), text = made.job.text, u = image.height / 100;
+    c.width = image.width + 2 * m; c.height = Math.round(c.width * ph / pw);
+    if (c.height < image.height + m + 9 * u) { c.height = Math.ceil(image.height + m + 9 * u); c.width = Math.round(c.height * pw / ph); }
+    const left = (c.width - image.width) >> 1, base = m + image.height;
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(pic, left, m); g.fillStyle = '#1a1a1a'; g.textBaseline = 'top';
+    if (text) { g.font = `600 ${2.6 * u}px "Instrument Sans", system-ui, sans-serif`; g.fillText(text, left + PAD * 4, base + 0.6 * u, image.width - PAD * 8); }
+    g.font = `${1.7 * u}px "Instrument Sans", system-ui, sans-serif`; g.fillText(`This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice. Photograph it with the Keepsay reader to hear it.`, left + PAD * 4, base + (text ? 4 : 1.6) * u, image.width - PAD * 8);
+    return new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.95));
+  });
   save('savePdf', 'keepsay.pdf', async () => {
     const { image } = await fine(), n = image.width * image.height, rgb = new Uint8Array(n * 3), cell = made.inches / GRIDS[made.job.id].w;
     for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = image.data[i * 4 + k];
@@ -429,7 +444,7 @@ let found;
 // ---- how it works ----
 $('pair').innerHTML = [[1, 0.16], [0, 0.16], [1, 0.46], [0, 0.46]].map(([b, t]) => `<svg viewBox="0 0 100 100" role="img" aria-label="${b ? 'Leaning right, 1' : 'Leaning left, 0'}, ${t < 0.3 ? 'thin' : 'thick'}"><clipPath id="c${b}${t * 100}"><path d="M0 0h100v100H0z"/></clipPath><path clip-path="url(#c${b}${t * 100})" stroke="#0c0c0c" stroke-width="${t * 141}" d="${b ? 'M-50 150 150 -50' : 'M-50 -50 150 150'}"/></svg>`).join('');
 $('fits').innerHTML = '<tr><th>Print</th><th>All the detail</th><th>Longest</th></tr>' + SIZES.filter((s) => s.id !== 6).map((s) => `<tr><td>${s.name.split(',')[0]}</td><td class="n">${maxSeconds(s.id, 16, 40).toFixed(0)} s</td><td class="n">${maxSeconds(s.id, 8, 40).toFixed(0)} s</td></tr>`).join('');
-$('hurt').innerHTML = [['Everything wrong at once, picked at random', '199 of 200'], ['Tilted 40°, upside down, or curled paper', '20 of 20'], ['Blurred, shaken, dark, or with glare', '20 of 20'], ['Up to a third torn off or out of the shot', '28 of 28'], ['A quarter covered in coffee or pen', '8 of 8'], ['Faded by up to two thirds', '8 of 8'], ['Printed on a laser or inkjet printer', '24 of 24'], ['Photographed off a laptop screen', '12 of 12'], ['Shrunk to 1600 pixels and squashed twice', '15 of 15'], ['One close-up of less than half the picture', '7 of 10']].map(([a, b]) => `<tr><td>${a}</td><td class="n">${b}</td></tr>`).join('');
+$('hurt').innerHTML = [['Everything wrong at once, picked at random', '199 of 200'], ['Tilted 40°, upside down, or curled paper', '20 of 20'], ['Blurred, shaken, dark, or with glare', '20 of 20'], ['Up to a third torn off or out of the shot', '28 of 28'], ['A quarter covered in coffee or pen', '8 of 8'], ['Faded by up to two thirds', '8 of 8'], ['Printed on a laser or inkjet printer', '24 of 24'], ['Printed by a photo lab, edges trimmed off', '45 of 45'], ['Photographed off a laptop screen', '12 of 12'], ['Shrunk to 1600 pixels and squashed twice', '15 of 15'], ['One close-up of less than half the picture', '7 of 10']].map(([a, b]) => `<tr><td>${a}</td><td class="n">${b}</td></tr>`).join('');
 
 if (/^#(listen|ruin|make|read|how)$/.test(location.hash)) addEventListener('load', () => document.querySelector(location.hash)?.scrollIntoView());
 window.keepsay = { ask, get hero() { return hero; }, get ruin() { return ruin; }, get made() { return made; }, get found() { return found; } };
