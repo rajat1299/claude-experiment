@@ -136,14 +136,14 @@ The tests make random histories full of awkward things (triggers, cascades, uniq
 
 Measured with `npm run bench` on a 4-core cloud machine. Each action is a small sale: one read, three writes, one message.
 
-| | SQLite, 5,000 actions | PostgreSQL, 2,000 actions |
+| 5,000 actions | SQLite | PostgreSQL |
 |---|---|---|
 | One action, with nothing watching | 0.03 ms | 0.7 ms |
-| One action through Retcon | 0.8 ms | 4.8 ms |
-| Working out a repair of the 11th action | 0.4 s | 0.5 s |
-| The same by running everything again | 1.7 s | 7.3 s |
+| One action through Retcon | 0.9 ms | 5.7 ms |
+| Working out a repair of the 11th action | 0.5 s | 1.5 s |
+| The same by running everything again | 1.7 s | 26.5 s |
 
-That repair had to look at 6 of the 4,990 later actions on SQLite, and 1 of 1,990 on PostgreSQL. With real agents the time that matters is the thinking, and those are exactly the actions nobody has to think about again. The recording cost is real, though: this is made for agents, which take seconds to act, and not for a hot path.
+That repair had to look at 6 of the 4,990 later actions. With real agents the time that matters is the thinking, and those are exactly the actions nobody has to think about again. The recording cost is real, though: this is made for agents, which take seconds to act, and not for a hot path.
 
 ## What it cannot do
 
