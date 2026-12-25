@@ -187,7 +187,7 @@ export class Retcon {
   /** Run a registered handler as one atomic, recorded action. Resolves to its result. */
   act(name, input = null, opts = {}) { return this.exclusive(() => this.perform(name, input, opts)); }
 
-  async perform(name, input, { actor = 'app', session = null, ts = this.clock(), note = null } = {}) {
+  async perform(name, input, { actor = 'app', session = null, ts = this.clock(), note = null, pins } = {}) {
     const fn = this.handlers[name];
     if (!fn) throw new Error(`No handler named "${name}".`);
     const clean = load(dump(input));
@@ -202,7 +202,7 @@ export class Retcon {
         rec = new Recorder(world, { id, ts, actor });
         // If another program got in the way and this has to start over, nothing outside is asked twice.
         rec.memo = memoOf(asked);
-        await world.prepare(rec);
+        await world.prepare(rec, pins);
         let result = null, error = null;
         await world.step();
         try { result = load(dump((await fn(rec.ctx, clean)) ?? null)); await world.settle(rec); if (doomed) throw doomed; } catch (e) { error = e; }

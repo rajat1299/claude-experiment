@@ -16,7 +16,7 @@
   },
   "scripts": {
     "test": "node --no-warnings --test test/*.test.js",
-    "test:pg": "node --no-warnings --test --test-concurrency=1 test/pg.test.js test/found-pg.test.js test/found2-pg.test.js test/gate.test.js",
+    "test:pg": "node --no-warnings --test --test-concurrency=1 test/pg.test.js test/found-pg.test.js test/found2-pg.test.js test/gate.test.js test/rebuild.test.js",
     "bench": "node --no-warnings bench/bench.js"
   },
   "devDependencies": {

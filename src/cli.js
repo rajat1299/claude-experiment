@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { open, reopen } from './index.js';
 import { dump, json } from './codec.js';
 import { columnsOf, leftovers } from './fields.js';
-import { clip, letters, mark, news, question, report, rowDiff, sentence, stamp, status, story, tables, what } from './words.js';
+import { clip, letters, mark, news, question, rebuilt, report, rowDiff, sentence, stamp, status, story, tables, what } from './words.js';
 
 process.removeAllListeners('warning');
 process.on('warning', (w) => { if (!/SQLite is an experimental/.test(w.message)) console.error(w.message); });
@@ -17,6 +17,15 @@ Start
                                          app.db can also be postgres://… or env:DATABASE_URL
   retcon demo shop.db                    make a small shop with a mistake in it, to try things on
   retcon studio app.db                   see it in your browser
+  retcon rebuild new.db --from backup.db --log log.jsonl [--now app.db]
+                                         the mistake was made before you had Retcon. This makes new.db: a copy of the backup, with
+                                         everything in the log done again and written down. --now says where the log does not
+                                         explain what is in the database today. The log is what PostgreSQL writes with
+                                         log_statement = 'all' (text, csv or json), or JSON, one object on each line:
+                                         {"at": "2026-12-24T18:30", "actor": "Planner", "session": "p1", "sql": "…", "params": []}
+                                         and for a message that was sent {…, "kind": "email", "payload": {…}}
+                                         Several: --log a --log b. --database shop if a log is about more than one,
+                                         --since if it begins before the backup was made
   retcon shorten app.db --before 2026-12-01       delete the older part of history, which can then no longer be repaired
   retcon forget app.db --apply           stop watching, and delete everything Retcon wrote down
 
@@ -79,6 +88,7 @@ Options
   --json           for scripts`;
 
 const OPTIONS = { allowPositionals: true, options: {
+    from: { type: 'string' }, log: { type: 'string', multiple: true }, now: { type: 'string' }, database: { type: 'string' },
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
   by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, not: { type: 'boolean' }, also: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
@@ -288,12 +298,19 @@ try {
     process.exit(0);
   }
   if (cmd === 'version' || o.version) { console.log(JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version); process.exit(0); }
-  if (!/^(demo|serve)$/.test(cmd) && !Object.hasOwn(commands, cmd)) throw new Error(`"${cmd}" is not a command. Run retcon --help.`);
+  if (!/^(demo|serve|rebuild)$/.test(cmd) && !Object.hasOwn(commands, cmd)) throw new Error(`"${cmd}" is not a command. Run retcon --help.`);
   if (!where) throw new Error(given ? `${given.slice(4)} is not set.` : 'Which database? Give a file name or a postgres:// address.');
   if (cmd === 'serve') {
     if (!/^postgres(ql)?:/.test(where)) throw new Error('Only a PostgreSQL server can be served like this. For SQLite, use retcon mcp, look and do.');
     const { serve } = await import('./gate.js'), gate = await serve(where, { port: Number(o.port ?? 5433), programs: (o.programs ?? "").split(",").filter(Boolean), looks: !!o.looks });
     console.log(`Listening. Connect to 127.0.0.1:${gate.port} instead of ${new URL(where).host}, with the same user, password and database.\nThe name in ?application_name= is the name in the history. "Planner/monday" is Planner, in a conversation called monday.`);
+  } else if (cmd === 'rebuild') {
+    if (!o.from || !o.log) throw new Error(`Say what to make it from: retcon rebuild ${file} --from backup --log log [--now the database as it is today]`);
+    const { readLog, rebuild } = await import('./rebuild.js'), at = (s) => (s?.startsWith('env:') ? process.env[s.slice(4)] ?? '' : s);
+    const database = o.database ?? (o.now && /^postgres/.test(at(o.now)) ? decodeURIComponent(new URL(at(o.now)).pathname.slice(1)) : null);
+    const r = await rebuild(where, { from: at(o.from), now: at(o.now), log: o.log.flatMap((f) => readLog(readFileSync(f, 'utf8'), { database })).filter((x) => !o.since || x.at == null || x.at >= date(o.since)) });
+    print({ done: r.done, failed: r.failed, skipped: Object.fromEntries(r.skipped), differs: r.differs, unknown: r.unknown }, rebuilt(r, file, o.now));
+    await r.rc.close();
   } else if (cmd === 'demo') {
     const { existsSync } = await import('node:fs');
     if (existsSync(file)) throw new Error(`${file} already exists. Choose a new name.`);

@@ -20,7 +20,7 @@ In [the recorded rescue](examples/rescue), ten real agents took 86 actions betwe
 
 **It has been tried on agents that did not know about it.** Five Claude agents ran a school kitchen with plain `psql`, and one child's allergy had been read wrongly before they began. [What happened, and what Retcon made of it](examples/kitchen/README.md). Then six agents [moved a museum](examples/museum/README.md), four of them at the same time, and one word was wrong from the start. And when a [choir](examples/choir/README.md) had planned its tour around the wrong day, another agent found the mistake and put it right with the help text as its only manual.
 
-**You may not need it.** We gave fourteen agents the same repair at [an animal shelter](examples/shelter/README.md), half of them with Retcon and half with a backup and a complete audit log. It was a draw. Where decisions follow rules, a good agent writes a small program and runs the week again. Where people had to be asked, the agents without Retcon wrote a small Retcon of their own. What you get here is that program, tested, for any schema and for PostgreSQL too, and the complete record it needs: most audit logs do not say what anybody looked at.
+**You may not need it.** We gave fourteen agents the same repair at [an animal shelter](examples/shelter/README.md), half of them with Retcon and half with a backup and a complete audit log. It was a draw. Where decisions follow rules, a good agent writes a small program and runs the week again. Where people had to be asked, the agents without Retcon wrote a small Retcon of their own. What you get here is that program, tested, for any schema and for PostgreSQL too, and the complete record it needs: most audit logs do not say what anybody looked at. If you happen to have one that does, [Retcon can start from it](#if-the-mistake-was-made-before-you-had-retcon), after the fact.
 
 The [demo page](https://claude.ai/artifact/4vtpgCs3729H2HtMNzK9PR) runs all of this in your browser. On your own machine you need Node 22.16 or newer. SQLite is built in, so there is nothing else to install.
 
@@ -62,6 +62,21 @@ GRANT SET ON PARAMETER session_replication_role TO your_user;
 ```
 
 Other programs keep writing while a repair is worked out. If they change something that matters to it, it is worked out again before anything is made real.
+
+### If the mistake was made before you had Retcon
+
+Then you need a backup from before it, and a log of every statement since. Retcon makes a new database from the two, with a history:
+
+```sh
+retcon rebuild new.db --from backup.db --log log.jsonl --now app.db
+retcon log new.db                       # find the mistake, and go on as usual
+```
+
+It copies the backup, does everything in the log again, and writes down this time what each step read. Then it compares the outcome with your database as it is today. What the log does not explain is listed, and goes into the history as one last step by `not in the log`, so that nothing gets lost. Neither the backup nor your database is touched. When you are happy with `new.db`, stop your programs and put it in the old one's place.
+
+PostgreSQL can write such a log itself: `ALTER SYSTEM SET log_statement = 'all'`, in any of its three formats. It names the programs too if `log_line_prefix` has `app=%a`, or in the csv and json formats always. Restore the backup next to your database and give addresses instead of files. Keys that the database made up at random (`gen_random_uuid()`) come out differently when an `INSERT` is done again, so Retcon finds the row in today's database by everything else in it, and gives it the key it has there. For anything else, write JSON, one object on each line: `{"at": "2026-12-24T18:30", "actor": "Planner", "session": "p1", "sql": "…", "params": []}`, and `{…, "kind": "email", "payload": {…}}` for a message that was sent.
+
+A log that only has the changes works as well, but then nobody can say who had looked at what. You get the sums put right, and no questions.
 
 ### Agents
 
@@ -240,6 +255,7 @@ What Retcon adds is the agent's side of it: a past decision, by code, a person o
 | `src/world.js`, `src/pgworld.js` | everything specific to SQLite and PostgreSQL |
 | `src/fields.js` | finding values by name, and correcting them |
 | `src/scratch.js` | the simple program that checks the clever one |
+| `src/rebuild.js` | making a history from a backup and a log |
 | `src/gate.js` | speaking PostgreSQL, for programs that know nothing about Retcon |
 | `src/cli.js`, `src/mcp.js`, `src/studio.js` | the other ways in |
 | `index.html`, `studio/` | the demo page and Studio |

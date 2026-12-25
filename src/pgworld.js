@@ -451,7 +451,7 @@ export class PgWorld {
   /** Called before an action is run, first time or again. */
   async prepare(rec, old) {
     const { raw } = this;
-    if (!raw.locks) { rec.pins.$now = (await raw.all("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")).rows[0][0]; return; }
+    if (!raw.locks && !raw.past) { rec.pins.$now = (await raw.all("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")).rows[0][0]; return; }
     rec.pins.$now = old?.$now ?? new Date(rec.action.ts).toISOString();
     await raw.all("SELECT set_config('retcon.mode','replay',true), set_config('retcon.now',$1,true)", [rec.pins.$now]);
     await raw.exec('DELETE FROM _retcon_pins');

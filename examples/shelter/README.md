@@ -46,6 +46,20 @@ Two things came out of it:
 - Retcon asked 71 times about 34 trains of thought, because it asked about each step by itself. Somebody who plans five walks also writes five messages, and was asked six times. Now a question can be answered together with what was done right after it, and the same week takes 34 questions. (That is our own run with the same people. We did not send new agents.)
 - One of the Retcon agents first used `--only-related`, to ask less, found two wrong messages, and started again. That option guesses, and here it guesses wrong: with it, eight rows and messages of this week are still not right. If it matters, leave it out.
 
+## What if the shelter had no Retcon that week?
+
+It had a backup and an audit log. That is enough:
+
+```sh
+$ retcon rebuild new.db --from monday.db --log week.jsonl --now shelter.db
+Made new.db. 273 steps from the log were done again, and are its history now.
+Every row is what it is in shelter.db today, so the log explains all of it.
+
+$ retcon amend new.db 1 '{"weight_kg": 42}' --ask ./people --apply
+```
+
+After that `new.db` is, row by row, the week with the right weight, with the same 34 questions. This came out of watching the agents above do it by hand.
+
 ## What they all said by themselves
 
 “The record now says that Juno got 210 mg. She was given 30. Tell the vet.”

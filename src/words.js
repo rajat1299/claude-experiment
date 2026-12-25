@@ -1,6 +1,6 @@
 // Retcon's answers in plain words, shared by the command line and the agent tools.
 import { words } from './sql.js';
-import { json } from './codec.js';
+import { json, same } from './codec.js';
 
 export const clip = (s, n = 100) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const values = (v) => clip(typeof v === 'string' ? v : json(v), 90);
@@ -216,3 +216,18 @@ export async function story(rc, a) {
 
 /** What tables there are, without Retcon's own. */
 export const tables = (rc) => [...rc.world.tables.values()].map((t) => `${t.name}(${t.cols.map((c, i) => [`${c} ${t.types?.[i] ?? ''}`.trim(), t.key?.length === 1 && t.key[0] === i && 'PRIMARY KEY'].filter(Boolean).join(' ')).join(', ')}${t.key?.length > 1 ? `, PRIMARY KEY(${t.key.map((i) => t.cols[i]).join(', ')})` : ''})`).join('\n') || 'No tables.';
+
+/** The same, or a moment apart: a log knows when a statement came in, and not to the last digit when its transaction began. */
+export const near = (a, b) => same(a, b) || (typeof a === 'string' && typeof b === 'string' && MOMENT.test(a) && MOMENT.test(b) && Math.abs(moment(a) - moment(b)) <= 2000);
+const MOMENT = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d/, moment = (s) => Date.parse(`${s.slice(0, 19).replace(' ', 'T')}Z`);
+
+/** What came of making a history from a log. */
+export function rebuilt({ done, failed, skipped, differs, close, unknown, rc }, file, now) {
+  const few = (list, line, most = 5) => list.slice(0, most).map((x) => `\n  ${line(x)}`).join('') + (list.length > most ? `\n  and ${list.length - most} more` : '');
+  return [`Made ${file}. ${done} step${done === 1 ? '' : 's'} from the log ${done === 1 ? 'was' : 'were'} done again, and ${done === 1 ? 'is' : 'are'} its history now.`,
+    failed.length && `${failed.length} went another way than in the log, so what follows may not be right:${few(failed, (x) => `${x.at ? stamp(x.at) + ' ' : ''}${x.actor}: ${clip(x.sql ?? x.steps?.map((s) => s.sql).join('; ') ?? json(x.payload), 120)}\n    ${x.error ?? 'It failed then, and works now.'}`)}`,
+    skipped.size && `Left out, because it changes no rows or cannot be done again: ${[...skipped].map(([k, n]) => `${k} (${n})`).join(', ')}.`,
+    unknown?.length && `Not compared: ${unknown.join(', ')}.`,
+    differs && (differs.length ? `The log does not explain ${differs.length === 1 ? 'one row as it is' : `${differs.length} rows as they are`} in ${now} today. ${differs.length === 1 ? 'It is' : 'They are'} set to that in one last step, by “not in the log”. A repair does not know what that depends on:${few(differs, ([t, k, a, b]) => `${t} ${k}: ${a && b ? rowDiff(rc.world.named(t, a), rc.world.named(t, b.map((v, i) => (near(a[i], v) ? a[i] : v)))) : a ? 'is gone today' : 'is there today'}`, 10)}` : `Every row is what it is in ${now} today, so the log explains all of it.${close ? ` (In ${close} of them a time is off by a moment.)` : ''}`),
+    differs ? `Now correct the mistake in ${file}. ${now} has not been touched.` : 'With --now app.db you would see whether it comes to what your database says today.'].filter(Boolean).join('\n');
+}
