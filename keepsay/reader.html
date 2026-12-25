@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Keepsay reader</title>
+<meta name="claude:search" content="A small reader for Keepsay pictures. Choose photos of a printed picture made of tiny leaning strokes and it plays the voice held in them. Plain black and white, one column.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#111110);--ink:light-dark(#0c0c0c,#f6f5f0);--soft:light-dark(#5b5a55,#a9a79f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:32px 20px 64px;display:grid;gap:20px}
+h1{font:800 44px/1.05 "Bodoni Moda",Didot,"Bodoni MT",Georgia,serif;margin:0}p{margin:0}small{color:var(--soft);font-size:15px}
+.b{position:relative;display:inline-block;font:600 18px/1.2 system-ui,sans-serif;padding:16px 24px;background:var(--ink);color:var(--bg);border:0;cursor:pointer}
+.b input{position:absolute;inset:0;opacity:0;width:100%;height:100%;font-size:0;cursor:pointer}.b:has(:focus-visible),.b:focus-visible{outline:3px solid #d92b12;outline-offset:3px}
+canvas{max-width:100%;display:block}[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>Hear a picture</h1>
+  <p>Some pictures are drawn with thousands of tiny strokes that lean left or right. The leaning is a recording of a voice. Photograph the picture up close and sharp, then open the photo here.</p>
+  <p>Several close-ups add up, in any order. Torn or stained pictures often still work.</p>
+  <div><label class="b">Open photos<input type="file" id="shot" accept="image/*" multiple></label></div>
+  <p id="say" role="status"></p>
+  <div><button class="b" id="hear" hidden>Hear it</button></div>
+  <canvas id="sofar" hidden role="img" aria-label="The parts of the picture seen so far"></canvas>
+  <small id="where"></small>
+</main>
+<script>
+{
+  const $ = (id) => document.getElementById(id), text = (id) => document.getElementById(id)?.textContent;
+  const bytes = async (id) => { const s = text(id); if (Uint8Array.fromBase64) return Uint8Array.fromBase64(s).buffer; const cut = 1 << 24, out = []; for (let i = 0; i < s.length; i += cut) { const t = atob(s.slice(i, i + cut)), u = new Uint8Array(t.length); for (let k = 0; k < t.length; k++) u[k] = t.charCodeAt(k); out.push(u); } return new Blob(out).arrayBuffer(); };
+  const packed = !!$('keep-index');
+  $('where').textContent = packed ? 'This one file holds everything it needs. It works without the internet, and nothing you open leaves this device.' : 'Your photos stay on this device. The first time you listen, about 76 MB of voice model is fetched.';
+
+  const jobs = new Map(); let n = 1, worker;
+  const start = (async () => {
+    let url = 'worker.js';
+    if (packed) { // opened from disk, a page can't import files, so each one becomes a data address
+      const made = {}, b64 = (t) => { let s = ''; for (const c of new TextEncoder().encode(t)) s += String.fromCharCode(c); return btoa(s); };
+      for (const f of JSON.parse(text('keep-index'))) {
+        const code = new TextDecoder().decode(await bytes('keep:' + f)).replace(/(from\s*)'([^']+)'/g, (m, a, p) => { const k = Object.keys(made).find((x) => x.endsWith(p.replace(/^\.+\//, ''))); return k ? `${a}'${made[k]}'` : m; });
+        made[f] = 'data:text/javascript;base64,' + b64(code);
+      }
+      url = made['worker.js'];
+      worker = new Worker(url, { type: 'module' });
+      worker.postMessage({ job: 0, op: 'stock', args: { 'speak.onnx': await bytes('keep:speak.onnx'), 'codes.bin': await bytes('keep:codes.bin'), wasm: await bytes('keep:wasm'), glue: made['vendor/ort-wasm-simd-threaded.mjs'] } });
+    } else worker = new Worker(url, { type: 'module' });
+    worker.onerror = (e) => { console.error(e.message); for (const j of jobs.values()) j[1](new Error('this browser could not start the reader')); jobs.clear(); };
+    worker.onmessage = ({ data }) => { const j = jobs.get(data.job); if (!j) return; if (data.note) { if (data.note.kind === 'fetch') $('say').textContent = `Fetching the voice model, only this once: ${Math.round(data.note.at / 1e6)} of ${Math.round(data.note.total / 1e6)} MB`; return; } jobs.delete(data.job); data.error ? j[1](new Error(data.error)) : j[0](data.out); };
+  })();
+  const ask = (op, args) => start.then(() => new Promise((yes, no) => { jobs.set(n, [yes, no]); worker.postMessage({ job: n++, op, args }); }));
+
+  let found, ctx, src;
+  const tell = (r) => {
+    const c = $('sofar'), p = r.part; c.hidden = !p; $('hear').hidden = !r.ok; found = r.ok ? r : null;
+    if (p) { c.width = p.w; c.height = p.h; const im = new ImageData(p.w, p.h); p.shade.forEach((v, i) => { im.data.set(v ? [v, v, v, 255] : [255, 213, 30, 255], i * 4); }); c.getContext('2d').putImageData(im, 0, 0); }
+    $('say').textContent = !p || r.seen < 0.03 ? `No voice found in that photo. Move closer, hold still, and use good light.${p ? ' What the earlier photos showed still counts.' : ''}` : r.ok ? `${r.text ? `“${r.text}” ` : ''}${r.seconds.toFixed(1)} seconds of voice.${p.all ? '' : ` ${Math.round(p.share * 100)}% of the picture seen. More photos bring back more detail.`}` : `${Math.round(p.share * 100)}% of the picture seen so far. Open a close-up of another part.`;
+  };
+  $('shot').addEventListener('change', async (e) => {
+    const files = [...e.target.files]; e.target.value = '';
+    src?.stop(); if (found?.part.all) await ask('clear');
+    for (const f of files) {
+      $('say').textContent = 'Looking for a voice in it…';
+      try {
+        const b = await createImageBitmap(f), k = Math.min(1, 3600 / Math.max(b.width, b.height)), c = document.createElement('canvas'); c.width = b.width * k; c.height = b.height * k;
+        const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(b, 0, 0, c.width, c.height);
+        const d = g.getImageData(0, 0, c.width, c.height).data, gray = new Uint8Array(c.width * c.height); for (let i = 0; i < gray.length; i++) gray[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
+        tell(await ask('read', { gray, width: c.width, height: c.height, add: true }));
+      } catch (err) { console.error(err); $('say').textContent = 'That photo could not be opened. Try a JPEG.'; }
+    }
+  });
+  $('hear').addEventListener('click', async () => {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback'; // or an iPhone's ring switch silences it
+    ctx ||= new AudioContext(); ctx.resume(); src?.stop();
+    const b = $('hear'), before = $('say').textContent; if (b.ariaDisabled === 'true') return; b.ariaDisabled = 'true'; b.textContent = 'Turning strokes into sound…';
+    try {
+      const r = found; r.pcm ||= (await ask('speak', { codes: r.codes, layers: r.layers })).pcm;
+      if (found !== r) return;
+      const a = ctx.createBuffer(1, r.pcm.length, 24000); a.copyToChannel(r.pcm, 0); src = ctx.createBufferSource(); src.buffer = a; src.connect(ctx.destination); src.start(); $('say').textContent = before;
+    } catch (err) { console.error(err); $('say').textContent = `The sound could not be made: ${err.message}`; } finally { b.ariaDisabled = null; b.textContent = 'Hear it'; }
+  });
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+{
+ "listen.onnx": {
+  "bytes": 78481216,
+  "parts": [
+   "listen.part0.bin",
+   "listen.part1.bin",
+   "listen.part2.bin",
+   "listen.part3.bin"
+  ]
+ },
+ "speak.onnx": {
+  "bytes": 44397979,
+  "parts": [
+   "speak.part0.bin",
+   "speak.part1.bin",
+   "speak.part2.bin"
+  ]
+ },
+ "codes.bin": {
+  "bytes": 16777216,
+  "parts": [
+   "codes.part0.bin"
+  ]
+ },
+ "quiet.onnx": {
+  "bytes": 535190,
+  "parts": [
+   "quiet.part0.bin"
+  ]
+ }
+}
