@@ -52,6 +52,17 @@ Everything here is simulated (`tools/camera.py`, `tools/output.py`). No real pri
 - With a loud hum or fan behind the voice, the optional noise removal cut word errors from 22% to 17%, and from 59% to 43% when the hum was as loud as the voice. It made clean recordings, voicemails and background chatter slightly worse, so it's off unless asked for.
 - Mandarin, Arabic, Spanish and Swahili came through with small losses. Hindi lost noticeably more, though the transcriber used to measure it is weak on Hindi too.
 
+## What it can't do
+
+- **It hasn't met the real world yet.** Every number above comes from simulated printers, cameras and damage. The likeliest surprises are cheap home printers on plain paper, glossy paper under a lamp, and phones that sharpen or smooth harder than the simulation does.
+- **It has only run in Chromium.** Safari on iPhones should work, and known differences are handled, but nobody has tried it.
+- **It rebuilds the voice; it doesn't replay it.** Sixteen numbers, twelve and a half times a second, are turned back into speech by a network. It sounds like the person, but small things such as breath, a room or a laugh can shift. Listen before printing.
+- **It's short.** About 15 seconds in full detail on a 4 × 6, a minute on an 8 × 10.
+- **It needs a reader.** An ordinary camera app shows a picture and nothing else. Give the person this page's address or the one-file reader.
+- **The one-file reader is 100 MB** and slow to open, about half a minute.
+- **Anyone who has the picture can hear it.** There's no password.
+- **8 × 10 pictures don't survive chat apps well.** They read at 1600 pixels but not at 1280. The smaller sizes do.
+
 ## Credits
 
 Voice model: Mimi by Kyutai, CC BY 4.0. Runtime: ONNX Runtime Web, MIT. Noise removal: GTCRN by Xiaobin Rong, MIT. The pictures and recordings in `samples/` are credited at the bottom of the page.
