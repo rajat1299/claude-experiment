@@ -12,7 +12,8 @@ Most people never strap furniture to the wall, because nobody can picture it fal
 - It then shakes the room 104 ways: 13 recordings from eight directions. Press any square to watch that one.
 - It tries straps, taking things down and moving the bed, and shakes the room again with each. A change is only shown after all 104 shakes have been run with it, and only if it clearly helps.
 - Each bed is counted by itself, and lighter hits are shown too, so "not badly hit" never hides a picture landing on a pillow.
-- For anything strapped, it says how strong the straps need to be.
+- For anything strapped, it says whether two straps that hold 100 kg each were enough.
+- A change that makes any bed worse is never suggested, even if the total falls.
 - Upper floors move more. That part is worked out from a simple building model.
 
 ## Run it
@@ -37,7 +38,8 @@ python3 -m http.server   # then open the page
 
 - It assumes the building stands and people stay in bed.
 - Weights, friction and hook strength are ordinary guesses, varied a little from shake to shake.
-- A strap is taken to hold 1,000 newtons. Cheap ones, or screws in plasterboard, may not.
+- A strap is taken to hold 1,000 newtons, then stretch 3 cm and tear out. Its stiffness comes from a [Japanese study of furniture belts](https://www.jaee.gr.jp/stack/submit-j/v07n04/070403_paper.pdf). Cheap ones, or screws in plasterboard, may hold far less.
+- Cot rails don't break here, so anything over 15 kg that falls on a cot counts as falling on the child.
 - Books are simulated in rows but counted as landing one at a time.
 - These are strong recordings from close to each earthquake. The number is about those shakes, not about the odds of an earthquake.
 - "Badly hit" is a simple line, not a medical model: 15 joules to the head, 30 to the body, or something over 15 kg left on top of someone. Half as much counts for a child's bed or a cot, which is a judgement, not a measurement. The 15 joules comes from American rules for flying drones over people (14 CFR 107.120).

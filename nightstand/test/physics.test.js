@@ -1,5 +1,5 @@
 import test from 'node:test'; import assert from 'node:assert/strict'; import fs from 'node:fs';
-import R from '../vendor/rapier.mjs'; import { run, hurt } from '../src/sim.js'; import { unpack, shake, peak, carry } from '../src/motion.js'; import { fits, size, KINDS } from '../src/things.js'; import { apply, moves, heat, nearWall } from '../src/crowd.js';
+import R from '../vendor/rapier.mjs'; import { run, hurt } from '../src/sim.js'; import { unpack, shake, peak, carry } from '../src/motion.js'; import { fits, size, KINDS } from '../src/things.js'; import { apply, moves, heat, nearWall, tidy } from '../src/crowd.js';
 await R.init();
 const G = 9.80665, recs = unpack(JSON.parse(fs.readFileSync(new URL('../data/quakes.json', import.meta.url))));
 const T = (id, kind, x, z, turn, more) => ({ id, kind, x, z, turn, ...more });
@@ -48,4 +48,12 @@ test('over many real shakes, a tall cupboard falls about as often as the rocking
   const D = 0.3, H = 1.8, falls = (z, rate) => { const r = Math.hypot(D, H) / 2, a = Math.atan(D / H), p2 = 3 * G / (4 * r), e = 1 - 1.5 * Math.sin(a) ** 2, dt = 5e-4; let th = 0, w = 0; for (let t = 0; t < z.length / rate; t += dt) { const j = Math.floor(t * rate), u = -(z[j] + ((z[j + 1] ?? 0) - z[j]) * (t * rate - j)); if (!th && !w && Math.abs(u) <= G * Math.tan(a)) continue; const s = th > 0 || (!th && (w > 0 || (!w && u < 0))) ? 1 : -1, o = th; w += -p2 / G * (G * Math.sin(a * s - th) + u * Math.cos(a * s - th)) * dt; th += w * dt; if (o && o * th <= 0) { th = 0; w *= e; } if (Math.abs(th) > 0.8) return 1; } return 0; };
   let here = 0, want = 0; for (let k = 0; k < 104; k += 2) { const q = shake(recs[k >> 3], { turn: (k % 8) * Math.PI / 4 }); q.x = new Float32Array(q.n); q.up = new Float32Array(q.n); want += falls(q.z, q.rate); here += run(R, alone(T('a', 'wardrobe', 3, 3, 0, { d: D, h: H, w: 1 })), q, { vary: false, STEP: 1 / 120, chunk: 0.4 }).fell.length; }
   assert.ok(want > 20 && Math.abs(here / want - 1) < 0.13, `${here} fell, the equation says ${want}`);
+});
+test('a wardrobe that falls against a cot counts, even if the rails stop it, and straps prevent it', () => {
+  const r = { ...room, things: [T('c', 'cot', 1.8, 0.65, 0), T('w', 'narrow', 2.75, 0.7, 3)] }; r.w = 3.03; let loose = 0, tied = 0;
+  for (const k of [12, 18, 30, 76]) { const q = shake(recs[k >> 3], { turn: (k % 8) * Math.PI / 4, storeys: 5, floor: 3 }), o = { seed: k + 1, STEP: 1 / 120, chunk: 0.4 }; loose += run(R, r, q, o).people.some(hurt); tied += run(R, apply(r, { id: 'w', strap: true }), q, o).people.some(hurt); }
+  assert.ok(loose >= 2 && !tied, `${loose} loose, ${tied} strapped`);
+});
+test('a strap comes off when the furniture leaves the wall', () => {
+  const r = tidy({ ...room, things: [T('a', 'wardrobe', 2, 1.2, 0, { strap: true }), T('b', 'wardrobe', 2, 0.3, 0, { strap: true })] }); assert.equal(r.things[0].strap, undefined); assert.equal(r.things[1].strap, true);
 });

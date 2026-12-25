@@ -24,13 +24,16 @@ export const isBad = (o) => o.people.some(hurt);
 export function heat(outs) { if (!outs.length) return null; const { nx, nz } = outs[0], s = new Float32Array(nx * nz); for (const o of outs) for (let i = 0; i < s.length; i++) s[i] += o.swept[i]; for (let i = 0; i < s.length; i++) s[i] /= outs.length; return { share: s, nx, nz }; }
 
 export const nearWall = (room, it) => { const t = (KINDS[it.kind].onTop && under(room, it)) || it, p = footprint(t); return [t.z - p.d / 2, t.x - p.w / 2, room.d - t.z - p.d / 2, room.w - t.x - p.w / 2][it.turn] < 0.12; };
+/** A strap only means something on furniture that stands against a wall. */
+export const tidy = (room) => { for (const t of room.things) if (t.strap && !KINDS[t.kind].wall && !nearWall(room, t)) delete t.strap; return room; };
+const WALLS = ['back', 'left', 'front', 'right'];
 /** What can be done about one thing: a strap, or taking it away. */
 export function remedy(room, t) {
   const k = KINDS[t.kind], the = k.name.toLowerCase(); if (k.bed) return null;
   if (t.kind === 'picture') return t.strap ? { id: t.id, drop: true, say: `Take down the ${the} over the bed` } : { id: t.id, strap: true, say: 'Hang the picture on hooks that close' };
   if (t.kind === 'shelf') return t.strap ? { id: t.id, drop: true, say: 'Take down the wall shelf' } : { id: t.id, strap: true, say: 'Put a lip on the wall shelf' };
   if (k.onTop && t.kind !== 'tv') return { id: t.id, drop: true, say: `Take the ${the} down off the ${under(room, t) ? KINDS[under(room, t).kind].name.toLowerCase() : 'furniture'}` };
-  return !t.strap && nearWall(room, t) ? { id: t.id, strap: true, say: `Strap the ${the} to the wall` } : null;
+  return !t.strap && nearWall(room, t) ? { id: t.id, strap: true, say: `Strap the ${the} to the ${room.things.filter((o) => o.kind === t.kind).length > 1 ? WALLS[t.turn] + ' ' : ''}wall` } : null;
 }
 export const apply = (room, c) => ({ ...room, things: c.things || room.things.filter((t) => !(c.drop && t.id === c.id)).map((t) => (c.strap && (c.id === t.id || c.ids?.includes(t.id)) ? { ...t, strap: true } : t)) });
 
@@ -53,7 +56,7 @@ export function moves(room, bed, h) {
   } }
   out.sort((a, b) => a.score - b.score); const best = [];
   for (const o of out) if (best.every((b) => b.bed.turn !== o.bed.turn || Math.hypot(b.bed.x - o.bed.x, b.bed.z - o.bed.z) > 0.8)) { best.push(o); if (best.length === 2) break; }
-  return best.map((o) => ({ things: o.things, id: bed.id, say: o.bed.turn !== bed.turn ? 'Turn and move the bed' : 'Move the bed along', bed: o.bed }));
+  return best.map((o) => ({ things: o.things, id: bed.id, say: `${o.bed.turn !== bed.turn ? 'Turn and move' : 'Move'} the ${room.things.filter((t) => KINDS[t.kind].bed).length > 1 ? KINDS[bed.kind].name.toLowerCase() : 'bed'}`, bed: o.bed }));
 }
 
 /** Everything worth trying, most suspicious first. */
