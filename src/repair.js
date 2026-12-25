@@ -1,5 +1,5 @@
 import { dump, load, objects, same } from './codec.js';
-import { corrected } from './fields.js';
+import { corrected, fields } from './fields.js';
 import { Recorder, memoOf } from './recorder.js';
 import { Reads, matters } from './reads.js';
 import { pause } from './pause.js';
@@ -102,16 +102,17 @@ async function undoing(db, back, put, pins) {
   }
 }
 
-/** The values that tell a changed answer apart from an unchanged one, and the ones a removed step was about. */
+/** The values that tell a changed answer apart from an unchanged one, and the ones a removed step was about: each with the names it had. */
 function telling(seen) {
-  const out = new Set(), leaves = (v, to) => { if (v && typeof v === 'object') Object.values(v).forEach((x) => leaves(x, to)); else if (v != null && v !== '' && typeof v !== 'boolean') to.add(String(v).toLowerCase()); };
-  const said = ({ sql, params, payload }, to) => { leaves(params, to); leaves(payload, to); for (const [m] of (sql ?? '').matchAll(/'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b/g)) leaves(m.replace(/^'|'$/g, ''), to); };
+  const out = new Map(), add = (to, v, name) => { if (v != null && v !== '' && typeof v !== 'boolean') { const k = String(v).toLowerCase(); (to.get(k) ?? to.set(k, new Set()).get(k)).add(String(name).toLowerCase()); } };
+  const leaves = (v, to, name = '') => { if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) leaves(x, to, Array.isArray(v) ? name : k); else add(to, v, name); };
+  const said = ({ sql, params, payload }, to) => { leaves(params, to); leaves(payload, to); for (const [m] of (sql ?? '').matchAll(/'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b/g)) add(to, m.replace(/^'|'$/g, ''), ''); for (const f of sql ? fields('@do', { sql, params }) : []) add(to, f.value, f.name); };
   for (const s of seen) {
     if (!s.outcome && !('sawBefore' in s)) continue;
     if (s.outcome || !Array.isArray(s.saw) || !Array.isArray(s.sawBefore)) { said(s.did, out); continue; }
-    const a = new Set(s.sawBefore.map(dump)), b = new Set(s.saw.map(dump)), common = new Set(), odd = new Set();
+    const a = new Set(s.sawBefore.map(dump)), b = new Set(s.saw.map(dump)), common = new Map(), odd = new Map();
     for (const r of [...s.sawBefore, ...s.saw]) leaves(r, a.has(dump(r)) && b.has(dump(r)) ? common : odd);
-    for (const v of odd) if (!common.has(v)) out.add(v);
+    for (const [v, names] of odd) if (!common.has(v)) for (const n of names) add(out, v, n);
   }
   return { out, said };
 }
@@ -119,10 +120,12 @@ function telling(seen) {
 /** A guess for sorting only: does this decision mention, or touch, anything that is different now? */
 function related(brief, changes, drift) {
   if (changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
-  const { out, said } = telling(brief.seen), mine = new Set();
-  said(brief.decision.input, mine);
-  const text = [...mine].join(' ');
-  return [...out].some((v) => mine.has(v) || (v.length > 2 && !/^[\d.]+$/.test(v) && text.includes(v)));
+  const { out, said } = telling(brief.seen), mine = new Map(), { step, input } = brief.decision;
+  said(input, mine);
+  const text = [...mine.keys()].join(' '), named = fields('@' + step, input);
+  // A 2 is in everything. A small number only counts under the same name: grams and grams, or id and animal_id.
+  const small = (v) => /^-?\d{1,3}$/.test(v), alike = (a, b) => a === b || (a === 'id' && /id$/i.test(b)) || (b === 'id' && /id$/i.test(a));
+  return [...out].some(([v, cols]) => (small(v) ? named.some((f) => String(f.value) === v && [...cols].some((c) => alike(c, f.name.toLowerCase()))) : mine.has(v) || (v.length > 2 && !/^[\d.]+$/.test(v) && text.includes(v))));
 }
 
 async function resolve(db, change) {
@@ -359,7 +362,9 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       if (step && shaken && !job && a.name !== '@look' && a.state === 'ok' && !(await asFirst(a, input))) {
         brief = { actor: a.actor, session: a.session, task: (await rc.meta('task:' + a.session)) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, step: a.name.slice(1), input } };
         because = shaken.because;
-        if (rethink) {
+        // Somebody has already said that this one stands, and what is different now has nothing to do with it.
+        if (await rc.meta('kept:' + a.id) === dump(input) && !related(brief, old.changes, drift)) brief = because = null;
+        else if (rethink) {
           const key = 'rethink' + dump(brief);
           const ask = { key, fn: () => rethink(brief) };
           if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });

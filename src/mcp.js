@@ -12,6 +12,7 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
   const me = await rc.session({ actor, task }), pg = rc.raw.dialect === 'postgres';
   const params = pg ? { type: 'array', description: 'Values for $1, $2 and so on.' } : PARAMS, now = pg ? '' : ' Write :now for the current time.';
   const kind = pg ? 'PostgreSQL' : 'SQLite';
+  const fixed = async (c) => { for (const id of Object.keys(c.amend ?? {})) c.amend[id] = await rc.correct(id, c.amend[id]); return c; };
   const tools = {
     look: [`Read the ${kind} database with one SELECT statement. What you read is remembered as the reason for what you do next.${now}`,
       obj({ sql: str('A single SELECT statement'), params }, ['sql']),
@@ -22,19 +23,19 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
     send: ['Send something outside: an email, a refund, a purchase order. It is written down here and delivered by the application.',
       obj({ kind: str('For example "email" or "refund"'), payload: { type: 'object', description: 'Everything needed to deliver it, including who it is for' }, why: str('In a few words, why') }, ['kind', 'payload', 'why']),
       async ({ kind, payload, why }) => dump(await me.effect(kind, payload, { note: why }))],
-    history: ['Recent actions by everyone, newest last.', obj({ limit: { type: 'integer', minimum: 1, maximum: 200 }, actor: str('Only this actor') }),
-      async ({ limit = 30, actor: who }) => (await rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who })).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${mark(a)}${sentence(a)}`).join('\n') || 'Nothing yet.'],
+    history: ['Recent actions by everyone, newest last.', obj({ limit: { type: 'integer', minimum: 1, maximum: 200 }, actor: str('Only this actor'), find: str('Only actions that mention this') }),
+      async ({ limit = 30, actor: who, find }) => (await rc.catchUp(), await rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who, text: find })).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${mark(a)}${sentence(a)}`).join('\n') || 'Nothing yet.'],
     what_if: ['See what would be different today if some past actions had never happened, or had been given something else. Changes nothing.',
-      obj({ remove: { type: 'array', items: { type: 'integer' }, description: 'Action numbers to take out' }, amend: { type: 'object', description: 'Action number to its corrected input' } }),
-      async (change) => { const p = await rc.plan(pick(change)); try { return report(p); } finally { await p.discard(); } }],
+      obj({ remove: { type: 'array', items: { type: 'integer' }, description: 'Action numbers to take out' }, amend: { type: 'object', description: 'Action number to what it should have been given. Only the values that change, by name, are enough: {"12": {"price": 389}}' } }),
+      async (change) => { const p = await rc.plan(await fixed(pick(change))); try { return report(p); } finally { await p.discard(); } }],
     open_questions: ['Decisions that have to be made again because what they relied on was corrected.', obj({}),
       async () => (await rc.held()).map((h) => `Action ${h.id}\n${question(h)}`).join('\n\n') || 'None.'],
-    decide: ['Answer one open question.', obj({ action: { type: 'integer' }, verdict: { type: 'string', enum: ['keep', 'drop', 'replace'] }, input: { type: 'object', description: 'For replace: the new input, in the same shape as the original' }, reason: str('Why') }, ['action', 'verdict', 'reason']),
+    decide: ['Answer one open question.', obj({ action: { type: 'integer' }, verdict: { type: 'string', enum: ['keep', 'drop', 'replace'] }, input: { type: 'object', description: 'For replace: the new input in the same shape as the original, or only the values that change, by name' }, reason: str('Why') }, ['action', 'verdict', 'reason']),
       async ({ action, ...answer }) => { await rc.decide(action, { ...answer, by: actor }); return `Decided. ${status(await rc.status())}`; }],
   };
   if (allowRepair) tools.repair = ['Make a what_if real. Later actions that relied on the change are redone or put up as open questions.',
     obj({ remove: { type: 'array', items: { type: 'integer' } }, amend: { type: 'object' }, reason: str('Why history is being corrected') }, ['reason']),
-    async ({ reason, ...change }) => { const p = await rc.plan(pick(change)); if (p.broken.length) { await p.discard(); throw new Error(`Nothing was changed, because the new version of action ${p.broken[0].id} fails: ${p.broken[0].error}`); } const text = report(p), done = await p.apply({ by: actor, reason }); const out = await rc.amends(); return `${text}\n\nApplied as repair ${done.rev}. ${status(await rc.status())}${out.length ? `\n\nTo put right:\n${letters(out).join('\n')}` : ''}`; }];
+    async ({ reason, ...change }) => { const p = await rc.plan(await fixed(pick(change))); if (p.broken.length) { await p.discard(); throw new Error(`Nothing was changed, because the new version of action ${p.broken[0].id} fails: ${p.broken[0].error}`); } const text = report(p), done = await p.apply({ by: actor, reason }); const out = await rc.amends(); return `${text}\n\nApplied as repair ${done.rev}. ${status(await rc.status())}${out.length ? `\n\nTo put right:\n${letters(out).join('\n')}` : ''}`; }];
 
   const methods = {
     initialize: ({ protocolVersion }) => ({ protocolVersion: protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'retcon', version: '0.1.0' },

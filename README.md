@@ -74,20 +74,24 @@ Agents that work from a shell can use `look`, `do` and `send` (see `retcon --hel
 ```sh
 retcon log app.db                                                  # what happened
 retcon why app.db shift 12                                         # who shaped this row
-retcon amend app.db 2 '{"sql": "UPDATE …"}' --apply --reason "misread the permit"
+retcon log app.db --find Pip                                       # everything that mentions Pip
+retcon amend app.db 2 '{"species": "merlin"}' --apply --reason "it was a merlin"
 retcon status app.db                                               # what is left to do
 ```
+
+Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`.
 
 **Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON.
 
 ```sh
-retcon amend app.db 2 '{"sql": "UPDATE …"}' --ask ./ask-my-model.sh --apply
+retcon amend app.db 2 '{"species": "merlin"}' --ask ./ask-my-model.sh --apply
 ```
 
 **Messages.** What agents `send` is written down first and goes out when you deliver it, so a repair can still correct what has not left yet. `retcon letters` lists what did leave and is wrong now.
 
 ```sh
 retcon deliver app.db email --with ./send-email.sh                 # one message on stdin each time
+retcon letters app.db --with ./say-sorry.sh                        # what was sent and what should have been, on stdin
 ```
 
 **Second thoughts.** `retcon repairs` lists what was repaired. `retcon back app.db 3` undoes repair 3 and any after it. Questions that no longer apply close by themselves.
@@ -145,12 +149,12 @@ That repair had to look at 6 of the 4,990 later actions on SQLite, and 1 of 1,99
 
 * **It only knows what went through it.** If an agent read something on a web page, or remembered it from another conversation, Retcon cannot tell that it mattered. Agents are asked to look things up in the database for that reason. An outside program's writes are recorded, but not what it read: they are carried over as they were, and put up as a question if they no longer fit.
 * **It cannot unsend.** It tells you what to correct.
-* **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, which keeps this small.
+* **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, and neither is one that you kept, unless what it mentions changes again.
 * **It questions a whole conversation at a time.** Once an agent has seen something that is different now, any later decision in the same session might rest on it. Retcon sorts them by whether they mention what changed, but that is a guess to help you, so it asks about all of them.
 * **Recording is in order.** Actions through Retcon run one at a time. Other programs are not held up except briefly, when a repair has lost the race to them three times.
 * **Schema changes:** history carries on across new tables and added columns. Dropping, renaming or retyping a column, or changing a trigger, a view or a function, ends the stretch that can be repaired. Earlier actions can still be read.
 * **PostgreSQL:** every watched table needs a primary key. Statements that use `random()`, `nextval()` or `SKIP LOCKED`, or that read tables Retcon does not watch, are refused. Writes made with `session_replication_role = replica`, as some copying tools do, are not seen by any trigger, so not by Retcon either.
-* **SQLite:** one computer, one file. `VACUUM` ends the stretch that can be repaired if you have tables without a primary key, because it gives their rows new numbers. `changes()` is refused; `exec()` reports the same number.
+* **SQLite:** one computer, one file. While a program has it open, part of the data can be in `app.db-wal`, so back it up with `sqlite3 app.db ".backup copy.db"` and not with `cp`. Search tables that keep their own text and other virtual tables are not watched; an index over a watched table (`content='…'`) is made again after a repair. Changes by other programs less than a second apart are taken for one action. Two rows that are the same in everything, with NULL in their primary key, count as one. Rows that a repair puts back can come out in another order when nobody asked for one. `VACUUM` ends the stretch that can be repaired if you have tables without a primary key, because it gives their rows new numbers. `changes()` is refused; `exec()` reports the same number.
 * History is kept forever for now. There is no pruning.
 * **Nobody has reviewed its security.** Do not give it to people or agents you do not trust, and do not point it at a database that matters yet. It is a young prototype, made in two days. Try it on a copy first.
 
@@ -168,6 +172,7 @@ What Retcon adds is the agent's side of it: a past decision, by code, a person o
 | `src/reads.js` | which rows a statement could have cared about |
 | `src/recorder.js` | recording and replaying one action |
 | `src/world.js`, `src/pgworld.js` | everything specific to SQLite and PostgreSQL |
+| `src/fields.js` | finding values by name, and correcting them |
 | `src/scratch.js` | the simple program that checks the clever one |
 | `src/cli.js`, `src/mcp.js`, `src/studio.js` | the three ways in |
 | `index.html`, `studio/` | the demo page and Studio |

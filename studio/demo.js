@@ -24,10 +24,10 @@ map.set({ ...base, marks: {} });
 $('key').textContent = 'Every stop is one action. Pick any of them to see what it saw and what it did.';
 
 const inspect = inspector($('inspect'), {
-  read: async (id) => { const a = await rc.action(id); return a && { ...a, cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t).cols])) }; },
+  read: async (id) => { const a = await rc.action(id); return a && { ...a, fields: await rc.named(id), cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t).cols])) }; },
   entry: (id) => plan?.entries.find((e) => e.id === id),
   canChange: true,
-  run,
+  async run(next) { for (const id of Object.keys(next.amend ?? {})) next.amend[id] = await rc.correct(id, next.amend[id]); await run(next); },
   close: () => map.choose(null),
 });
 

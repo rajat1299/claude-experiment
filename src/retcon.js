@@ -1,6 +1,6 @@
 import { dump, hash, load } from './codec.js';
 import { Reads } from './reads.js';
-import { corrected } from './fields.js';
+import { corrected, fields, outsideFields } from './fields.js';
 import { Recorder, memoOf } from './recorder.js';
 import { plan } from './repair.js';
 import { pause } from './pause.js';
@@ -311,6 +311,13 @@ export class Retcon {
     return (await this.db('SELECT id, actor, held FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL ORDER BY pos')).map(([id, actor, held]) => ({ id, actor, ...load(held) }));
   }
 
+  /** The values in what an action was given that have a name: [{ name, value }], and for a change by another program also the row, `at`. */
+  async named(id) {
+    const now = await this.action(id), cols = (t) => this.world.find(t)?.cols;
+    if (!now) return [];
+    return now.name === '@outside' ? outsideFields({ ...(await this.action(id, 0)), input: now.input }, cols) : fields(now.name, now.input, cols).map(({ name, value }) => ({ name, value }));
+  }
+
   /** The full new input for an action, from a few corrected values: `{ species: 'merlin' }`. See fields.js. */
   async correct(id, say) {
     const now = await this.action(id);
@@ -321,7 +328,11 @@ export class Retcon {
   /** Answer a held decision: `{ verdict: 'keep' }`, `{ verdict: 'drop' }` or `{ verdict: 'replace', input }`. */
   async decide(id, { verdict, input, reason = null, by = null }) {
     if (!(await this.waiting()).some((h) => h.id === Number(id))) throw new Error(`Action ${id} is not waiting for a decision.`);
-    if (verdict === 'keep') { await this.db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]); return null; }
+    if (verdict === 'keep') {
+      await this.db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]);
+      await this.meta('kept:' + Number(id), dump((await this.action(id)).input));
+      return null;
+    }
     if (verdict !== 'drop' && verdict !== 'replace') throw new Error('Answer keep, drop or replace.');
     if (verdict === 'replace') {
       if (input == null) throw new Error('A replacement needs an input.');

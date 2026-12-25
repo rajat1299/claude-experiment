@@ -55,6 +55,13 @@ function inStatement(input, cols) {
   return out;
 }
 
+/** The rows another program changed, and which columns of each. */
+const rowsOf = (action, cols) => action.changes.filter((c) => c[3]).map(([t, k, before, after]) => ({ at: `${t} ${k}`, cols: cols(t), before, after }));
+const setBy = (r) => r.cols.filter((_, i) => !r.before || JSON.stringify(r.before[i]) !== JSON.stringify(r.after[i]));
+
+/** The same for a change by another program: [{ at: 'orders 17', name, value }]. */
+export const outsideFields = (action, cols) => rowsOf(action, cols).flatMap((r) => setBy(r).map((name) => ({ at: r.at, name, value: action.input?.[r.at]?.[name] ?? r.after[r.cols.indexOf(name)] })));
+
 /** The named values in what an action was given: [{ name, value, set }]. */
 export function fields(name, input, cols) {
   if (name === '@do' || name === '@look') return typeof input?.sql === 'string' ? inStatement(input, cols) : [];
@@ -91,8 +98,7 @@ export function corrected(action, say, cols) {
 
 /** Someone else's change has no input, only rows. What it should have been is written down by row: { "orders 17": { price: 3 } }. */
 function outside(action, say, cols) {
-  const rows = action.changes.filter((c) => c[3]).map(([t, k, before, after]) => ({ at: `${t} ${k}`, cols: cols(t), before, after }));
-  const names = (r) => r.cols.filter((_, i) => !r.before || JSON.stringify(r.before[i]) !== JSON.stringify(r.after[i]));
+  const rows = rowsOf(action, cols), names = setBy;
   if (!plain(say) || 'sql' in say) throw new Error(`Action ${action.id} was a change by another program, so there is no statement to replace. Say what the values should have been, for example {"${rows[0] ? names(rows[0]).at(-1) : 'price'}": …}, or take it out.`);
   const out = structuredClone(action.input ?? {});
   for (const [k, v] of Object.entries(say)) {

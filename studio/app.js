@@ -1,7 +1,8 @@
 import { $, dates, el, grid, plural, say, show, when } from './dom.js';
 import { timeline } from './timeline.js';
 import { inspector } from './inspect.js';
-import { news } from '../src/words.js';
+import { editor } from './edit.js';
+import { news, spoken } from '../src/words.js';
 
 const key = location.hash.slice(1);
 const call = async (name, body = {}) => {
@@ -61,16 +62,14 @@ const fold = (n, title, rows, cols) => el('details', {}, el('summary', {}, el('s
 
 /** One decision that rested on something that has changed. */
 function open(h) {
-  const b = h.brief, d = b?.decision, a = actions.find((x) => x.id === h.id), sql = d?.input?.sql;
+  const b = h.brief, d = b?.decision, a = actions.find((x) => x.id === h.id), sql = d?.input?.sql && spoken(d.input);
   const answer = (verdict, input) => guard(async () => { await call('decide', { id: h.id, verdict, input }); await load(); });
-  const box = el('textarea', { id: 'new-' + h.id, rows: 4, 'aria-label': 'What to do instead' });
-  box.value = sql ?? JSON.stringify(d?.input ?? {}, null, 2);
-  const edit = el('div', { hidden: true, style: 'margin-top:14px' }, box, el('div', { class: 'acts' }, el('button', { class: 'main', type: 'button', onclick: () => guard(async () => { let input; try { input = sql ? { ...d.input, sql: box.value } : JSON.parse(box.value); } catch { throw new Error('That is not valid JSON.'); } await answer('replace', input); }) }, 'Do this instead')));
+  const edit = (d || h.fields.length > 0) && editor({ id: 'h' + h.id, fields: h.fields, input: d?.input }, 'Do this instead', (say) => answer('replace', say));
   const lines = news(h);
   return el('div', { class: 'todo' }, el('p', {}, el('b', {}, `${a?.actor ?? b?.actor ?? 'Action ' + h.id}: `), a?.note ?? `action ${h.id}`),
     el('div', { class: 'cols' }, el('div', {}, el('h4', {}, 'What is different now'), lines.length ? el('ul', { class: 'diff' }, lines.map((l) => el('li', {}, l))) : el('p', {}, h.reason)),
       d && el('div', {}, el('h4', {}, 'What it decided then'), el('div', { class: 'sql' }, el('code', {}, sql ?? `${d.input.kind}: ${say(d.input.payload)}`)))),
-    el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => answer('keep') }, 'It still stands'), d && el('button', { type: 'button', onclick: () => { edit.hidden = !edit.hidden; if (!edit.hidden) box.focus(); } }, 'Do something else'), el('button', { type: 'button', onclick: () => answer('drop') }, 'Take it out')), edit);
+    el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => answer('keep') }, 'It still stands'), edit && el('button', { type: 'button', onclick: edit.toggle }, d ? 'Do something else' : 'Correct a value'), el('button', { type: 'button', onclick: () => answer('drop') }, 'Take it out')), edit && edit.box);
 }
 
 /** What is left for a person to do. */

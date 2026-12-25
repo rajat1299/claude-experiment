@@ -7,7 +7,7 @@ const values = (v) => clip(typeof v === 'string' ? v : JSON.stringify(v), 90);
 /** A statement with its values filled in, for reading only. */
 export function spoken({ sql, params } = {}) {
   if (typeof sql !== 'string' || !params || !Object.keys(params).length) return sql ?? '';
-  const w = words(sql), say = (v) => (v == null ? 'NULL' : typeof v === 'string' ? `'${v}'` : typeof v === 'object' ? JSON.stringify(v) : String(v));
+  const w = words(sql), say = (v) => (v == null ? 'NULL' : typeof v === 'string' ? `'${v.replaceAll("'", "''")}'` : typeof v === 'object' ? JSON.stringify(v) : String(v));
   let out = '', from = 0, n = 0;
   for (let i = 0; i < w.length; i++) {
     const next = w[i + 1], tight = next?.at === w[i].end;

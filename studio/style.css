@@ -186,3 +186,5 @@ pre{background:light-dark(#f1f1ee,#1d1f23);border-radius:10px;padding:14px 16px;
 .diff{margin:4px 0 8px;padding-left:18px;font-size:15px;overflow-wrap:anywhere}
 #file{overflow-wrap:anywhere;text-align:right}
 .todo .cols{margin-top:12px}.todo .sql{margin:0}.todo .diff{margin-top:0}
+.edit{margin-top:18px;max-width:640px}.edit .value{display:grid;grid-template-columns:minmax(90px,180px) 1fr;gap:12px;align-items:center;margin-top:10px}.edit .value span{color:var(--soft,inherit);overflow-wrap:anywhere}.edit details{margin-top:16px}.edit details textarea{margin-top:10px}
+@media(max-width:560px){.edit .value{grid-template-columns:1fr;gap:4px}}
