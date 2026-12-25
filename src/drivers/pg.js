@@ -16,7 +16,7 @@ export async function openPg(url) {
   const params = {};
   client.connection.on('parameterStatus', (m) => { params[m.parameterName] = m.parameterValue; });
   client.on('error', (e) => { client.lost = e; });
-  await client.connect();
+  try { await client.connect(); } catch (e) { client.connection.stream.destroy(); throw e; }
   await client.query("SET datestyle TO 'ISO'; SET intervalstyle TO 'postgres'; SET bytea_output TO 'hex'; SET extra_float_digits TO 1; SET application_name TO 'retcon'");
   // Someone else got there first: nothing is wrong, start over.
   const lost = (e) => { throw /^(40001|40P01|55P03)$/.test(e.code ?? '') ? Object.assign(e, { again: true }) : e; };
