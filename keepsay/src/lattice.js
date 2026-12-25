@@ -33,7 +33,7 @@ export function pitch(img, cx, cy, n = 128) {
   for (let y = 0; y < n / 2; y++) for (let x = -n / 2; x < n / 2; x++) {
     if (!y && x <= 0) continue;
     const f = Math.hypot(x, y) / n;
-    if (f < 0.07 || f > 0.47) continue;
+    if (f < 0.07 || f > 0.66) continue;
     const v = at(x, y);
     let top = true, s = 0, c = 0;
     for (let j = -1; j <= 1 && top; j++) for (let i = -1; i <= 1; i++) if ((i || j) && at(x + i, y + j) > v) { top = false; break; }

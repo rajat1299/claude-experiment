@@ -54,8 +54,8 @@ const ops = {
     return { image: new ImageData(out, im.width, im.height), layers: plan.layers, cells, move: [out.buffer] };
   },
   /** add: count this photo together with the ones before it. */
-  read({ gray, width, height, add }) {
-    const one = read({ data: gray, width, height });
+  read({ gray, width, height, add, live }) {
+    const one = read({ data: gray, width, height }, { live });
     let r = one, so = {};
     if (add) {
       pile = addUp(pile, one);

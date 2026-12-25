@@ -352,12 +352,16 @@ let found;
 {
   const cv = $('photo'), vid = $('vid'), say = $('readSay'), btn = $('readPlay');
   const outline = (r, k) => { if (!r.corners) return; const g = cv.getContext('2d'); g.strokeStyle = r.ok ? '#ff3b1d' : '#ffb000'; g.lineWidth = Math.max(4, cv.width / 160); g.lineJoin = 'round'; g.beginPath(); r.corners.forEach((p, i) => g[i ? 'lineTo' : 'moveTo']((p.x ?? p[0]) * k, (p.y ?? p[1]) * k)); g.closePath(); g.stroke(); };
-  async function look(src, w, h) {
+  async function look(src, w, h, live) {
     const k = Math.min(1, 3600 / Math.max(w, h));
     cv.width = w * k; cv.height = h * k;
     cv.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, cv.width, cv.height);
-    return ask('read', { ...grab(cv), add: true });
+    return ask('read', { ...grab(cv), add: true, live });
   }
+  /** How much fine detail the middle of a frame has. */
+  const probe = document.createElement('canvas'); probe.width = probe.height = 256;
+  const pg = probe.getContext('2d', { willReadFrequently: true });
+  const crisp = (f) => { pg.drawImage(f, (f.width - 256) / 2, (f.height - 256) / 2, 256, 256, 0, 0, 256, 256); const d = pg.getImageData(0, 0, 256, 256).data; let s = 0; for (let i = 1; i < d.length - 1032; i += 4) s += (d[i] - d[i + 4]) ** 2 + (d[i] - d[i + 1024]) ** 2; return s; };
   const pct = (v) => Math.round(v * 100) + '%';
   const report = (r) => {
     found = r.ok ? r : null; btn.hidden = !r.ok; cv.hidden = false; $('viewHint').hidden = true; outline(r, 1);
@@ -399,13 +403,20 @@ let found;
     vid.srcObject = cam; vid.hidden = false; cv.hidden = true; $('viewHint').hidden = true; $('cam').textContent = 'Stop the camera'; await vid.play();
     say.textContent = 'Fill the frame with the print. If it’s big, move slowly across it.';
     while (cam) {
-      const r = await look(vid, vid.videoWidth, vid.videoHeight);
+      // hands shake: watch for a third of a second and keep the sharpest frame
+      let still = null, sharp = -1;
+      for (let i = 0; i < 6 && cam; i++) {
+        const f = await createImageBitmap(vid), v = crisp(f);
+        if (v > sharp) { still?.close(); still = f; sharp = v; } else f.close();
+        await new Promise((ok) => setTimeout(ok, 50));
+      }
+      if (!cam) break;
+      const r = await look(still, still.width, still.height, true); still.close();
       if (!cam) break;
       if (r.ok && r.part.all) { halt(); report(r); btn.click(); break; }
       assemble(r.part);
       if (r.ok) { found = r; btn.hidden = false; }
       say.textContent = !r.part ? 'Fill the frame with the print. If it’s big, move slowly across it.' : `${pct(r.part.share)} of the picture seen. ${r.ok ? 'You can listen now, or keep moving to bring back more detail.' : 'Keep moving across it.'}`;
-      await new Promise((ok) => setTimeout(ok, 60));
     }
   });
   speaker(btn, say, async (note) => { const before = say.textContent; found.pcm ||= (await ask('speak', { codes: found.codes, layers: found.layers }, note)).pcm; say.textContent = before; return found.pcm; });
