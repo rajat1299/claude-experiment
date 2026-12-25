@@ -86,8 +86,12 @@ test('the --ask command answers for the agent', async () => {
   await a.use('change', { sql: "UPDATE product SET price=1 WHERE id='mug'", why: 'oops' });
   await b.use('look', { sql: "SELECT price FROM product WHERE id='mug'" });
   await b.use('change', { sql: "INSERT INTO refund(who,amount) VALUES('Ed', 13)", why: 'Price match' });
+  await b.use('change', { sql: "INSERT INTO refund(who,amount) VALUES('Bo', 5)", why: 'Late' });
   await Promise.all([a.stop(), b.stop()]);
-  const brain = `${process.execPath} -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log('Sure! '+JSON.stringify(s.includes('14')?{verdict:'replace',input:{sql:'INSERT INTO refund(who,amount) VALUES(?,?)',params:['Ed',0]},reason:'price is 14'}:{verdict:'keep'})))"`;
+  // With --only-related nobody is asked about Bo.
+  assert.match((await run('undo', f, '1', '--ask', `${process.execPath} -e "process.stdin.resume().on('end',()=>console.log(JSON.stringify({verdict:'drop'})))"`, '--only-related')).out, /1 would not have been done/);
+  assert.match((await run('undo', f, '1', '--ask', `${process.execPath} -e "process.stdin.resume().on('end',()=>console.log(JSON.stringify({verdict:'drop'})))"`)).out, /2 would not have been done/);
+  const brain = `${process.execPath} -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log('Sure! '+JSON.stringify(s.includes('14')&&s.includes('(\\'Ed')?{verdict:'replace',input:{sql:'INSERT INTO refund(who,amount) VALUES(?,?)',params:['Ed',0]},reason:'price is 14'}:{verdict:'keep'})))"`;
   assert.match((await run('undo', f, '1', '--ask', brain, '--apply')).out, /price is 14/);
   assert.deepEqual({ ...new DatabaseSync(f).prepare('SELECT who, amount FROM refund').get() }, { who: 'Ed', amount: 0 });
 });

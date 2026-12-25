@@ -69,12 +69,13 @@ Agents
 Options
   --code file.js   a module exporting "handlers", so actions done by code can run again
   --ask "command"  ask agents again right away: the question goes to stdin, the answer is JSON on stdout
+  --only-related   with --ask: do not ask about decisions that mention nothing that changed, and keep them
   --by, --reason   written down with the repair
   --json           for scripts`;
 
 const OPTIONS = { allowPositionals: true, options: {
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
-  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
+  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
 const { values: o, positionals: [cmd, given, ...rest] } = parsed;
@@ -104,6 +105,7 @@ const shell = (command, text, env = {}) => new Promise((ok, no) => {
   p.stdin.end(text);
 });
 const asker = (command) => command && (async (brief) => {
+  if (o['only-related'] && !brief.related) return { verdict: 'keep', reason: 'Nobody was asked, because it mentions nothing that is different.' };
   const out = await shell(command, question({ brief }));
   try { return JSON.parse(/\{[\s\S]*\}/.exec(out)[0]); } catch { throw new Error(`The --ask command did not answer with JSON: ${out.slice(0, 200)}`); }
 });

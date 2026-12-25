@@ -129,6 +129,9 @@ function related(brief, changes, drift, cols) {
   if (brief.seen.some((s) => s.id === brief.decision.action && 'sawBefore' in s) || changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
   // Of a long answer only the first rows are kept. What is different further on cannot be compared, so it counts.
   if (brief.seen.some((s) => 'sawBefore' in s && [s.saw, s.sawBefore].some((r) => Array.isArray(r) && r.at(-1)?.['…']))) return true;
+  // Whoever looks at one small thing and then acts, acts on that. A refund of 13 does not mention the prices 1 and 14 it was worked out from.
+  const upTo = brief.seen.slice(brief.seen.findLastIndex((s) => s.id !== brief.decision.action && /^\s*(insert|update|delete|replace|merge)\b/i.test(s.did.sql ?? '')) + 1);
+  if (upTo.some((s) => 'sawBefore' in s && [s.saw, s.sawBefore].every((r) => Array.isArray(r) && r.length < 3))) return true;
   const { out, said } = telling(brief.seen), mine = new Map(), { step, input } = brief.decision;
   delete brief.about;
   said(input, mine);
@@ -442,6 +445,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
         if (kept && same(kept.input, input) && differing(brief).every((x) => kept.knew.includes(x))) { brief = because = null; asked = true; return; }
         if (!rethink) { verdict = { verdict: 'hold' }; return; }
         if (step && a.name !== '@effect') brief.kept = instead(old, await (handlers[a.name] ? execute : repeat)(a, old, job, input, true));
+        brief.related = related(brief, old.changes, drift, columnsOf(world));
         const key = 'rethink' + dump(brief);
         const ask = { id: a.id, key, fn: () => rethink(brief) };
         if (!memory.has(key) && world.raw.locks) throw Object.assign(new Error('waiting for an answer'), { question: ask });
