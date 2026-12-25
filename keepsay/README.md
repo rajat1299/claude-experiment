@@ -35,6 +35,16 @@ The two ONNX files come from `onnx-community/kyutai-mimi-ONNX` on Hugging Face (
 | `reader.html`, `src/keep.js` | a small reader, and folding it into one file that works offline |
 | `tools/` | a deliberately bad camera, and the scripts that test the reader against it |
 
+## How well it reads
+
+Everything here is simulated (`tools/camera.py`, `tools/output.py`). No real printer or phone has been tried yet.
+
+- 200 random photos, each with tilt, blur, noise, bad light and usually damage, never used while building the reader: 199 read, 198 of them in full. Median 2.9 seconds in Node on a 4-core machine with four running at once.
+- 186 single-problem photos: 183 read. The three misses each show less than half the picture.
+- No photo in either set gave a wrong voice. Each part of the recording carries a checksum and is dropped if it doesn't match.
+- Phone-quality recordings: a speaker-recognition model matched the rebuilt voice to the right person for 38 of 40. Word errors rose from 3.6% to 7.7%.
+- Mandarin, Arabic, Spanish and Swahili came through with small losses. Hindi lost noticeably more, though the transcriber used to measure it is weak on Hindi too.
+
 ## Credits
 
 Voice model: Mimi by Kyutai, CC BY 4.0. Runtime: ONNX Runtime Web, MIT. The pictures and recordings in `samples/` are credited at the bottom of the page.
