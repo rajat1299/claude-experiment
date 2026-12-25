@@ -80,6 +80,15 @@ function glower(canvas, get) {
 // ---- pictures ----
 const greyOf = (im) => { const n = im.width * im.height, d = im.data, g = new Uint8ClampedArray(n); for (let i = 0; i < n; i++) g[i] = d[i * 4 + 3] < 128 ? 205 : 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2]; return { gray: new Uint8Array(g.buffer), width: im.width, height: im.height }; };
 const grab = (c) => greyOf(c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height));
+/** Draw part of a picture smaller. Safari samples points when it shrinks a lot, which turns strokes black, so go by halves. */
+function shrink(g, src, [x, y, w, h], W, H) {
+  while (w > 2 * W && h > 2 * H) {
+    const c = document.createElement('canvas'); c.width = Math.round(w / 2); c.height = Math.round(h / 2);
+    c.getContext('2d').drawImage(src, x, y, w, h, 0, 0, c.width, c.height);
+    src = c; x = y = 0; w = c.width; h = c.height;
+  }
+  g.imageSmoothingQuality = 'high'; g.drawImage(src, x, y, w, h, 0, 0, W, H);
+}
 // Each print keeps its full-size sheet out of sight; the page shows a copy drawn at a
 // whole or half number of screen dots per stroke, because anything else ripples or goes grey.
 const sheets = new Map();
@@ -93,7 +102,7 @@ function redraw(c, resize = true) {
     box.style.width = c.width / devicePixelRatio + 'px';
   }
   if (!s.width || !s.height) return;
-  const g = c.getContext('2d'); g.clearRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(s, 0, 0, c.width, c.height);
+  const g = c.getContext('2d'); g.clearRect(0, 0, c.width, c.height); shrink(g, s, [0, 0, s.width, s.height], c.width, c.height);
 }
 addEventListener('resize', () => { for (const c of sheets.keys()) redraw(c); });
 const show = (c, image, id) => { c.classList.add('drawn'); const s = sheetOf(c); c.dataset.cells = GRIDS[id].w + 2 * PAD; put(s, image); redraw(c); };
@@ -107,8 +116,7 @@ function toCells(src, id, frame) {
   c.width = w * S; c.height = h * S;
   const g = c.getContext('2d', { willReadFrequently: true });
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(src, ...within(src, w, h, frame), 0, 0, c.width, c.height);
+  shrink(g, src, within(src, w, h, frame), c.width, c.height);
   const d = g.getImageData(0, 0, c.width, c.height).data, rgb = new Uint8Array(w * h * 3), gray = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const s = [0, 0, 0];
@@ -208,7 +216,7 @@ let ruin, clean, reading, stale = false, seed = 7, corner = 0;
     side = hops++ ? Math.round(side * 0.85) : 1600;
     const k = side / Math.max(cv.width, cv.height), small = document.createElement('canvas'), q = small.getContext('2d'), edge = document.createElement('canvas');
     edge.width = cv.width; edge.height = cv.height; edge.getContext('2d').drawImage(cv, 0, 0);
-    small.width = cv.width * k; small.height = cv.height * k; q.fillStyle = '#fff'; q.fillRect(0, 0, small.width, small.height); q.imageSmoothingQuality = 'high'; q.drawImage(cv, 0, 0, small.width, small.height);
+    small.width = cv.width * k; small.height = cv.height * k; q.fillStyle = '#fff'; q.fillRect(0, 0, small.width, small.height); shrink(q, cv, [0, 0, cv.width, cv.height], small.width, small.height);
     const jpg = await new Promise((ok) => small.toBlob(ok, 'image/jpeg', 0.6)), got = await createImageBitmap(jpg);
     g.save(); g.globalCompositeOperation = 'source-over'; g.imageSmoothingQuality = 'high'; g.drawImage(got, 0, 0, cv.width, cv.height);
     g.globalCompositeOperation = 'destination-in'; g.drawImage(edge, 0, 0); g.restore(); // torn edges stay torn
@@ -252,7 +260,7 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
     if (pic) {
       const { w, h } = GRIDS[id()], c = $('crop'), k = 600 / Math.max(w, h);
       c.width = w * k; c.height = h * k; c.hidden = false; $('picHint').hidden = true; $('framing').hidden = false; drop.classList.add('full');
-      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(pic, ...within(pic, w, h, frame), 0, 0, c.width, c.height);
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); shrink(g, pic, within(pic, w, h, frame), c.width, c.height);
     }
     if (voice) {
       const secs = voice.length / RATE, max = longest(), over = secs > max + 0.05;

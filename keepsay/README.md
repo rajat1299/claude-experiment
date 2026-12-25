@@ -55,11 +55,11 @@ Everything here is simulated (`tools/camera.py`, `tools/output.py`). No real pri
 ## What it can't do
 
 - **It hasn't met the real world yet.** Every number above comes from simulated printers, cameras and damage. The likeliest surprises are cheap home printers on plain paper, glossy paper under a lamp, and phones that sharpen or smooth harder than the simulation does.
-- **It has only run in Chromium.** Safari on iPhones should work, and known differences are handled, but nobody has tried it.
+- **It hasn't run on an actual phone.** Making, reading, playing, saving, the camera and the microphone all work in Chromium and in WebKit 2.52, the engine under Safari. The iPhone's own limits (memory, sound, camera quality) are untested.
 - **It rebuilds the voice; it doesn't replay it.** Sixteen numbers, twelve and a half times a second, are turned back into speech by a network. It sounds like the person, but small things such as breath, a room or a laugh can shift. Listen before printing.
 - **It's short.** About 15 seconds in full detail on a 4 × 6, a minute on an 8 × 10.
 - **It needs a reader.** An ordinary camera app shows a picture and nothing else. Give the person this page's address or the one-file reader.
-- **The one-file reader is 100 MB.** It opened and read a photo in seconds in one test here and took half a minute in another.
+- **The one-file reader is 100 MB and needs a computer.** iPhones can't run a saved page from the Files app. It opened and read a photo in seconds in one test here and took half a minute in another.
 - **Anyone who has the picture can hear it.** There's no password.
 - **8 × 10 pictures don't survive chat apps well.** They read at 1600 pixels but not at 1280. The smaller sizes do.
 
