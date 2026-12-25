@@ -2,7 +2,7 @@ import { dump, hash, load } from './codec.js';
 import { Reads } from './reads.js';
 import { columnsOf, corrected, fields, outsideFields } from './fields.js';
 import { Recorder, memoOf, short } from './recorder.js';
-import { differing, plan, recall } from './repair.js';
+import { differing, more, plan, recall } from './repair.js';
 import { pause } from './pause.js';
 import { words } from './sql.js';
 
@@ -383,24 +383,27 @@ export class Retcon {
   }
 
   /** Answer a held decision: `{ verdict: 'keep' }`, `{ verdict: 'drop' }` or `{ verdict: 'replace', input }`. With `preview` it only resolves to the plan. */
-  async decide(id, { verdict, input, reason = null, by = null, preview = false } = {}) {
+  async decide(id, { verdict, input, also = [], reason = null, by = null, preview = false } = {}) {
     const open = (await this.waiting()).find((h) => h.id === Number(id));
     if (!open) throw new Error(`Action ${id} is not waiting for a decision.`);
+    const extra = more(also);
     if (verdict === 'keep') {
       if (preview) return null;
       await this.db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]);
       await this.meta('kept:' + Number(id), dump({ input: (await this.action(id)).input, knew: differing(open.brief) }));
-      return null;
+      if (!also.length) return null;
     }
-    if (verdict !== 'drop' && verdict !== 'replace') throw new Error('Answer keep, drop or replace.');
+    if (!['keep', 'drop', 'replace'].includes(verdict)) throw new Error('Answer keep, drop or replace.');
     if (verdict === 'replace') {
       if (input == null) throw new Error('A replacement needs an input.');
       const { name } = await this.action(id);
       if (name[0] === '@') input = await this.correct(id, input);
       if (name === '@effect') needMessage(input); else if (name !== '@tx' && name !== '@outside' && name[0] === '@') needSql(input);
     }
+    // Somebody nobody told then, for example. It goes right after this one, by the same agent.
+    const me = also.length && await this.action(id), insert = extra.map((x) => ({ ...x, after: Number(id), actor: me.actor, session: me.session, own: true }));
     for (let tries = 0; ; tries++) {
-      const plan = await this.plan(verdict === 'drop' ? { remove: [id] } : { amend: { [id]: input } }, { answer: true });
+      const plan = await this.plan({ ...(verdict === 'drop' ? { remove: [id] } : verdict === 'replace' && { amend: { [id]: input } }), ...(insert.length && { insert }) }, { answer: true });
       if (preview) return { plan };
       // Several agents may be answering at once.
       try { return Object.assign(await plan.apply({ by, reason }), { plan }); } catch (e) { await plan.discard(); if (!e.stale || tries > 20) throw e; }

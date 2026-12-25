@@ -342,7 +342,7 @@ test('--ask answers what is already open, oldest first, and says what an answer 
   const { f, all } = await film();
   await run('amend', f, '1', '{"16 June":"26 June"}', '--apply');
   assert.match((await run('questions', f, '--ask', 'echo {}')).err, /has to print \{"verdict":"keep"\}/);
-  const brain = `${process.execPath} -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(/decided to[^]*16 June/.test(s)?{verdict:'replace',input:{'16 June':'26 June'},reason:'moved'}:{verdict:'keep'})))"`;
+  const brain = `${process.execPath} -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(/decided to[^]*16 June/.test(s.split('After this')[0])?{verdict:'replace',input:{'16 June':'26 June'},reason:'moved'}:{verdict:'keep'})))"`;
   assert.match((await run('questions', f, '--ask', brain)).out, /#3 .*replace\. moved[^]*#4 .*keep[^]*#6 .*replace[^]*waiting to be sent/);
   assert.deepEqual(all('SELECT day FROM shoot'), [['26 June'], ['1 July']]);
   assert.match((await run('outbox', f)).out, /Harbour on 26 June/);

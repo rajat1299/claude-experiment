@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/index.js';
-import { letters, status } from '../src/words.js';
+import { letters, question, status } from '../src/words.js';
 import { byTheRules, schema, state, week } from '../examples/shelter/week.js';
 
 // Decisions by conversation, not by code: whoever is asked gets only what the question says.
@@ -32,4 +32,34 @@ test('a week at the shelter: with every question answered by the rules, it is th
   // Undone, everything is as it was done.
   await (await wrong.plan({ back: 1 })).apply();
   assert.equal((await wrong.amends()).length, 0);
+});
+
+test('people who decide by what they know themselves: only those are asked who would see something else, and one can add what nobody did', async () => {
+  const make = async (weight) => { const rc = await open(':memory:', { schema }); await week(rc, { weight, taste: true }); return rc; };
+  const wrong = await make(4.2), should = await state(await make(42)), asked = new Set(), before = await state(wrong);
+  await wrong.dispatch({ message: async () => {} });
+  await (await wrong.plan({ amend: { 1: { weight_kg: 42 } } }, { rethink: (b) => { asked.add(b.task + b.actor); return byTheRules(b, true); } })).apply();
+  assert.deepEqual([await state(wrong)].map((s) => [...s].sort()), [[...should].sort()]);
+  assert.equal(asked.size, 34);
+  // Edda had nobody to walk on Tuesday, and heard nothing. Now she has Juno.
+  assert.deepEqual((await wrong.amends()).filter((x) => x.type === 'send').map((x) => x.want), [{ to: 'Edda', text: 'Tuesday: you are walking Juno (42 kg).' }]);
+  assert.deepEqual(await wrong.held(), []);
+  await (await wrong.plan({ back: 1 })).apply();
+  assert.deepEqual([...await state(wrong)].sort(), [...before].sort());
+});
+
+test('an answer can add what nobody did then', async () => {
+  const rc = await open(':memory:', { schema: 'CREATE TABLE walk(who TEXT PRIMARY KEY, dog TEXT); CREATE TABLE dog(name TEXT PRIMARY KEY, kg REAL); INSERT INTO dog VALUES(\'Juno\', 4)' });
+  const plan = await rc.session({ actor: 'Planner', session: 'p' });
+  await plan.look('SELECT * FROM dog');
+  await plan.do("INSERT INTO walk VALUES('Bo','Juno')");
+  await plan.send('message', { to: 'Bo', text: 'You walk Juno' });
+  const intake = async (kg) => (await rc.plan({ insert: [{ before: 1, name: '@do', input: { sql: 'UPDATE dog SET kg=?', params: [kg] }, actor: 'Intake' }] })).apply();
+  await intake(42);
+  const [q] = await rc.held();
+  assert.match(question(q), /After this you also did the following[^]*You walk Juno[^]*like telling somebody who was not told/);
+  await assert.rejects(rc.decide(2, { verdict: 'keep', also: [{ text: 'x' }] }), /is a list of/);
+  await rc.decide(2, { verdict: 'replace', input: { who: 'Cy' }, also: [{ kind: 'message', payload: { to: 'Cy', text: 'You walk Juno' } }, { sql: "INSERT INTO walk VALUES('Di',NULL)" }] });
+  await rc.decide(3, { verdict: 'drop' });
+  assert.deepEqual([rc.raw.all('SELECT * FROM walk').rows, (await rc.amends()).map((x) => [x.type, x.want.to]), await rc.held()], [[['Cy', 'Juno'], ['Di', null]], [['send', 'Cy']], []]);
 });

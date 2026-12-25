@@ -123,8 +123,17 @@ export async function recall(db, brief, pos, most = 20) {
     const i = seen.findIndex((s) => (at.get(s.id) ?? pos) > at.get(id));
     seen.splice(i < 0 ? seen.length : i, 0, ...(name !== '@tx' ? [{ id, did, saw }] : error ? [] : did.steps.flatMap((s, part) => (s.sql && !SETTING.test(s.sql) ? [{ id, part, did: s, saw: saw?.[part] ?? null }] : []))));
   }
-  return { ...brief, seen, ...(rest.length > most && { more: rest.length - most }) };
+  // And what this one went on to do, which is asked about by itself where it matters.
+  const later = (await db("SELECT id, input FROM _retcon_log WHERE ended IS NULL AND session=? AND pos > ? AND name IN ('@do','@tx','@effect') AND state = 'ok' ORDER BY pos LIMIT 12", [brief.session, pos])).map(([id, input]) => ({ id, did: load(input) }));
+  return { ...brief, seen, ...(rest.length > most && { more: rest.length - most }), ...(later.length && { later }) };
 }
+
+/** What somebody who is asked again would have done as well: [{ sql, params }] or [{ kind, payload }], as actions. */
+export const more = (also) => also.map((x) => {
+  if (typeof x?.sql === 'string') return { name: '@do', input: { sql: x.sql, params: x.params ?? [] } };
+  if (typeof x?.kind === 'string' && x.payload != null) return { name: '@effect', input: { kind: x.kind, payload: x.payload } };
+  throw new Error('What should have been done as well is a list of {"sql": "…", "params": […]} or {"kind": "email", "payload": {…}}.');
+});
 
 /** The values that tell a changed answer apart from an unchanged one, and the ones a removed step was about: each with the names it had. */
 function telling(seen) {
@@ -211,9 +220,9 @@ async function resolve(rc, db, change) {
     const f = (i + 1) / (change.insert.length + 1);
     const pos = side === 'after' ? row[0] + (next - row[0]) * f : next + (row[0] - next) * f;
     if (pos === row[0] || pos === next) throw new Error('No room left at this point in history.');
-    inserts.push({ id: top + i, rev: -1, pos, ts: a.ts ?? row[1], actor: a.actor ?? 'app', session: a.session ?? null, name: a.name, state: 'ok', tables: [], reads: [], input: a.input ?? null, inserted: true });
+    inserts.push({ id: top + i, rev: -1, pos, ts: a.ts ?? row[1], actor: a.actor ?? 'app', session: a.session ?? null, name: a.name, state: 'ok', tables: [], reads: [], input: a.input ?? null, inserted: true, own: a.own });
   }
-  return { jobs, inserts, patch, pins, calmed };
+  return { jobs, inserts, patch, pins, calmed, free: top + inserts.length };
 }
 
 const clockOf = ({ pins: { $now, $set } }) => ({ ...($now && { $now }), ...($set && { $set }) });
@@ -255,8 +264,10 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
   world ??= await freeze(rc, calm);
   try {
   const db = async (sql, params) => (await world.raw.own(sql, params)).rows;
-  const { jobs, inserts, patch, pins, calmed } = await resolve(rc, db, change);
+  const { jobs, inserts, patch, pins, calmed, free: spare } = await resolve(rc, db, change);
   if (!jobs.size && !inserts.length && !pins.size) throw new Error(change.back == null ? 'Nothing in history matches this change.' : 'Everything is already as it was before that repair.');
+  const grown = new Set(); // who added something to what they had done
+  let free = spare;
   let first = Math.min(...inserts.map((i) => i.pos));
   for (const id of [...jobs.keys(), ...pins.keys()]) first = Math.min(first, (await db('SELECT pos FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0][0]);
   const floor = Number(await rc.meta('floor'));
@@ -492,6 +503,12 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
         count.rethought++;
         reason = verdict.reason ?? null;
         if (verdict.verdict === 'hold') return; // whoever was asked wants a person to look at it
+        if (verdict.also?.length && !grown.has(a.id)) {
+          grown.add(a.id);
+          const next = line[i + 1]?.pos ?? a.pos + 1, add = more(verdict.also).map((x, n, all) => ({ ...a, ...x, id: free++, rev: -1, pos: a.pos + ((next - a.pos) * (n + 1)) / (all.length + 1), state: 'ok', tables: [], reads: [], inserted: true, own: true }));
+          line.splice(i + 1, 0, ...add);
+          left += add.length;
+        }
         if (verdict.verdict === 'replace') input = corrected({ id: a.id, name: a.name, input }, load(dump(verdict.input)), columnsOf(world));
         else if (verdict.verdict !== 'keep' && verdict.verdict !== 'drop') throw new Error(`rethink must answer keep, drop, replace or hold, not "${verdict.verdict}".`);
       };
@@ -566,13 +583,13 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
 
     // An agent acts on what it was told. If this step now answers differently, everything it does next is in question.
     if (a.talk) {
-      const mine = step ? viewed(a, input, { ...old, state: a.state }, now) : [];
+      const mine = !step ? [] : a.own ? viewed(a, input, now, now) : viewed(a, input, { ...old, state: a.state }, now);
       if (step && job?.type === 'amend' && !job.back && !answer && a.state === 'ok' && now.state === 'ok') for (const s of mine) {
         const was = s.part == null ? old.input : old.input.steps?.[s.part];
         if (was && !same(was, s.did)) { s.was = was; doubt.add(a.talk); }
       }
       if (step) context.set(a.talk, [...context.get(a.talk) ?? [], ...mine]);
-      if (now.state !== 'removed' && !(a.state !== 'removed' && same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.talk)) {
+      if (!a.own && now.state !== 'removed' && !(a.state !== 'removed' && same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.talk)) {
         const n = a.name === '@tx' ? (old.result ?? []).findIndex((r, i) => !same(r, now.result?.[i])) : -1, at = n < 0 ? null : n;
         unsettled.set(a.talk, { action: a.id, because: because ?? { ...input?.steps?.[at] ?? { sql: input?.sql, params: input?.params }, before: at == null ? old.result : old.result[at], after: at == null ? now.result : now.result?.[at], from: [a.id] } });
       }

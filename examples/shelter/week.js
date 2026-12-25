@@ -2,7 +2,7 @@
  * One week at an animal shelter. Every job is a short conversation of its own: a few looks, then a decision by the rules
  * in RULES.md. The rules are code here, so there is a right answer: the same week with the right weight from the start.
  */
-import { rng } from '../../src/codec.js';
+import { hash, rng } from '../../src/codec.js';
 
 export const schema = `
 CREATE TABLE animal(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, species TEXT NOT NULL, weight_kg REAL NOT NULL, allergy TEXT, arrived TEXT NOT NULL);
@@ -31,23 +31,27 @@ const SIZES = ['small', 'medium', 'large'];
 const ANIMAL = 'SELECT name, species, weight_kg, allergy FROM animal WHERE name=?';
 const FREE = "SELECT id, size FROM pen WHERE id NOT IN (SELECT pen FROM stay) ORDER BY id";
 
-/** The jobs. `look` gives rows, `act` and `send` are what a job decides to do. */
-export const jobs = {
+/**
+ * The jobs. `look` gives rows, `act` and `send` are what a job decides to do.
+ * With `taste`, people know things that are written down nowhere: who gets along with whom, and who should get a little less.
+ */
+const liking = (a, b) => hash(`${a}/${b}`) % 1000, first = (list) => list[0], best = (a, name) => (list) => list.toSorted((x, y) => liking(a, name(x)) - liking(a, name(y)))[0];
+export const jobsOf = (taste = false) => ({
   async Vet({ look, act }, { name, day }) {
     const [a] = await look(ANIMAL, [name]);
-    await act("INSERT INTO dose(animal, day, drug, mg) VALUES(?,?,'wormer',?)", [name, day, dose(a)], `Wormer for ${name}`);
+    await act("INSERT INTO dose(animal, day, drug, mg) VALUES(?,?,'wormer',?)", [name, day, taste ? Math.max(10, dose(a) + 10 * (liking('Vet', name) % 3 - 1)) : dose(a)], `Wormer for ${name}`);
   },
   async Pens({ look, act, send }, { name, day }) {
     const [a] = await look(ANIMAL, [name]), free = await look(FREE);
     const least = a.weight_kg < 10 ? 0 : a.weight_kg < 25 ? 1 : 2;
-    const pen = SIZES.slice(least).map((s) => free.find((p) => p.size === s)).find(Boolean);
+    const pen = SIZES.slice(least).map((s) => (taste ? best(name, (p) => p.id) : first)(free.filter((p) => p.size === s))).find(Boolean);
     if (pen) await act('INSERT INTO stay(animal, pen, since) VALUES(?,?,?)', [name, pen.id, day], `A pen for ${name}`);
     else await send('Foster home', `No pen for ${name} (${a.weight_kg} kg). Please take ${name} home tonight.`, `${name} needs a foster home`);
   },
   async Kitchen({ look, act, send }, { name, day }) {
     if (name) {
       const [a] = await look(ANIMAL, [name]);
-      return act('INSERT INTO diet(animal, food, grams) VALUES(?,?,?)', [name, a.allergy === 'chicken' ? 'turkey' : 'chicken', grams(a)], `Food for ${name}`);
+      return act('INSERT INTO diet(animal, food, grams) VALUES(?,?,?)', [name, a.allergy === 'chicken' ? 'turkey' : 'chicken', taste ? grams(a) + 10 * (liking('Kitchen', name) % 5) : grams(a)], `Food for ${name}`);
     }
     const all = await look('SELECT food, sum(grams) AS grams FROM diet GROUP BY food ORDER BY food');
     if (!all.length) return;
@@ -57,27 +61,28 @@ export const jobs = {
   async Walks({ look, act, send }, { day }) {
     const dogs = await look("SELECT name, weight_kg FROM animal WHERE species='dog' ORDER BY name"), people = await look('SELECT name, max_kg FROM volunteer ORDER BY name');
     const taken = new Set(), plan = [];
-    for (const p of people) { const d = dogs.find((x) => !taken.has(x.name) && x.weight_kg <= p.max_kg); if (d) { taken.add(d.name); plan.push([p.name, d]); } }
+    for (const p of people) { const d = (taste ? best(p.name, (x) => x.name) : first)(dogs.filter((x) => !taken.has(x.name) && x.weight_kg <= p.max_kg)); if (d) { taken.add(d.name); plan.push([p.name, d]); } }
     await act(`INSERT INTO walk(day, volunteer, animal) VALUES${plan.map(() => '(?,?,?)').join(',')}`, plan.flatMap(([p, d]) => [day, p, d.name]), `Who walks whom on ${day}`);
     for (const [p, d] of plan) await send(p, `${day}: you are walking ${d.name} (${d.weight_kg} kg).`, `Tell ${p}`);
   },
   async Matching({ look, act, send }, { family, day, next }) {
     const [f] = await look('SELECT name, species, max_kg FROM family WHERE name=?', [family]);
-    const [a] = await look('SELECT id, name, weight_kg FROM animal WHERE species=? AND weight_kg<=? AND name NOT IN (SELECT animal FROM match) ORDER BY id LIMIT 1', [f.species, f.max_kg]);
+    const a = (taste ? best(family, (x) => x.name) : first)(await look(`SELECT id, name, weight_kg FROM animal WHERE species=? AND weight_kg<=? AND name NOT IN (SELECT animal FROM match) ORDER BY id${taste ? '' : ' LIMIT 1'}`, [f.species, f.max_kg]));
     if (!a) return;
     await act('INSERT INTO match(family, animal, day) VALUES(?,?,?)', [family, a.name, next], `Someone for ${family}`);
     await send(family, `We would like you to meet ${a.name} (${a.weight_kg} kg). Come by on ${next}.`, `Invite ${family}`);
   },
-};
+});
 
 /** The whole week. `weight` is what Intake writes down for Juno. */
-export async function week(rc, { weight, at = Date.UTC(2026, 11, 7, 7) }) {
+export async function week(rc, { weight, taste, at = Date.UTC(2026, 11, 7, 7) }) {
   const rand = rng(20), pick = (lo, hi) => Math.round((lo + rand() * (hi - lo)) * 10) / 10;
   const animals = NAMES.map((name, i) => {
     const species = i && rand() < 0.3 ? 'cat' : 'dog', kg = species === 'cat' ? pick(2.5, 7) : rand() < 0.45 ? pick(3, 10) : rand() < 0.6 ? pick(10, 25) : pick(25, 50);
     return { name, species, weight: i ? kg : weight, allergy: rand() < 0.2 ? 'chicken' : null };
   });
   const families = ['Family Ito', 'Family Berg', 'Family Okafor', 'Family Lind', 'Family Costa', 'Family Ryan', 'Family Sato', 'Family Novak', 'Family Haddad'];
+  const jobs = jobsOf(taste);
   let ts = at, task = 0;
   const tick = () => (ts += 7 * 60e3);
   const run = async (actor, given) => {
@@ -108,10 +113,10 @@ export async function week(rc, { weight, at = Date.UTC(2026, 11, 7, 7) }) {
 const table = (r) => (r.v ? r : Array.isArray(r) ? { c: Object.keys(r[0] ?? {}), v: r.map(Object.values) } : { c: r.columns, v: r.rows });
 
 /** Somebody who follows the rules to the letter answers the questions: the job is done over with the answers as they are now. */
-export async function byTheRules(b) {
+export async function byTheRules(b, taste) {
   const seen = [...b.seen], plan = [];
   let n = 0;
-  const job = jobs[b.actor];
+  const job = jobsOf(taste)[b.actor];
   const gone = Symbol('not seen');
   try {
     await job({
@@ -122,7 +127,9 @@ export async function byTheRules(b) {
   } catch (e) { if (e === gone) return { verdict: 'hold' }; throw e; }
   const d = b.decision, message = d.step === 'effect';
   const mine = plan.filter((p) => ('payload' in p.input) === message), same = message ? mine.find((p) => p.input.payload.to === d.input.payload.to) : mine[0];
-  return same ? { verdict: 'replace', input: same.input, reason: 'By the rules' } : { verdict: 'drop', reason: 'By the rules' };
+  // Whoever plans the walks also tells everyone who has one, and now somebody has who had none.
+  const told = [d.input, ...(b.later ?? []).map((s) => s.did)].map((x) => x.payload?.to ?? null), also = message ? [] : plan.filter((p) => p.input.payload && !told.includes(p.input.payload.to)).map((p) => ({ kind: 'message', payload: p.input.payload }));
+  return same ? { verdict: 'replace', input: same.input, reason: 'By the rules', ...(also.length && { also }) } : { verdict: 'drop', reason: 'By the rules' };
 }
 
 /** All rows, and all messages as they should be. Two weeks are the same if these are. */

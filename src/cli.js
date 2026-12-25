@@ -46,6 +46,7 @@ Afterwards
                                          '{"2.sql": "…"}' replaces the second statement of several, and - reads it from stdin
                                          several numbers can get the same: 30 31 32 '{"Friday": "Saturday"}'
                                          (what was done by code needs --code to be done differently)
+                                         --also '[{"kind": "email", "payload": {…}}]' adds something nobody did then
   retcon decide app.db unrelated keep             keep every decision that mentions nothing that changed
   retcon letters app.db [--with "command"]   messages that went out and no longer match what should have been said;
                                          the command gets each as JSON, and those it succeeds for are settled
@@ -79,7 +80,7 @@ Options
 
 const OPTIONS = { allowPositionals: true, options: {
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
-  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, not: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
+  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, not: { type: 'boolean' }, also: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
 const { values: o, positionals: [cmd, given, ...rest] } = parsed;
@@ -108,10 +109,11 @@ const shell = (command, text, env = {}) => new Promise((ok, no) => {
 });
 const asker = (command) => command && (async (brief) => {
   if (o['only-related'] && !brief.related) return { verdict: 'keep', reason: 'Nobody was asked, because it mentions nothing that is different.' };
-  const out = await shell(command, question({ brief }));
+  // For a program that answers, the same as JSON. One variable cannot be longer than this on Linux.
+  const whole = json(brief), out = await shell(command, question({ brief }), whole.length < 1e5 ? { RETCON_QUESTION: whole } : {});
   let answer;
   try { answer = JSON.parse(/\{[\s\S]*\}/.exec(out)[0]); } catch { /* said below */ }
-  if (!['keep', 'drop', 'replace'].includes(answer?.verdict)) throw new Error(`The --ask command has to print {"verdict":"keep"}, {"verdict":"drop"} or {"verdict":"replace","input":{…}}. It printed: ${clip(out, 200) || 'nothing'}`);
+  if (!['keep', 'drop', 'replace', 'hold'].includes(answer?.verdict)) throw new Error(`The --ask command has to print {"verdict":"keep"}, {"verdict":"drop"}, {"verdict":"replace","input":{…}} or {"verdict":"hold"} to leave it for a person. It printed: ${clip(out, 200) || 'nothing'}`);
   return answer;
 });
 
@@ -224,7 +226,7 @@ const commands = {
         if (!h) break;
         seen.add(h.id + dump(h.brief.seen));
         const answer = await ask(h.brief);
-        await rc.decide(h.id, { ...answer, by: h.actor });
+        if (answer.verdict !== 'hold') await rc.decide(h.id, { ...answer, by: h.actor });
         done.push({ id: h.id, ...answer });
         if (!o.json) console.log(`#${h.id}  ${h.actor}: ${answer.verdict}${answer.reason ? `. ${answer.reason}` : ''}`);
       }
@@ -248,6 +250,8 @@ const commands = {
     const given = ['keep', 'drop'].includes(answer) ? { verdict: answer } : fromJson(answer, 'The new input');
     const verdict = given?.verdict ? given : { verdict: 'replace', input: given };
     const before = await rc.held(), ids = which[0] === 'unrelated' ? before.filter((h) => h.brief?.related === false).map((h) => h.id) : which.map(id);
+    if (o.also) verdict.also = fromJson(o.also, '--also');
+    if (ids.length > 1 && verdict.also) throw new Error('--also goes with one decision at a time.');
     if (ids.length > 1 && verdict.verdict === 'replace' && ['sql', 'steps', 'payload'].some((k) => k in Object(verdict.input))) throw new Error('A whole new input can only be for one action. For several, give the values or words that change.');
     // Nothing is decided unless all of them can be.
     const odd = ids.filter((n) => !before.some((h) => h.id === n));
