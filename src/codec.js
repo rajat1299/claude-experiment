@@ -24,6 +24,9 @@ const dec = (_, v) => {
   return v;
 };
 
+/** JSON for people and other programs. Whole numbers that JavaScript cannot hold go as text. */
+export const json = (v, space) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? String(x) : x instanceof Uint8Array ? `x'${Array.from(x, (b) => b.toString(16).padStart(2, '0')).join('')}'` : x), space);
+
 /** Canonical text for a value. Two values are "the same" to Retcon when their text is the same. */
 export const dump = (v) => (v === undefined ? 'null' : JSON.stringify(v, enc));
 export const load = (s) => (s == null ? null : JSON.parse(s, dec));

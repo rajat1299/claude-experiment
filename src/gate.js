@@ -3,6 +3,7 @@ import { openPg, reader } from './drivers/pg.js';
 import { reopen } from './index.js';
 import { Recorder, short, told } from './recorder.js';
 import { matters } from './reads.js';
+import { settingsIn } from './pgworld.js';
 import { load } from './codec.js';
 import { pause } from './pause.js';
 import { words } from './sql.js';
@@ -18,7 +19,7 @@ import { words } from './sql.js';
  */
 
 const EMPTY = Buffer.alloc(0);
-const i16 = (n) => { const b = Buffer.alloc(2); b.writeInt16BE(n); return b; }, i32 = (n) => { const b = Buffer.alloc(4); b.writeInt32BE(n); return b; };
+const i16 = (n) => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; }, i32 = (n) => { const b = Buffer.alloc(4); b.writeInt32BE(n); return b; };
 const z = (s) => Buffer.from(s + '\0');
 const frame = (type, ...parts) => { const body = Buffer.concat(parts); return Buffer.concat([Buffer.from(type), i32(body.length + 4), body]); };
 const cstr = (b, at) => { const end = b.indexOf(0, at); return [b.toString('utf8', at, end), end + 1]; };
@@ -63,20 +64,26 @@ const CONTROL = /^(begin|start|commit|end|rollback|abort|savepoint|release)$/;
 /** Settings that decide how something looks to this one client, and do not change what a statement means. */
 const LOOKS = /^(application_name|client_\w+|datestyle|intervalstyle|bytea_output|extra_float_digits|\w+_timeout|jit\w*|options|user|database|replication|_pq_\..*)$/i;
 
+const access = (rest) => (/read only/.test(rest) ? true : /read write/.test(rest) ? false : null);
+/** These cannot be part of a transaction, whatever else is in the same message. */
+const ALONE = /^\s*(vacuum|cluster|checkpoint|discard|call|do|alter\s+(system|database)|(create|drop)\s+(database|tablespace|subscription)|(create|drop|reindex)\b.*\bconcurrently|reindex\s+(\(.*?\)\s*)?(schema|database|system))\b/is;
+
 /** What kind of statement is this? */
 function sort(sql) {
-  const w = words(sql).slice(0, 8), [a, b, c] = w.map((x) => x.low), rest = w.map((x) => x.low).join(' ');
+  const w = words(sql).filter((x) => x.t !== ';').slice(0, 8), [a, b, c] = w.map((x) => x.low), rest = w.map((x) => x.low).join(' ');
   if (!a) return { kind: 'empty' };
   if (/^(rollback|commit) prepared|^prepare transaction/.test(rest)) return { kind: 'no', why: 'Two-phase commit is not supported through Retcon.' };
   if (/^set (session |local )?(role|session authorization)|^reset (role|session)/.test(rest)) return { kind: 'no', why: 'SET ROLE is not supported through Retcon: connect as the user that owns the tables.' };
   if (/\b(retcon|session_replication_role)\b/.test(rest) && /^(set|reset)$/.test(a)) return { kind: 'no', why: 'Retcon needs this setting for itself.' };
+  if (/^set (session |local )?(client_encoding|names)\b/.test(rest) && !/utf-?8|unicode|default/i.test(sql)) return { kind: 'no', why: 'Retcon only speaks UTF8.' };
+  if (/^set (session |local )?datestyle\b/.test(rest) && !/iso|default/i.test(sql)) return { kind: 'no', why: 'Retcon needs dates in ISO style.' };
   if (CONTROL.test(a)) {
     if (/\bchain$/.test(rest) && !/\bno chain$/.test(rest)) return { kind: 'no', why: 'AND CHAIN is not supported through Retcon.' };
     const to = a === 'rollback' && /\bto\b/.test(rest), last = w.at(-1).t;
     if (to || a === 'savepoint' || a === 'release') return { kind: 'mark', verb: to ? 'ROLLBACK TO' : a.toUpperCase(), name: last[0] === '"' ? last.slice(1, -1).replaceAll('""', '"') : last.toLowerCase() };
-    return { kind: /^(begin|start)$/.test(a) ? 'begin' : /^(commit|end)$/.test(a) ? 'commit' : 'rollback', only: /read only/.test(rest) };
+    return { kind: /^(begin|start)$/.test(a) ? 'begin' : /^(commit|end)$/.test(a) ? 'commit' : 'rollback', only: access(rest) };
   }
-  if (a === 'set' && (b === 'transaction' || (b === 'session' && c === 'characteristics'))) return { kind: 'mode', only: /read only/.test(rest) ? true : /read write/.test(rest) ? false : null, all: b === 'session' };
+  if (a === 'set' && b === 'transaction') return { kind: 'mode', only: access(rest) };
   if (DATA.test(a)) return { kind: 'data' };
   return { kind: 'other', verb: a, second: b };
 }
@@ -97,7 +104,7 @@ function underneath(sql) {
 /** One client, with its own connection to the real server. */
 class Guest {
   constructor(socket, gate) {
-    Object.assign(this, { socket, gate, inbox: [], wanted: null, out: [], statements: new Map(), portals: new Map(), tx: null, block: false, skipping: false, readOnly: false, tracked: new Set(), names: new Map() });
+    Object.assign(this, { socket, gate, inbox: [], wanted: null, out: [], statements: new Map(), portals: new Map(), tx: null, block: false, skipping: false, readOnly: false, only: null, told: {}, tracked: new Set(), names: new Map() });
     let frames = new Frames(true), started = false;
     socket.setNoDelay(true);
     socket.on('data', (d) => {
@@ -139,7 +146,7 @@ class Guest {
         try { await this.message(t, body); } catch (e) {
           if (this.raw.lost) throw e;
           await this.stumble(e);
-          if (t !== 'Q' && t !== 'S') this.skipping = true; else this.ready();
+          if (!/^[QSF]$/.test(t)) this.skipping = true; else this.ready();
         }
       }
     } catch (e) { this.send(failure({ message: e.message, code: e.code, severity: 'FATAL' })); this.flush(); } finally {
@@ -148,7 +155,10 @@ class Guest {
     }
   }
 
-  ready() { this.send(frame('Z', Buffer.from(this.block ? (this.tx?.failed ? 'E' : 'T') : 'I'))); }
+  ready() {
+    for (const [k, v] of Object.entries(this.raw.params)) if (this.told[k] !== v) this.send(frame('S', z(k), z(this.told[k] = v)));
+    this.send(frame('Z', Buffer.from(this.block ? (this.tx?.failed ? 'E' : 'T') : 'I')));
+  }
 
   /** Greeting. The real server decides who may come in: whatever name and password the client gives are passed on to it. */
   async hello() {
@@ -183,17 +193,29 @@ class Guest {
     this.name = asked.application_name || asked.user;
     const given = Object.entries(asked).filter(([k]) => !/^(user|database|options|replication|_pq_\..*)$/.test(k));
     for (const m of (asked.options ?? '').matchAll(/(?:-c\s*|--)([\w.]+)=((?:\\.|[^\s\\])*)/g)) given.push([m[1], m[2].replace(/\\(.)/g, '$1')]);
-    await raw.exec("SET application_name TO ''");
-    for (const [k, v] of given) { if (/^(retcon\.|session_replication_role)/i.test(k)) continue; if (/^search_path$/i.test(k)) { world.path = v; this.tracked.add('search_path'); continue; } await raw.all('SELECT set_config($1,$2,false)', [k, v]); if (!LOOKS.test(k)) this.tracked.add(k.toLowerCase()); }
+    this.wishes = given.filter(([k]) => !/^(retcon\.|session_replication_role)/i.test(k));
+    await this.fresh();
     if (!/^utf-?8$/i.test(raw.params.client_encoding)) throw oops('22023', 'Retcon only speaks UTF8. Set client_encoding to UTF8.');
     await this.settings();
     client.on('notification', (m) => { this.send(frame('A', i32(m.processId), z(m.channel), z(m.payload ?? ''))); this.flush(); });
     client.on('error', () => this.socket.destroy());
-    this.send(frame('R', i32(0)), ...Object.entries(raw.params).map(([k, v]) => frame('S', z(k), z(v))), frame('K', i32(client.processID), i32(client.secretKey)));
+    this.send(frame('R', i32(0)), frame('K', i32(client.processID), i32(client.secretKey)));
     this.alone = new Set(await this.rc.programs());
     this.conversation = crypto.randomUUID().slice(0, 8);
+    for (const [t, why] of world.unwatched) this.send(frame('N', z('SWARNING'), z('VWARNING'), z('C01000'), z(`MRetcon does not watch ${t}, because ${why}. What is written there cannot be repaired.`), Buffer.alloc(1)));
     this.ready();
     return true;
+  }
+
+  /** Settings as they are when a client has just come in. */
+  async fresh() {
+    const { raw, world } = this.rc;
+    await raw.exec("SET datestyle TO 'ISO'; SET intervalstyle TO 'postgres'; SET bytea_output TO 'hex'; SET extra_float_digits TO 1; SET application_name TO ''");
+    for (const [k, v] of this.wishes) {
+      if (/^search_path$/i.test(k)) { world.path = v; this.tracked.add('search_path'); continue; }
+      await raw.all('SELECT set_config($1,$2,false)', [k, v]);
+      if (!LOOKS.test(k)) this.tracked.add(k.toLowerCase());
+    }
   }
 
   /** Who is this, and which conversation is it? `Planner/monday` is Planner, and all of monday is one conversation, over as many connections as it takes. */
@@ -204,14 +226,15 @@ class Guest {
 
   /** Do something as the client would, and notice when it moves to another search_path. */
   async as(sql, fn) {
-    const { world } = this.rc, moves = /search_path/i.test(sql);
+    const { world } = this.rc, all = /^\s*(reset|discard)\s+all\b/i.test(sql), moves = all || /search_path/i.test(sql);
     if (moves && world.path == null) { world.homePath ??= await this.path(); world.path = world.homePath; }
     try { return await world.as(fn); } finally {
       if (moves) {
         const now = world.moved ?? world.path;
         world.path = now === world.homePath ? null : now;
         world.moved = null;
-        if (this.tx && /^\s*set\s+local/i.test(sql)) this.tx.local = true;
+        if (this.tx && /^\s*set\s+local|,\s*'?t(rue)?'?\s*\)/i.test(sql)) this.tx.local = true;
+        if (all) await this.fresh();
       }
     }
   }
@@ -221,13 +244,14 @@ class Guest {
   async settings() {
     this.changed = false;
     this.set = {};
-    for (const n of this.tracked) if (n === 'search_path') { if (this.rc.world.path != null) this.set[n] = this.rc.world.path; } else { const v = (await this.raw.all('SELECT current_setting($1, true)', [n])).rows[0][0]; if (v != null) this.set[n] = v; }
-    this.rc.world.zone = this.raw.params.TimeZone;
+    for (const n of new Set([...this.tracked, ...this.rc.world.sets])) if (n === 'search_path') { if (this.rc.world.path != null) this.set[n] = this.rc.world.path; } else { const v = (await this.raw.all('SELECT current_setting($1, true)', [n])).rows[0][0]; if (v != null) this.set[n] = v; }
+    this.readOnly = (await this.raw.all("SELECT current_setting('default_transaction_read_only')")).rows[0][0] === 'on';
     if (!/^ISO/.test(this.raw.params.DateStyle)) throw oops('0A000', 'Retcon needs dates in ISO style.');
   }
-  /** Notice settings that a statement changes. */
+  /** Notice settings that a statement makes. */
   notice(sql) {
-    for (const m of sql.matchAll(/^\s*(?:re)?set\s+(?:session\s+|local\s+)?(time\s+zone|"?[\w.]+"?)|set_config\s*\(\s*'([\w.]+)'/gi)) { const n = (m[2] ?? m[1]).replaceAll('"', '').toLowerCase(); this.changed = true; if (!LOOKS.test(n)) this.tracked.add(/^time/.test(n) ? 'timezone' : n); }
+    for (const n of settingsIn(sql)) { this.changed = true; if (!LOOKS.test(n)) this.tracked.add(n); }
+    if (/^\s*(reset|discard)\s+all\b|^\s*set\s+session\s+characteristics/i.test(sql)) this.changed = true;
   }
 
   /** Something went wrong. Say so, and leave the transaction in the state that PostgreSQL would. */
@@ -246,6 +270,15 @@ class Guest {
       await this.end();
       return this.ready();
     }
+    if (t === 'F') {
+      // Large objects, the old way.
+      if (this.tx?.failed) throw oops('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
+      if (!this.tx) await this.open();
+      await this.guard(() => this.wire([frame('F', b)], (t, _, whole) => this.send(Buffer.from(whole))));
+      await this.unseen('It called a function directly, as large objects do.');
+      await this.end();
+      return this.ready();
+    }
     if (t === 'S') { this.skipping = false; await this.end(); return this.ready(); }
     if (t === 'H') return this.flush();
     if (t === 'P') return this.parse(b);
@@ -255,7 +288,7 @@ class Guest {
       const [name, at] = cstr(b, 0), p = this.portals.get(name);
       if (!p) return this.pass(b, 'E');
       if (p.left) return this.more(p, b.readInt32BE(at));
-      return this.perform({ ...p.statement, portal: p, max: b.readInt32BE(at), single: false });
+      return this.perform({ ...p.statement, portal: p, max: b.readInt32BE(at), single: this.inbox.find(([t]) => !/^[CH]$/.test(t))?.[0] === 'S' });
     }
     if (t === 'C') {
       const name = cstr(b, 1)[0];
@@ -271,12 +304,15 @@ class Guest {
 
   // Prepared statements. They get names of their own on the real server, because Retcon uses the nameless one all the time.
   async parse(b) {
-    const [name, at] = cstr(b, 0), [sql, from] = cstr(b, at), types = Array.from({ length: b.readInt16BE(from) }, (_, i) => b.readUInt32BE(from + 2 + i * 4));
+    const [name, at] = cstr(b, 0), [sql, from] = cstr(b, at), types = Array.from({ length: b.readUInt16BE(from) }, (_, i) => b.readUInt32BE(from + 2 + i * 4));
     const s = { sql, sort: sort(sql), types: [], text: sql };
     if (name && this.statements.has(name)) throw oops('42P05', `prepared statement "${name}" already exists`);
     this.refuse(s.sort);
+    if (statements(sql).length > 1) throw oops('42601', 'cannot insert multiple commands into a prepared statement');
     if (/^(data|other)$/.test(s.sort.kind)) {
       const key = `${types.join()} ${this.rc.world.path} ${sql}`;
+      // What * stands for may have changed since.
+      if (!this.tx && this.names.has(key) && sql.includes('*') && await this.rc.world.version() !== this.rc.schemaVersion) await this.look();
       Object.assign(s, this.names.get(key) ?? await this.prepare(sql, types));
       if (s.sort.kind === 'data') this.names.set(key, { on: s.on, types: s.types, row: s.row, oids: s.oids, text: s.text });
     }
@@ -289,7 +325,7 @@ class Guest {
     const learn = async (name, given) => {
       const got = {};
       await this.guard(() => this.rc.world.as(() => this.wire([frame('P', z(name), z(sql), i16(given.length), ...given.map(i32)), frame('D', Buffer.from('S'), z(name)), frame('S')], (t, b) => {
-        if (t === 't') got.types = Array.from({ length: b.readInt16BE(0) }, (_, i) => b.readUInt32BE(2 + i * 4));
+        if (t === 't') got.types = Array.from({ length: b.readUInt16BE(0) }, (_, i) => b.readUInt32BE(2 + i * 4));
         if (t === 'T') got.row = b;
       })));
       return { types: got.types ?? [], row: got.row ?? null, oids: got.row ? columns(got.row).map((c) => c.oid) : [] };
@@ -311,9 +347,9 @@ class Guest {
   bind(b) {
     const [portal, a] = cstr(b, 0), [name, at] = cstr(b, a), s = this.statements.get(name);
     if (!s) throw oops('26000', `prepared statement "${name}" does not exist`);
-    const shorts = (p) => [Array.from({ length: b.readInt16BE(p) }, (_, i) => b.readInt16BE(p + 2 + i * 2)), p + 2 + b.readInt16BE(p) * 2];
+    const shorts = (p) => [Array.from({ length: b.readUInt16BE(p) }, (_, i) => b.readInt16BE(p + 2 + i * 2)), p + 2 + b.readUInt16BE(p) * 2];
     let [formats, p] = shorts(at);
-    const n = b.readInt16BE(p), values = [];
+    const n = b.readUInt16BE(p), values = [];
     p += 2;
     for (let i = 0; i < n; i++) { const len = b.readInt32BE(p); p += 4; if (len < 0) values.push(null); else { values.push(b.subarray(p, p + len)); p += len; } }
     if (s.on && n !== s.types.length) throw oops('08P01', `bind message supplies ${n} parameters, but prepared statement "${name}" requires ${s.types.length}`);
@@ -341,11 +377,11 @@ class Guest {
     this.refuse(k);
     if (this.tx?.failed && !/^(rollback|commit)$/.test(k.kind) && k.verb !== 'ROLLBACK TO') throw oops('25P02', 'current transaction is aborted, commands ignored until end of transaction block');
     if (k.kind === 'empty') return this.send(frame('I'));
-    if (k.kind === 'begin') { if (!this.block && this.tx) await this.finish(); this.block = true; this.only = k.only; return this.send(done('BEGIN')); }
-    if (k.kind === 'mode') { if (k.only != null) { if (k.all) this.readOnly = k.only; else this.only = k.only; } return this.send(done('SET')); }
+    if (k.kind === 'begin') { this.block = true; this.only = k.only; return this.send(done('BEGIN')); }
+    if (k.kind === 'mode') { this.only = k.only ?? this.only; return this.send(done('SET')); }
     if (k.kind === 'commit' || k.kind === 'rollback') {
       const bad = k.kind === 'rollback' || this.tx?.failed;
-      try { if (this.tx) await (bad ? this.leave() : this.finish()); } finally { this.block = false; this.only = false; this.portals.clear(); }
+      try { if (this.tx) await (bad ? this.leave() : this.finish()); } finally { this.block = false; this.only = null; this.portals.clear(); }
       return this.send(done(bad ? 'ROLLBACK' : 'COMMIT'));
     }
     if (k.kind === 'mark') {
@@ -356,14 +392,14 @@ class Guest {
       this.tx.failed = false;
       return this.send(done(k.verb === 'ROLLBACK TO' ? 'ROLLBACK' : k.verb));
     }
-    this.notice(s.sql);
     if (k.verb === 'deallocate' || k.verb === 'discard') {
       const last = words(s.sql).filter((x) => x.t !== ';').at(-1), name = last.t[0] === '"' ? last.t.slice(1, -1) : last.low;
       if (this.statements.delete(name)) return this.send(done('DEALLOCATE'));
       if (name === 'all') { this.statements.clear(); this.names.clear(); this.changed = true; this.raw.client.connection.parsedStatements = {}; }
     }
-    if (k.kind === 'other' && k.verb !== 'copy' && !this.tx && !this.block) {
+    if (k.kind === 'other' && k.verb !== 'copy' && !this.tx && !this.block && (s.single || ALONE.test(s.sql))) {
       // Settings, changes to the schema, maintenance. Much of it is not even allowed in a transaction, and none of it is an action.
+      this.notice(s.sql);
       const r = await this.as(s.sql, () => this.relay(s));
       if (r.error) throw r.error;
       this.send(...r.frames);
@@ -371,6 +407,7 @@ class Guest {
       return;
     }
     if (!this.tx) await this.open();
+    this.notice(s.sql);
     this.answer(s, await this.follow(s));
   }
 
@@ -401,7 +438,7 @@ class Guest {
         for (const [t, body, whole] of into.push(d)) {
           if (t === 'Z') { off(); return ok(); }
           if (t === 'E') error = Object.assign(errorIn(body), { frame: Buffer.from(whole) });
-          else if (t === 'S') { const [k, n] = cstr(body, 0); this.raw.params[k] = cstr(body, n)[0]; this.send(Buffer.from(whole)); } else each(t, body, whole);
+          else if (t === 'S') { const [k, n] = cstr(body, 0); this.raw.params[k] = cstr(body, n)[0]; } else each(t, body, whole);
         }
       };
       const off = () => { stream.off('data', data); stream.off('close', lost); for (const f of others) stream.on('data', f); };
@@ -455,7 +492,13 @@ class Guest {
 
   /** Values in PostgreSQL's binary forms, as text. The server knows how, so it is asked. */
   async spell(cells) {
-    const out = [];
+    const out = [], rows = cells.filter((c) => c.oid === RECORD);
+    if (rows.length) {
+      // A row without a type of its own cannot be sent back as it is, but its parts can.
+      const parts = rows.map((c) => insideOf(c.v)), flat = parts.flat().filter((c) => c.v), text = new Map((await this.spell(flat)).map((v, i) => [flat[i], v]));
+      const said = new Map(rows.map((c, i) => [c, `(${parts[i].map((p) => { const v = text.get(p); return v == null ? '' : v === '' || /[\s"\\(),]/.test(v) ? `"${v.replaceAll('\\', '\\\\').replaceAll('"', '""')}"` : v; }).join()})`])), rest = cells.filter((c) => !said.has(c)), others = await this.spell(rest);
+      return cells.map((c) => said.get(c) ?? others[rest.indexOf(c)]);
+    }
     for (let i = 0; i < cells.length; i += 1000) {
       const some = cells.slice(i, i + 1000);
       await this.guard(() => this.wire([
@@ -470,7 +513,9 @@ class Guest {
   async plain(r) {
     const rows = r.rows.map(cellsOf), odd = [];
     for (const [y, row] of rows.entries()) for (const [x, v] of row.entries()) if (v && r.fields[x].binary) odd.push({ y, x, v, oid: r.fields[x].oid });
-    if (odd.length) for (const [i, v] of (await this.spell(odd)).entries()) rows[odd[i].y][odd[i].x] = Buffer.from(v);
+    // A few types have no way back from their binary form. Then the bytes themselves have to do.
+    const text = odd.length ? await this.spell(odd).catch((e) => { if (e.code !== '0A000') throw e; return odd.map((c) => '\\x' + c.v.toString('hex')); }) : [];
+    for (const [i, v] of text.entries()) rows[odd[i].y][odd[i].x] = Buffer.from(v);
     return { cols: r.fields.map((f) => f.name), rows: rows.map((row) => row.map((v, i) => (v == null ? null : reader(r.fields[i].oid)(v.toString())))), n: r.fields.length && !/^(INSERT|UPDATE|DELETE|MERGE)/.test(r.tag) ? rows.length : Number(/\d+$/.exec(r.tag ?? '')?.[0] ?? 0) };
   }
 
@@ -484,16 +529,22 @@ class Guest {
 
   // Transactions.
 
+  /** Somebody changed the schema. */
+  async look() {
+    const { rc } = this, { path, homePath } = rc.world;
+    await rc.look();
+    this.names.clear();
+    Object.assign(rc.world, { only: 'WHERE tx = pg_current_xact_id_if_assigned()', path, homePath });
+  }
+
   async open() {
     const { rc, raw } = this;
     if (this.changed) await this.settings();
     for (;;) {
-      await raw.exec("BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''; SAVEPOINT start");
+      await raw.exec("BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE; SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''; SAVEPOINT start");
       if (await rc.world.version() === rc.schemaVersion) break;
       await raw.exec('ROLLBACK');
-      await rc.look();
-      this.names.clear();
-      rc.world.only = 'WHERE tx = pg_current_xact_id_if_assigned()';
+      await this.look();
     }
     const rec = new Recorder(rc.world, { id: 0, ts: rc.clock(), actor: this.who.actor });
     rc.world.claimed = new Map();
@@ -505,14 +556,19 @@ class Guest {
 
   async drop() { this.rc.world.path = this.tx.path; this.changed = true; this.tx = null; await this.raw.exec('ROLLBACK'); }
 
+  get mayNotWrite() { return this.only ?? this.readOnly; }
+
   /** Run a statement with somebody watching. */
   async follow(s) {
     const { rc } = this, { world } = rc;
     let info = null, why = null;
     const params = s.sort.kind === 'data' ? await this.given(s) : [], sql = s.text ?? s.sql;
     if (s.sort.kind === 'data') try { info = await world.inspect(sql); } catch (e) { if (e.again) throw e; why = e.message; }
-    if (info?.writes.length && (this.only || this.readOnly)) throw oops('25006', `cannot execute ${words(sql)[0].t.toUpperCase()} in a read-only transaction`);
-    const read = s.sort.kind === 'other' && underneath(s.sql);
+    if (info?.writes.length && this.mayNotWrite) throw oops('25006', `cannot execute ${words(sql)[0].t.toUpperCase()} in a read-only transaction`);
+    const read = s.sort.kind === 'other' && underneath(s.sql), made = info ? null : configs(sql, params);
+    // Whoever waits for a lock wants to see what the one before it did.
+    this.tx.strict ||= s.sort.verb === 'lock' || /\bpg_(try_)?advisory/i.test(sql);
+    await this.ask(sql);
     for (let tries = 0; ; tries++) {
       const { tx } = this;
       let r = null;
@@ -524,13 +580,16 @@ class Guest {
       try {
         if (info && (info.tables.length || info.opaque)) {
           world.go = go;
-          try { await (info.writes.length ? tx.rec.exec(sql, params) : tx.rec.query(sql, params)); } finally { world.go = null; }
+          try { await tx.rec.either(sql, params); } finally { world.go = null; }
+          if (this.mayNotWrite && tx.rec.net.size) throw oops('25006', 'cannot change data in a read-only transaction');
+          if (info.opaque && world.sets.length) this.changed = true;
         } else {
           // What a cursor or a COPY is going to hand out is looked at here first, to have it on record.
           if (read) await tx.rec.query(read, params).catch(() => { tx.rec.ops.pop(); });
-          await this.guard(() => this.as(s.sql, go));
-          if (s.sort.verb === 'set' || s.sort.verb === 'reset') tx.rec.ops.push({ k: 's', sql });
-          else if (!info) await this.unseen(why ?? `It used ${s.sort.verb.toUpperCase()}, which Retcon cannot do over.`);
+          await this.guard(() => this.as(made ?? s.sql, go));
+          if (made || s.sort.verb === 'set' || s.sort.verb === 'reset') { tx.rec.ops.push({ k: 's', sql: made ?? sql }); this.notice(made ?? sql); }
+          else if (!info) for (const n of settingsIn(sql)) tx.rec.ops.push({ k: 's', sql: `SELECT set_config('${n}', '${((await this.raw.all('SELECT current_setting($1, true)', [n])).rows[0][0] ?? '').replaceAll("'", "''")}', true)` });
+          if (!info && !made && !/^(re)?set$/.test(s.sort.verb)) await this.unseen(why ?? `It used ${s.sort.verb.toUpperCase()}, which Retcon cannot do over.`);
         }
         return r;
       } catch (e) {
@@ -538,6 +597,17 @@ class Guest {
         tx.rec.ops.pop();
         await this.again(tries, e);
       }
+    }
+  }
+
+  /** A statement that looks at a setting depends on it, like on what it reads. */
+  async ask(sql) {
+    for (const [, n] of sql.matchAll(/\bcurrent_setting\s*\(\s*'([\w.]+)'/gi)) {
+      const k = n.toLowerCase();
+      if (this.tracked.has(k) || k.startsWith('retcon.')) continue;
+      this.tracked.add(k);
+      const v = (await this.raw.all('SELECT current_setting($1, true)', [k])).rows[0][0];
+      if (v != null) { this.set[k] = v; this.tx.rec.pins.$set = this.set; }
     }
   }
 
@@ -553,12 +623,14 @@ class Guest {
   /** Somebody else changed what this transaction was looking at. Do it all once more, and see whether the client would have been told anything else. */
   async again(tries, e) {
     const { tx } = this, { ops } = tx.rec;
-    if (tries > 20 || tx.outside) throw e;
+    // What could not be followed cannot be done over either, whether it changed rows or not.
+    if (tries > 20 || tx.outside || tx.blind) throw e.code === '40001' ? Object.assign(e, { refused: true }) : e;
     await this.raw.exec('ROLLBACK');
     await pause(tries);
+    this.rc.world.path = tx.path;
     await this.open();
-    Object.assign(this.tx, { blind: tx.blind });
-    const diff = await this.tx.rec.recheck(ops);
+    this.tx.local = tx.local;
+    const diff = await this.tx.rec.recheck(ops, { ids: false });
     if (diff) throw Object.assign(oops('40001', 'could not serialize access: something this transaction has read was changed in the meantime'), { refused: true });
   }
 
@@ -585,12 +657,12 @@ class Guest {
       try {
         await world.settle(rec);
         const ops = rec.ops.filter((o) => o.k !== 's'), wrote = tx.outside || ops.some((o) => o.k === 'x');
-        if (wrote || (session && ops.length)) {
+        if (wrote || tx.strict || (session && ops.length)) {
           await raw.exec('SET LOCAL lock_timeout = 0; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE');
           // This transaction still sees the world as it was when it began. Somebody has to look at it as it is now.
           const side = await raw.side(), [[id, pos, rev]] = (await side.all(HEAD)).rows;
           const theirs = id > tx.top.id ? (await side.all('SELECT changes FROM _retcon_log WHERE id > $1 AND ended IS NULL', [tx.top.id])).rows.flatMap((r) => load(r[0])) : [];
-          if (wrote && (rev !== tx.top.rev || touched(rec.reads, theirs))) throw Object.assign(oops('40001', 'could not serialize access due to concurrent changes'), { again: true });
+          if ((wrote || tx.strict) && (rev !== tx.top.rev || touched(rec.reads, theirs))) throw Object.assign(oops('40001', 'could not serialize access due to concurrent changes'), { again: true });
           rc.top = Math.floor(Math.max(id, pos));
           const open = (await side.all('SELECT seq::text FROM _retcon_changes')).rows.map((r) => r[0]);
           if (open.length) {
@@ -598,7 +670,7 @@ class Guest {
             world.only = `WHERE seq = ANY('{${open.join()}}'::pg_lsn[])`;
             try { if ((await world.unclaimed()).length) await rc.claimOutside(); } finally { world.only = only; }
           }
-          await rc.append(this.action(tx, ops, wrote, { id: await rc.nextId(), pos, actor, session }));
+          if (wrote || (session && ops.length)) await rc.append(this.action(tx, ops, wrote, { id: await rc.nextId(), pos, actor, session }));
         }
         await raw.exec('COMMIT');
         if (tx.local) world.path = tx.path;
@@ -620,8 +692,8 @@ class Guest {
     // Whatever only looked belongs at the moment it looked at.
     if (!wrote && pos > tx.top.pos) base.pos = tx.top.pos + 0.25 + Math.random() / 2;
     if (tx.outside) return { ...base, name: '@outside', input: null, result: null, rec: Object.assign(rec, { ops: [], effects: [] }), ...(rec.reads.changes(rec.world, rec.net.values()), {}) };
-    return one ? { ...base, name: ops[0].k === 'q' ? '@look' : '@do', input: { sql: ops[0].sql, params: ops[0].p }, result: short(told(ops[0])), code: ops[0].k === 'q' ? '@look' : '@do' }
-      : { ...base, name: '@tx', code: '@tx', input: { steps: rec.ops.map(step) }, result: rec.ops.map((o) => short(told(o))) };
+    return one ? { ...base, name: ops[0].k === 'q' ? '@look' : '@do', input: { sql: ops[0].sql, params: ops[0].p }, result: ops[0].k === 'x' && ops[0].r.v?.length ? { changes: ops[0].r.n, id: ops[0].r.id, rows: told(ops[0]) } : short(told(ops[0]), ops[0].sql), code: ops[0].k === 'q' ? '@look' : '@do' }
+      : { ...base, name: '@tx', code: '@tx', input: { steps: rec.ops.map(step) }, result: rec.ops.map((o) => short(told(o), o.sql)) };
   }
 }
 
@@ -629,17 +701,43 @@ const HEAD = 'SELECT coalesce(max(id),0), coalesce(max(pos),0), (SELECT coalesce
 
 const touched = (reads, changes) => [...reads.tables].some(([t, m]) => { const mine = changes.filter((c) => c[0] === t); return mine.length > 0 && (!m || matters(mine.map((c) => ({ old: c[2], now: c[3] })), [...m.values()])); });
 
+/** SELECT set_config(…), …, set_config(…), written so that it says what it does without parameters. Null for anything else. */
+function configs(sql, params) {
+  const w = words(sql).filter((x) => x.t !== ';'), out = [];
+  if (w[0]?.low !== 'select') return null;
+  for (let i = 1; i < w.length;) {
+    if (w[i++].low !== 'set_config' || w[i++]?.t !== '(') return null;
+    const args = [];
+    for (;;) {
+      const a = w[i++];
+      if (a?.t === '$') args.push(params[w[i++].t - 1]); else if (a?.t[0] === "'") args.push(a.t.slice(1, -1).replaceAll("''", "'")); else if (/^(true|false)$/.test(a?.low)) args.push(a.low); else return null;
+      if (w[i]?.t === ':') { while (w[i] && !/^[,)]$/.test(w[i].t)) i++; }
+      const next = w[i++]?.t;
+      if (next === ')') break;
+      if (next !== ',') return null;
+    }
+    if (args.length !== 3) return null;
+    out.push(`set_config(${args.map((v) => (v == null ? 'NULL' : `'${String(v).replaceAll("'", "''")}'`)).join(', ')})`);
+    if (w[i]?.low === 'as') i += 2;
+    if (w[i] && w[i++].t !== ',') return null;
+  }
+  return out.length ? 'SELECT ' + out.join(', ') : null;
+}
+
 /** RowDescription: which columns, of which types. */
 function columns(b) {
   const out = [];
-  for (let i = 0, at = 2; i < b.readInt16BE(0); i++) { const [name, n] = cstr(b, at); out.push({ name, oid: b.readUInt32BE(n + 6), binary: b.readInt16BE(n + 16) === 1, at: n + 16 }); at = n + 18; }
+  for (let i = 0, at = 2; i < b.readUInt16BE(0); i++) { const [name, n] = cstr(b, at); out.push({ name, oid: b.readUInt32BE(n + 6), binary: b.readInt16BE(n + 16) === 1, at: n + 16 }); at = n + 18; }
   return out;
 }
 const withFormats = (row, formats) => { const b = Buffer.from(row); columns(b).forEach((c, i) => b.writeInt16BE(formats[formats.length === 1 ? 0 : i] ?? 0, c.at)); return b; };
+/** A row inside a value, in its binary form: how many, and for each its type, how long it is, and what it is. */
+const RECORD = 2249;
+const insideOf = (b) => { const out = []; for (let at = 4; at < b.length;) { const oid = b.readUInt32BE(at), n = b.readInt32BE(at + 4); at += 8; out.push({ oid, v: n < 0 ? null : b.subarray(at, at + n) }); at += Math.max(n, 0); } return out; };
 /** DataRow: the values, as bytes. */
 function cellsOf(b) {
   const out = [];
-  for (let i = 0, at = 2; i < b.readInt16BE(0); i++) { const n = b.readInt32BE(at); at += 4; if (n < 0) out.push(null); else { out.push(b.subarray(at, at + n)); at += n; } }
+  for (let i = 0, at = 2; i < b.readUInt16BE(0); i++) { const n = b.readInt32BE(at); at += 4; if (n < 0) out.push(null); else { out.push(b.subarray(at, at + n)); at += n; } }
   return out;
 }
 

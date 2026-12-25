@@ -260,7 +260,7 @@ test('a search index follows a repair', async () => {
   await assert.rejects(rc.act(...sql("INSERT INTO own VALUES('x')")), /Virtual tables/);
 });
 
-test('what somebody kept is not asked again over something else, and a 2 here is not a 2 there', async () => {
+test('what somebody kept is asked again only over something they did not know, and a 2 here is not a 2 there', async () => {
   const rc = await make(ANIMAL + "; CREATE TABLE stock(food TEXT PRIMARY KEY, grams INT); INSERT INTO stock VALUES('mice',900),('worms',500); INSERT INTO animal VALUES(2,'Moss','owl',90,'mice')");
   const s = await rc.session({ actor: 'Feeding', id: 'f' });
   await rc.act(...sql("INSERT INTO animal VALUES(1,'Pip','kestrel',40,'mice')"));  // 1
@@ -273,7 +273,10 @@ test('what somebody kept is not asked again over something else, and a 2 here is
   check('all are open, one is about it', [[3, true], [4, false], [6, false]], (await rc.held()).map((h) => [h.id, h.brief.related]));
   await rc.decide(6, { verdict: 'keep' });
   await rc.decide(3, { verdict: 'drop' });
-  check('6 is not asked again', [4], (await rc.held()).map((h) => h.id));
+  check('6 was kept before anybody knew that 3 would go', [4, 6], (await rc.held()).map((h) => h.id));
+  await rc.decide(6, { verdict: 'keep' });
+  await rc.decide(4, { verdict: 'keep' });
+  check('nothing new, so nothing is asked', [], (await rc.held()).map((h) => h.id));
   await repair(rc, { insert: [{ after: 4, name: '@do', actor: 'x', input: { sql: "INSERT INTO stock VALUES('Chicks',9)" } }] });
-  check('until it is about 6', [4, 6], (await rc.held()).map((h) => h.id));
+  check('something new', [6], (await rc.held()).map((h) => h.id));
 });

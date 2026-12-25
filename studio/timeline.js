@@ -45,8 +45,9 @@ export function timeline(box, { onPick }) {
     }
     for (const l of lanes) {
       const text = svg('text', { x: 0, y: narrow ? y(l) - 11 : y(l) + 4.5 });
-      text.textContent = l ?? 'Outside Retcon';
+      const name = [...text.textContent = l ?? 'Outside Retcon'];
       root.append(svg('line', { x1: x(t0), x2: x(t1), y1: y(l), y2: y(l), stroke: 'var(--track)', 'stroke-width': narrow ? 9 : 13, 'stroke-linecap': 'round' }), text);
+      if (!narrow) while (name.length > 1 && text.getComputedTextLength() > left - 4) { name.pop(); text.textContent = name.join('') + '…'; }
     }
     stops = new Map();
     const start = data.from ?? t0;

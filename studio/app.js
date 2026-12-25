@@ -54,7 +54,7 @@ async function run(change) {
     el('div', { class: 'acts' }, el('button', { class: 'main', type: 'button', onclick: (e) => guard(async () => { e.target.disabled = true; const done = await call('apply', { reason: reason.value }); await load(); $('inspect').hidden = true; $('result').replaceChildren(el('h2', {}, `Done. This is repair ${done.rev}.`), el('p', {}, 'The old version of every action is kept. You can undo this under Repairs so far.')); }) }, 'Make it real'),
       el('button', { type: 'button', onclick: () => guard(async () => { await call('discard'); plan = null; draw(); $('result').replaceChildren(); $('key').textContent = 'Nothing was changed.'; }) }, 'Leave things as they are')),
     el('div', { class: 'groups', style: 'margin-top:28px' },
-      plan.outside.length > 0 && fold(plan.outside.length, 'already sent out and now wrong', plan.outside.map((o) => [{ retract: 'Should not have gone', correct: 'Went out wrong', send: 'Never went' }[o.type], o.kind, say(o.before), say(o.after)]), ['', '', 'What went out', 'What should have']),
+      plan.outside.length > 0 && fold(plan.outside.length, 'already sent out and now wrong', plan.outside.map((o) => [{ retract: 'Should not have gone', correct: 'Went out wrong', send: 'Never went', again: 'Was right after all' }[o.type], o.kind, say(o.before), say(o.after)]), ['', '', 'What went out', 'What should have']),
       ...Object.entries(Object.groupBy(plan.rows, (r) => r.table)).map(([t, rows]) => fold(rows.length, `${rows.length === 1 ? 'row' : 'rows'} in ${t}`, rows.map((r) => [r.key, !r.before ? 'appears' : !r.after ? 'goes away' : r.columns.map((c) => `${c}: ${show(r.before[c])} → ${show(r.after[c])}`).join(', ')]), ['key', ''])))].filter(Boolean));
   $('result').scrollIntoView({ block: 'start' });
 }
@@ -62,11 +62,11 @@ const fold = (n, title, rows, cols) => el('details', {}, el('summary', {}, el('s
 
 /** One decision that rested on something that has changed. */
 function open(h) {
-  const b = h.brief, d = b?.decision, a = actions.find((x) => x.id === h.id), sql = (d?.input?.sql || d?.input?.steps) && spoken(d.input);
+  const b = h.brief, d = b?.decision, sql = (d?.input?.sql || d?.input?.steps) && spoken(d.input);
   const answer = (verdict, input) => guard(async () => { await call('decide', { id: h.id, verdict, input }); await load(); });
   const edit = (d || h.fields.length > 0) && editor({ id: 'h' + h.id, fields: h.fields, input: d?.input }, 'Do this instead', (say) => answer('replace', say));
   const lines = news(h);
-  return el('div', { class: 'todo' }, el('p', {}, el('b', {}, `${a?.actor ?? b?.actor ?? 'Action ' + h.id}: `), a?.note ?? `action ${h.id}`),
+  return el('div', { class: 'todo' }, el('p', {}, el('b', {}, `${h.actor ?? 'Action ' + h.id}: `), h.note),
     el('div', { class: 'cols' }, el('div', {}, el('h4', {}, 'What is different now'), lines.length ? el('ul', { class: 'diff' }, lines.map((l) => el('li', {}, l))) : el('p', {}, h.reason)),
       d && el('div', {}, el('h4', {}, 'What it decided then'), el('div', { class: 'sql' }, el('code', {}, sql ?? `${d.input.kind}: ${say(d.input.payload)}`)))),
     el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => answer('keep') }, 'It still stands'), edit && el('button', { type: 'button', onclick: edit.toggle }, d ? 'Do something else' : 'Correct a value'), el('button', { type: 'button', onclick: () => answer('drop') }, 'Take it out')), edit && edit.box);
@@ -77,9 +77,9 @@ async function afterwards() {
   const { letters, held, revisions } = home, far = held.filter((h) => h.brief?.related === false), near = held.filter((h) => !far.includes(h));
   $('open').firstElementChild.replaceChildren(...[
     near.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Decisions that need another look'), near.map(open)),
-    far.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Probably fine as they are'), el('p', {}, `${plural(far.length, 'decision')} came after the change but mention nothing that is different now.`),
+    far.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Probably fine as they are'), el('p', {}, `${plural(far.length, 'decision')} came after the change but mention nothing that is different now.${near.length ? ' Answer the ones above first: a different answer there can bring these back.' : ''}`),
       el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => guard(async () => { for (const h of far) await call('decide', { id: h.id, verdict: 'keep' }); await load(); }) }, 'Keep them all')), el('details', { style: 'margin-top:16px' }, el('summary', {}, 'Look at them one by one'), far.map(open))),
-    letters.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Still to put right outside'), letters.map((l) => el('div', { class: 'todo' }, el('p', {}, el('b', {}, `${{ retract: 'Should not have gone out', correct: 'Went out wrong', send: 'Never went out' }[l.type]}: ${l.kind}. `), l.sent ? `It said ${say(l.sent)}. ` : '', l.want ? `It should be ${say(l.want)}.` : ''), el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => guard(async () => { await call('settle', { id: l.id }); await load(); }) }, 'Dealt with'))))),
+    letters.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Still to put right outside'), letters.map((l) => el('div', { class: 'todo' }, el('p', {}, el('b', {}, `${{ retract: 'Should not have gone out', correct: 'Went out wrong', send: 'Never went out', again: 'Taken back, but was right after all' }[l.type]}: ${l.kind}. `), l.sent ? `It said ${say(l.sent)}. ` : '', l.want ? `It should be ${say(l.want)}.` : ''), el('div', { class: 'acts' }, el('button', { type: 'button', onclick: () => guard(async () => { await call('settle', { id: l.id }); await load(); }) }, 'Dealt with'))))),
     revisions.length > 0 && el('div', { class: 'sub' }, el('h3', {}, 'Repairs so far'), grid(['', 'when', 'by', 'what', 'why', 'rows', ''], revisions.toReversed().map((r) => [r.rev, when(r.ts), r.by ?? '', r.what, r.reason ?? '', r.stats.rows, el('button', { type: 'button', onclick: () => guard(() => run({ back: r.rev })) }, r === revisions.at(-1) ? 'Undo' : 'Undo from here')]), 50)),
   ].filter(Boolean));
 }

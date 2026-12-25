@@ -6,7 +6,7 @@ import { TOKEN, insertParts, onlyOne, sameBag, words } from './sql.js';
 const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
 const lit = (s) => "'" + String(s).replaceAll("'", "''") + "'";
 const CLOCKS = /^(clock_timestamp|statement_timestamp|timeofday|random|random_normal|gen_random_uuid|uuidv4|uuidv7|uuid_generate_v\w+|txid_current|pg_current_xact_id|localtime|localtimestamp|current_time)$/i;
-const SESSION = /^(set_config|nextval|setval|lastval|currval|pg_notify|dblink\w*|lo_\w+|pg_(try_)?advisory\w*|pg_terminate_backend|pg_cancel_backend|pg_sleep\w*|(table|query|cursor|schema|database)_to_xml\w*)$/i;
+const SESSION = /^(set_config|nextval|setval|lastval|currval|pg_notify|dblink\w*|lo_\w+|pg_(try_)?advisory\w*|pg_backend_pid|pg_terminate_backend|pg_cancel_backend|pg_sleep\w*|(table|query|cursor|schema|database)_to_xml\w*)$/i;
 // A default that is simply this moment. _retcon_then takes care of those.
 const NOW = /^\(*(now\(\)|transaction_timestamp\(\)|CURRENT_TIMESTAMP|CURRENT_DATE|LOCALTIMESTAMP)\)*(::[a-z ]+)?$/;
 const PLAIN = new Set(['text', 'character varying', 'character', 'smallint', 'integer', 'bigint', 'numeric', 'double precision', 'uuid']);
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS _retcon_effects(
 CREATE TABLE IF NOT EXISTS _retcon_revisions(
   rev bigint PRIMARY KEY, ts bigint NOT NULL, by text, reason text, change text NOT NULL, stats text NOT NULL, entries text NOT NULL);
 CREATE TABLE IF NOT EXISTS _retcon_changes(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), tbl text NOT NULL, op text NOT NULL, o text, n text, tx xid8 NOT NULL DEFAULT pg_current_xact_id(), at timestamptz NOT NULL DEFAULT now(), who text DEFAULT nullif(current_setting('application_name'), 'retcon'));
-CREATE TABLE IF NOT EXISTS _retcon_pins(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, given boolean NOT NULL, tbl text NOT NULL, vals jsonb NOT NULL);`;
+CREATE TABLE IF NOT EXISTS _retcon_pins(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), given boolean NOT NULL, tbl text NOT NULL, vals jsonb NOT NULL);`;
 
 /** The functions behind the triggers. Text forms are fixed here so that every program's changes are written the same way. */
 const functions = (home) => {
@@ -109,6 +109,9 @@ const md5 = (args) => createHash('md5').update(args.map((a) => a + '\0').join(''
 /** Is this a call with one argument? */
 const lone = (sql, from) => { let depth = 0, n = 1; for (const w of words(sql.slice(from)).slice(1)) { if (w.t === '(') depth++; else if (w.t === ')' && !--depth) return n === 1; else if (w.t === ',' && depth === 1) n++; } return false; };
 
+/** The settings that a statement makes, by name. */
+export const settingsIn = (sql) => [...sql.matchAll(/^\s*(?:re)?set\s+(?:session\s+|local\s+)?(time\s+zone|"?[\w.]+"?)|\bset_config\s*\(\s*'([\w.]+)'/gi)].map((m) => (m[2] ?? m[1]).replaceAll('"', '').toLowerCase()).map((n) => (/^time\s*zone/.test(n) ? 'timezone' : n));
+
 /** Postgres, seen the same way as World sees SQLite. Rows are arrays of text in column order. */
 export class PgWorld {
   constructor(raw) { this.raw = raw; this.base = new Map(); this.tables = new Map(); this.touched = new Map(); this.triggers = []; this.claimed = new Map(); }
@@ -117,7 +120,6 @@ export class PgWorld {
     const { raw } = this;
     this.touched.clear();
     this.tables.clear();
-    this.zone = (await raw.all("SELECT current_setting('TimeZone')")).rows[0][0];
     this.home ??= q((await raw.all('SELECT current_schema()')).rows[0][0]);
     this.number ??= (await raw.all("SELECT current_setting('server_version_num')::int")).rows[0][0];
     if (this.number < 160000) throw new Error('Retcon needs PostgreSQL 16 or newer.');
@@ -140,6 +142,8 @@ export class PgWorld {
     const named = (rows) => (rows.length ? new RegExp(`\\b(${rows.map((r) => r[0].replace(/[^\w]/g, '.')).join('|')})\\\\?"?\\s*\\(`, 'i') : null);
     const own = (await raw.all("SELECT DISTINCT p.proname, p.provolatile='v' AND (l.lanname NOT IN ('sql','plpgsql') OR p.prosrc ~* '\\m(random|gen_random|nextval|clock_timestamp|uuid_generate|timeofday)') FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.provolatile<>'i' AND p.prokind IN ('f','p') AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.proname !~ '^_retcon_' AND p.prorettype<>'trigger'::regtype")).rows;
     this.own = named(own);
+    // Settings that functions and triggers look at or make.
+    this.sets = (await raw.all("SELECT DISTINCT lower(m[1]) FROM pg_proc, regexp_matches(prosrc, '\\m(?:set_config|current_setting)\\s*\\(\\s*''([\\w.]+)''', 'gi') m WHERE oid >= 16384 AND proname !~ '^_retcon_'")).rows.map((r) => r[0]);
     // Of those, the ones that make something up. The others work it out from what they read, and do so again.
     const fancy = named(own.filter((r) => r[1]));
     const always = new Set((await raw.all("SELECT tgrelid::int FROM pg_trigger WHERE tgenabled IN ('A','R') AND NOT tgisinternal AND tgname !~ '^[ ~]?_retcon_'")).rows.map((r) => r[0]));
@@ -185,10 +189,11 @@ export class PgWorld {
   /** Postgres writes times in the time zone of whoever asks. Rows are kept in UTC. */
   async utc(sql, params) {
     const zone = (z) => this.raw.all("SELECT set_config('TimeZone', $1, false)", [z]);
-    if (/^(etc\/)?utc$/i.test(this.zone)) return this.raw.all(sql, params);
+    const mine = this.raw.params.TimeZone;
+    if (/^(etc\/)?utc$/i.test(mine)) return this.raw.all(sql, params);
     await zone('UTC');
-    const r = await this.raw.all(sql, params).catch(async (e) => { await zone(this.zone).catch(() => {}); throw e; });
-    await zone(this.zone);
+    const r = await this.raw.all(sql, params).catch(async (e) => { await zone(mine).catch(() => {}); throw e; });
+    await zone(mine);
     return r;
   }
 
@@ -229,6 +234,12 @@ export class PgWorld {
   }
   version() { return this.fingerprint(); }
 
+  /** One at a time, over all programs. */
+  async alone(fn) {
+    await this.raw.exec("SELECT pg_advisory_lock(hashtext('retcon'))");
+    try { return await fn(); } finally { await this.raw.exec("SELECT pg_advisory_unlock(hashtext('retcon'))"); }
+  }
+
   async installCapture() {
     const { raw, home } = this;
     const have = Map.groupBy((await raw.all("SELECT tgrelid::int, tgname, tgenabled, md5(tgargs) FROM pg_trigger WHERE tgname ~ '^[ ~]?_retcon_'")).rows, (x) => x[0]);
@@ -247,7 +258,7 @@ export class PgWorld {
       if (todo.length + over.length) work.push([t, [...todo, ...over].join('\n')]);
     }
     for (let tries = 0; ; tries++) {
-      await raw.exec('BEGIN');
+      await raw.exec('BEGIN READ WRITE');
       try {
         try { await raw.exec('SET LOCAL session_replication_role = replica; SET LOCAL session_replication_role = origin'); } catch { throw new Error('This database user may not set session_replication_role, which a repair needs. As an administrator, run: GRANT SET ON PARAMETER session_replication_role TO ' + (await this.whoami()) + ';'); }
         await raw.exec(functions(home));
@@ -278,7 +289,7 @@ export class PgWorld {
   // Transactions. The lock comes first because the snapshot is taken by the first statement after it.
   async begin(calm = []) {
     this.claimed = new Map();
-    await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE; SET LOCAL lock_timeout = '700ms'; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
+    await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE; SET LOCAL lock_timeout = '700ms'; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
   }
   /**
    * Normally nobody waits: if another program changes the same row at the same moment, Retcon starts over.
@@ -314,6 +325,7 @@ export class PgWorld {
     onlyOne(sql);
     let last = '', out = '';
     if (/\bskip\s+locked\b/i.test(sql)) throw new Error('SKIP LOCKED depends on what other programs were doing at that very moment, so it cannot be replayed. Actions already run one at a time: leave it out.');
+    if (/\bwhere\s+current\s+of\b/i.test(sql)) throw new Error('WHERE CURRENT OF depends on where a cursor stands. Name the row by its key.');
     if (/'(now|today|tomorrow|yesterday)'\s*::|\b(date|timestamp|timestamptz)\s+'(now|today|tomorrow|yesterday)'/i.test(sql)) throw new Error("'now' as text gives a different answer on replay. Use now() instead.");
     for (const m of sql.matchAll(TOKEN)) {
       const t = m[0], call = /^\s*\(/.test(sql.slice(m.index + t.length, m.index + t.length + 20));
@@ -419,7 +431,9 @@ export class PgWorld {
     return rows.some(([t, n]) => mine.includes(t) && n > (this.claimed.get(t) ?? 0));
   }
 
-  read(sql, params, { info, reach }) { return this.guarded(info, sql, params, reach); }
+  read(sql, params, { info, reach }) {
+    return this.guarded(info, sql, params, reach, async (r) => { if (info.opaque && (await this.drain()).size) throw new Error('This calls a function that changes data, so it is not only a look. Do it as a change.'); return r; });
+  }
 
   async run(sql, params, rec, { info, reach }) {
     return this.guarded(info, sql, params, reach, async ({ cols, rows, n }) => {
@@ -445,14 +459,31 @@ export class PgWorld {
     const set = rec.pins.$set = old?.$set;
     if (!set) delete rec.pins.$set;
     this.path = set?.search_path ?? null;
-    for (const n of new Set([...this.base.keys(), ...Object.keys(set ?? {})])) {
-      if (n === 'search_path') continue;
-      if (!this.base.has(n)) this.base.set(n, (await raw.all('SELECT current_setting($1, true)', [n])).rows[0][0] ?? '');
-      const { rows } = await raw.all('SELECT set_config($1, $2, true)', [n, set?.[n] ?? this.base.get(n)]);
-      if (n === 'timezone') this.zone = rows[0][0];
+    await this.remember([...this.sets, ...Object.keys(set ?? {})]);
+    if (this.base.size) {
+      // Only what differs: a setting that nobody has ever made is not the same as an empty one, and cannot be made so again.
+      const names = [...this.base.keys()], now = (await raw.all(`SELECT ${names.map((_, i) => `current_setting($${i + 1}, true)`).join()}`, names)).rows[0];
+      for (const [i, n] of names.entries()) { const v = set?.[n] ?? this.base.get(n) ?? ''; if (v !== (now[i] ?? '')) await raw.all('SELECT set_config($1, $2, true)', [n, v]); }
     }
     for (const [t, list] of Object.entries(old ?? {})) if (Array.isArray(list) && list.length) await raw.all('INSERT INTO _retcon_pins(given,tbl,vals) SELECT true, $1, v FROM jsonb_array_elements($2::jsonb) v', [t, JSON.stringify(list)]);
   }
+
+  /** What a setting is before anything here touches it. */
+  async remember(names) { for (const n of names) if (n !== 'search_path' && !this.base.has(n)) this.base.set(n, (await this.raw.all('SELECT current_setting($1, true)', [n])).rows[0][0]); }
+
+  /** A setting that a transaction made for itself, made again. */
+  async setting(sql) {
+    const names = settingsIn(sql);
+    if (this.raw.locks) await this.remember(names);
+    if (!names.includes('search_path')) return this.raw.exec(sql);
+    this.homePath ??= (await this.raw.all("SELECT current_setting('search_path')")).rows[0][0];
+    this.path ??= this.homePath;
+    await this.as(() => this.raw.exec(sql));
+    this.path = this.moved === this.homePath ? null : this.moved;
+  }
+
+  /** Values made up since a savepoint were made up, also when what they were for was taken back. */
+  async skip(tbl, n) { if (n > 0 && this.raw.locks) await this.raw.all('DELETE FROM _retcon_pins WHERE seq IN (SELECT seq FROM _retcon_pins WHERE given AND tbl=$1 ORDER BY seq LIMIT $2)', [tbl, n]); }
 
   keyOf(t, img) { return t.key.length === 1 ? String(img[t.key[0]]) : dump(t.key.map((i) => img[i])); }
 

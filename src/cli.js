@@ -3,7 +3,8 @@ import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { open, reopen } from './index.js';
-import { leftovers } from './fields.js';
+import { json } from './codec.js';
+import { columnsOf, leftovers } from './fields.js';
 import { clip, letters, mark, news, question, report, sentence, status, what } from './words.js';
 
 process.removeAllListeners('warning');
@@ -78,15 +79,15 @@ const { values: o, positionals: [cmd, given, ...rest] } = parsed;
 const where = given?.startsWith('env:') ? process.env[given.slice(4)] ?? '' : given;
 const file = where !== given ? given : given?.replace(/^(postgres(?:ql)?:\/\/[^:/@]*):[^@]*@/, '$1:…@');
 
-const print = (v, text) => console.log(o.json ? JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? String(x) : x), 2) : text);
+const print = (v, text) => console.log(o.json ? json(v, 2) : text);
 const id = (s) => { const n = Number(s); if (!Number.isInteger(n) || n < 1) throw new Error(`"${s ?? ''}" is not an action number.`); return n; };
-const json = (s, what) => { try { return JSON.parse(s); } catch { throw new Error(`${what} must be valid JSON.`); } };
+const fromJson = (s, what) => { try { return JSON.parse(s); } catch { throw new Error(`${what} must be valid JSON.`); } };
 const stamp = (ts) => new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
 
 const date = (s) => { const t = Date.parse(s); if (Number.isNaN(t)) throw new Error(`"${s}" is not a date. Write it like 2026-12-24 or 2026-12-24T18:30.`); return t; };
 const LIMIT = Number(o.limit ?? 30);
 if (!Number.isInteger(LIMIT) || LIMIT < 1) { console.error('retcon: --limit must be a whole number.'); process.exit(1); }
-const rowDiff = (before, after) => (!before ? `created ${clip(JSON.stringify(after), 200)}` : !after ? `deleted ${clip(JSON.stringify(before), 200)}` : Object.keys(after).filter((c) => before[c] !== after[c]).map((c) => `${c} ${before[c] ?? 'empty'} → ${after[c] ?? 'empty'}`).join(', '));
+const rowDiff = (before, after) => (!before ? `created ${clip(json(after), 200)}` : !after ? `deleted ${clip(json(before), 200)}` : Object.keys(after).filter((c) => before[c] !== after[c]).map((c) => `${c} ${before[c] ?? 'empty'} → ${after[c] ?? 'empty'}`).join(', '));
 
 /** Run a command with something on stdin. Resolves to what it printed. */
 const shell = (command, text, env = {}) => new Promise((ok, no) => {
@@ -117,7 +118,7 @@ async function change(rc, what) {
   }
 }
 /** Corrected in one place, and still there in another. */
-const forgotten = (rc, name, was, now) => leftovers(name, was, now, (t) => rc.world.find(t)?.cols).map((f) => `\nNote: ${JSON.stringify(f.value)} is still there as "${f.name}". If that should change too, give both.`);
+const forgotten = (rc, name, was, now) => leftovers(name, was, now, columnsOf(rc.world)).map((f) => `\nNote: ${json(f.value)} is still there as "${f.name}". If that should change too, give both.`);
 const hints = (s) => (s.open ? `\n  retcon questions ${file}` : '') + (s.correct ? `\n  retcon letters ${file}` : '');
 
 /** One step of an agent that works from a shell. */
@@ -125,29 +126,30 @@ async function me(rc) {
   if (!o.as || !o.session) throw new Error('Say who is acting with --as "Name" --session any-id.');
   return rc.session({ actor: o.as, id: o.session, task: o.task ?? null });
 }
-const params = () => (o.params ? json(o.params, '--params') : []);
+const params = () => (o.params ? fromJson(o.params, '--params') : []);
 
 /** A row that people know by name has a key they do not know. */
 async function meant(rc, t, word) {
-  const { rows } = await rc.raw.own(`SELECT * FROM (SELECT ${t.key.map((i) => `CAST("${t.cols[i]}" AS TEXT)`).join(" || ' ' || ")} AS k, ${t.cols.map((c) => `CAST("${c}" AS TEXT)`).join(" || '\u0001' || ").replace(/CAST\("[^"]*" AS TEXT\)/g, "coalesce($&,'')")} AS v FROM ${t.full ?? `"${t.name}"`}) x WHERE lower(v) LIKE ? LIMIT 3`, [`%${String(word).toLowerCase()}%`]);
+  const q = (c) => `coalesce(CAST("${c.replaceAll('"', '""')}" AS TEXT),'')`;
+  const { rows } = await rc.raw.own(`SELECT * FROM (SELECT ${t.key.map((i) => q(t.cols[i])).join(" || ' ' || ")} AS k, ${t.cols.map(q).join(" || '\u0001' || ")} AS v FROM ${t.full ?? `"${t.name.replaceAll('"', '""')}"`}) x WHERE lower(v) LIKE ? LIMIT 3`, [`%${String(word).toLowerCase()}%`]);
   return rows.length ? `\nThese rows mention it: ${rows.map(([k, v]) => `${k} (${clip(v.split('\u0001').filter(Boolean).join(', '), 60)})`).join('; ')}. Use the first part: retcon why ${file} ${t.name} ${rows[0][0]}` : '';
 }
 
 const commands = {
-  async look(rc) { console.log(JSON.stringify(await (await me(rc)).look(rest[0] ?? '', params()), null, 1)); },
-  async do(rc) { const r = await (await me(rc)).do(rest[0] ?? '', params(), { note: o.why ?? null }); console.log(JSON.stringify({ action: rc.last, ...(Array.isArray(r) ? { rows: r } : r) })); },
-  async send(rc) { const r = await (await me(rc)).effect(rest[0], json(rest[1], 'The message'), { note: o.why ?? null }); console.log(JSON.stringify({ action: rc.last, ...r })); },
+  async look(rc) { console.log(json(await (await me(rc)).look(rest[0] ?? '', params()), 1)); },
+  async do(rc) { const r = await (await me(rc)).do(rest[0] ?? '', params(), { note: o.why ?? null }); console.log(json({ action: rc.last, ...(Array.isArray(r) ? { rows: r } : r) })); },
+  async send(rc) { const r = await (await me(rc)).effect(rest[0], fromJson(rest[1], 'The message'), { note: o.why ?? null }); console.log(json({ action: rc.last, ...r })); },
   async init(rc) { print({ watching: [...rc.world.tables.keys()], notWatching: Object.fromEntries(rc.world.unwatched) }, `Watching ${rc.world.tables.size} table(s): ${[...rc.world.tables.keys()].join(', ')}.\n${[...rc.world.unwatched].map(([n, why]) => `Not watching ${n}, because ${why}.\n`).join('')}${(rc.world.warnings ?? []).map((w) => `Note: ${w}\n`).join('')}Changes from any program are recorded from now on. To record what agents read as well, give them: retcon mcp ${file} --as "Agent name"`); },
   async log(rc) { const h = await rc.history({ limit: LIMIT, actor: o.actor, session: o.session, since: o.since && date(o.since), text: o.find }); print(h, (h.length === LIMIT ? `Only the last ${LIMIT}. --limit shows more, --find looks for something in all of them.\n` : '') + h.map((a) => `${String(a.id).padStart(6)}  ${stamp(a.ts)}  ${(a.actor ?? '').padEnd(18).slice(0, 18)}  ${mark(a)}${sentence(a)}`).join('\n') || (o.find || o.actor || o.session || o.since ? 'Nothing on record matches that.' : 'Nothing has been recorded yet.')); },
   async show(rc) {
     const a = await rc.action(id(rest[0]));
     if (!a) throw new Error(`There is no action ${rest[0]}.`);
     const versions = await rc.versions(a.id), repairs = versions.length > 1 ? await rc.revisions() : [];
-    print(a, [`#${a.id}  ${a.actor}  ${stamp(a.ts)}  ${a.state}${a.error ? `: ${a.error}` : ''}`, sentence(a), a.input != null && `Given    ${JSON.stringify(a.input)}`,
-      ...a.ops.filter((x) => x.k !== 's').map((x) => (x.k === 'o' ? `Asked    ${x.name} → ${JSON.stringify(x.r ?? x.e)}` : `${x.k === 'q' ? 'Looked  ' : 'Changed '} ${sentence({ name: '@do', input: x })} ${JSON.stringify(x.p)} → ${x.e ? 'error: ' + x.e : x.k === 'q' ? JSON.stringify(x.r.v).slice(0, 300) : `${x.r.n} row(s)`}`)),
+    print(a, [`#${a.id}  ${a.actor}  ${stamp(a.ts)}  ${a.state}${a.error ? `: ${a.error}` : ''}`, sentence(a), a.input != null && `Given    ${json(a.input)}`,
+      ...a.ops.filter((x) => x.k !== 's').map((x) => (x.k === 'o' ? `Asked    ${x.name} → ${json(x.r ?? x.e)}` : `${x.k === 'q' ? 'Looked  ' : 'Changed '} ${sentence({ name: '@do', input: x })} ${json(x.p)} → ${x.e ? 'error: ' + x.e : x.k === 'q' ? json(x.r.v).slice(0, 300) : `${x.r.n} row(s)`}`)),
       ...(a.state === 'removed' ? [] : a.changes).map(([t, k, before, after]) => `Row      ${t} ${k}: ${rowDiff(rc.world.named(t, before), rc.world.named(t, after))}`),
-      ...(a.effects.length ? await rc.effectRows(`action=${a.id}`) : []).map((e) => `${e.sent == null ? 'To send ' : 'Sent    '} ${e.kind} ${JSON.stringify(e.sent ?? e.want)}${e.sent != null && JSON.stringify(e.sent) !== JSON.stringify(e.want) ? `\n         ${e.want == null ? 'it should not have gone out' : `it should say ${JSON.stringify(e.want)}`}${e.squared !== undefined ? ', and that has been dealt with' : ''}` : ''}${e.note ? `\n         note: ${e.note}` : ''}`),
-      ...versions.slice(0, -1).map((v, i) => { const n = versions[i + 1]; if (v.state === n.state && JSON.stringify(v.input) === JSON.stringify(n.input)) return null; const r = repairs.find((x) => x.rev === versions[i + 1].rev); return `Before repair ${r.rev}${r.by ? ` by ${r.by}` : ''}${r.reason ? ` (${r.reason})` : ''}: ${v.state === 'ok' ? '' : `[${v.state}] `}${v.input == null ? sentence(v) : JSON.stringify(v.input)}`; })].filter(Boolean).join('\n'));
+      ...(a.effects.length ? await rc.effectRows(`action=${a.id}`) : []).map((e) => `${e.sent == null ? 'To send ' : 'Sent    '} ${e.kind} ${json(e.sent ?? e.want)}${e.sent != null && json(e.sent) !== json(e.want) ? `\n         ${e.want == null ? 'it should not have gone out' : `it should say ${json(e.want)}`}${e.squared !== undefined ? ', and that has been dealt with' : ''}` : ''}${e.note ? `\n         note: ${e.note}` : ''}`),
+      ...versions.slice(0, -1).map((v, i) => { const n = versions[i + 1]; if (v.state === n.state && json(v.input) === json(n.input)) return null; const r = repairs.find((x) => x.rev === versions[i + 1].rev); return `Before repair ${r.rev}${r.by ? ` by ${r.by}` : ''}${r.reason ? ` (${r.reason})` : ''}: ${v.state === 'ok' ? '' : `[${v.state}] `}${v.input == null ? sentence(v) : json(v.input)}`; })].filter(Boolean).join('\n'));
   },
   async why(rc) {
     const [name, ...parts] = rest, t = rc.world.find(name ?? '');
@@ -155,7 +157,7 @@ const commands = {
     const cols = t.key.map((i) => t.cols[i]), key = parts.length === 1 && (cols.length === 1 || parts[0][0] === '[') ? parts[0] : null;
     if (key == null && parts.length !== cols.length) throw new Error(`Rows of ${t.name} are found by ${cols.join(' and ')}. Give ${cols.length === 1 ? 'one value' : 'them in that order'}.`);
     // The key of a composite row is written down as JSON, with numbers as numbers.
-    const tries = key != null ? [key] : [parts.map((v) => (/^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v)), parts].map((v) => JSON.stringify(v));
+    const tries = key != null ? [key] : parts.reduce((all, v) => all.flatMap((k) => (/^-?\d+(\.\d+)?$/.test(v) ? [[...k, Number(v)], [...k, v]] : [[...k, v]])), [[]]).map((v) => json(v));
     let w = [];
     for (const k of tries) if (!w.length) w = await rc.why(t.name, k);
     const done = [];
@@ -170,27 +172,27 @@ const commands = {
     await rc.forget();
     print({ forgotten: true }, 'Retcon is gone from this database.');
   },
-  async outbox(rc) { const l = await rc.outbox(); print(l, l.map((e) => `  ${e.kind} ${JSON.stringify(e.want)}  [${e.id}]`).join('\n') || 'Nothing is waiting to be sent.'); },
+  async outbox(rc) { const l = await rc.outbox(); print(l, l.map((e) => `  ${e.kind} ${json(e.want)}  [${e.id}]`).join('\n') || 'Nothing is waiting to be sent.'); },
   async deliver(rc) {
     if (!rest[0] || !o.with) throw new Error('Say what to deliver and how: retcon deliver app.db email --with "command"');
-    const n = await rc.dispatch({ [rest[0]]: (message, key) => shell(o.with, JSON.stringify(message), { RETCON_ID: key }) });
+    const n = await rc.dispatch({ [rest[0]]: (message, key) => shell(o.with, json(message), { RETCON_ID: key }) });
     print({ delivered: n }, `${n} sent.`);
   },
   undo: (rc) => change(rc, { remove: (rest.length ? rest : [undefined]).map(id) }),
   restore: (rc) => change(rc, { restore: (rest.length ? rest : [undefined]).map(id) }),
-  amend: async (rc) => change(rc, { amend: { [id(rest[0])]: await rc.correct(id(rest[0]), json(rest[1], 'The new input')) } }),
+  amend: async (rc) => change(rc, { amend: { [id(rest[0])]: await rc.correct(id(rest[0]), fromJson(rest[1], 'The new input')) } }),
   distrust: (rc) => change(rc, { distrust: { actor: o.actor, session: o.session, since: o.since ? id(o.since) : null } }),
   async letters(rc) {
     if (o.with) {
       let n = 0;
-      for (const { id: key, action, kind, type, sent, want } of await rc.amends()) { await shell(o.with, JSON.stringify({ id: key, action, kind, type, sent, want }), { RETCON_ID: key }); await rc.settle(key, o.note); n++; }
+      for (const { id: key, action, kind, type, sent, want } of await rc.amends()) { await shell(o.with, json({ id: key, action, kind, type, sent, want }), { RETCON_ID: key }); await rc.settle(key, o.note); n++; }
       return print({ settled: n }, `${n} dealt with.`);
     }
     const l = await rc.amends(); const s = await rc.status(); print(l, `${l.length ? letters(l, true).join('\n') : `None of the ${s.sent} message(s) sent so far need correcting.`}${s.open ? `\n${s.open} decision(s) are still open and may add to this: retcon questions ${file}` : ''}${s.waiting ? `\n${s.waiting} message(s) have not been sent yet: retcon outbox ${file}` : ''}`);
   },
   async settle(rc) { if (!rest[0]) throw new Error(`Which one? retcon letters ${file} shows an id at the end of each line.`); if (!(await rc.amends()).some((e) => e.id === rest[0])) throw new Error(`Nothing open has the id ${rest[0]}.`); await rc.settle(rest[0], o.note); print({ settled: rest[0] }, 'Marked as dealt with.'); },
   async questions(rc) {
-    const h = (await rc.held()).filter((x) => (!o.actor || x.actor === o.actor) && (!rest[0] || x.id === id(rest[0])));
+    const h = (await rc.held()).filter((x) => (!o.actor || x.actor?.toLowerCase() === o.actor.toLowerCase()) && (!rest[0] || x.id === id(rest[0])));
     if (rest[0] || !h.length) return print(h, h.map(question).join('') || (rest[0] ? `Action ${rest[0]} is not waiting for a decision.` : 'No decisions are waiting.'));
     const done = new Map();
     for (const x of h) done.set(x.id, await rc.action(x.id));
@@ -203,8 +205,8 @@ const commands = {
   async decide(rc) {
     const answer = rest.at(-1), which = rest.slice(0, -1);
     if (!which.length) throw new Error('Which action, and keep, drop or a new input?');
-    const given = ['keep', 'drop'].includes(answer) ? { verdict: answer } : json(answer, 'The new input');
-    const verdict = given.verdict ? given : { verdict: 'replace', input: given };
+    const given = ['keep', 'drop'].includes(answer) ? { verdict: answer } : fromJson(answer, 'The new input');
+    const verdict = given?.verdict ? given : { verdict: 'replace', input: given };
     const before = await rc.held(), ids = which[0] === 'unrelated' ? before.filter((h) => h.brief?.related === false).map((h) => h.id) : which.map(id);
     if (ids.length > 1 && verdict.verdict === 'replace') throw new Error('A new input can only be for one action.');
     // Nothing is decided unless all of them can be.

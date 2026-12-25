@@ -83,7 +83,9 @@ The name in the history is the program's `application_name`, for example `postgr
 
 Nobody waits for a client that is thinking. A transaction works on its own snapshot, and when it commits Retcon checks that nothing it read has changed since. If something has, its statements are run once more. With the same answers it goes through. With other answers the client gets PostgreSQL's own error for this, 40001, and should try again, as it would with `SERIALIZABLE`.
 
-A statement that cannot be done over (`random()`, `SKIP LOCKED`, `COPY … FROM`, a procedure) is passed on as it is, and its transaction is written down by what it changed.
+A statement that cannot be done over (`random()`, `SKIP LOCKED`, `COPY … FROM`, a procedure) is passed on as it is, and its transaction is written down by what it changed. If somebody else changed what such a transaction had read, it gets 40001 as well. So a program that comes in this way should do what PostgreSQL's manual says of `REPEATABLE READ`: when it gets 40001, start the transaction over.
+
+Tables without a primary key are not watched. A client is told so by a warning when it connects, and `retcon init` lists them.
 
 ### Repairing
 
@@ -95,9 +97,9 @@ retcon amend app.db 2 '{"species": "merlin"}' --apply --reason "it was a merlin"
 retcon status app.db                                               # what is left to do
 ```
 
-Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
+Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A name that stands in more than one place gets a number (`id#2`), and Retcon says which is which. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
 
-**Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers, and they count at once (`back` undoes them). Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON.
+**Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers, and they count at once (`back` undoes them). Start with the oldest: a different answer there can bring back a later question that you had already answered. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON.
 
 ```sh
 retcon amend app.db 2 '{"species": "merlin"}' --ask ./ask-my-model.sh --apply
@@ -110,7 +112,7 @@ retcon deliver app.db email --with ./send-email.sh                 # one message
 retcon letters app.db --with ./say-sorry.sh                        # what was sent and what should have been, on stdin
 ```
 
-**Second thoughts.** `retcon repairs` lists what was repaired. `retcon back app.db 3` undoes repair 3 and any after it. Questions that no longer apply close by themselves.
+**Second thoughts.** `retcon repairs` lists what was repaired. `retcon back app.db 3` undoes repair 3 and any after it. Questions that no longer apply close by themselves. If you took back a message by hand and it turns out to have been right after all, it is on the list again.
 
 ### Code
 
@@ -146,7 +148,7 @@ All of this happens in a copy (SQLite) or in a transaction that is rolled back (
 
 ### Is that right?
 
-The tests make random histories full of awkward things (triggers, cascades, unique values, failed actions, automatic ids, aggregates, upserts, writes from outside) and change them at random. After every repair the result must equal what you get from a second, much simpler program that runs the whole edited history from the start: every row, every message, every outcome. `npm test` does this about 600 times on SQLite. `npm run test:pg` with `PG_URL` set does the same on PostgreSQL, and also runs repairs while four other programs write at full speed and checks that none of their work is lost. The files `test/found*.test.js` hold the cases that did get past an earlier version, found by agents whose only job was to break it.
+The tests make random histories full of awkward things (triggers, cascades, unique values, failed actions, automatic ids, aggregates, upserts, writes from outside) and change them at random. After every repair the result must equal what you get from a second, much simpler program that runs the whole edited history from the start: every row, every message, every outcome. `npm test` does this about 600 times on SQLite. `npm run test:pg` with `PG_URL` set does the same on PostgreSQL. It also sends random transactions of made-up programs through `retcon serve`, repairs them at random, lets the programs answer the questions from nothing but what the question says, and compares with a database where it all simply happened that way. And it runs repairs while four other programs write at full speed and checks that none of their work is lost. The files `test/found*.test.js` hold the cases that did get past an earlier version, found by agents whose only job was to break it.
 
 ### Speed
 
@@ -165,11 +167,11 @@ That repair had to look at 6 of the 4,990 later actions. With real agents the ti
 
 * **It only knows what went through it.** (`retcon serve` lets more go through it.) If an agent read something on a web page, or remembered it from another conversation, Retcon cannot tell that it mattered. Agents are asked to look things up in the database for that reason. An outside program's writes are recorded, but not what it read: they are carried over as they were, and put up as a question if they no longer fit.
 * **It cannot unsend.** It tells you what to correct.
-* **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, and neither is one that you kept, unless what it mentions changes again.
+* **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, and neither is one that you kept, unless something else about what it saw changes.
 * **It questions a whole conversation at a time.** Once an agent has seen something that is different now, any later decision in the same session might rest on it. Retcon sorts them by whether they mention what changed, but that is a guess to help you, so it asks about all of them.
 * **Recording is in order.** Actions through Retcon run one at a time. Other programs are not held up except briefly, when a repair has lost the race to them three times.
 * **Schema changes:** history carries on across new tables and added columns. Dropping, renaming or retyping a column, giving an old column a new default or a new rule (`NOT NULL`, `UNIQUE`, `CHECK`, a foreign key), or changing a trigger, a view or a function, ends the stretch that can be repaired. Earlier actions can still be read.
-* **PostgreSQL:** every watched table needs a primary key. Statements that use `random()`, `nextval()` or `SKIP LOCKED`, or that read tables Retcon does not watch, are refused. If a trigger of yours makes up a value with `nextval()`, `clock_timestamp()` or `random()`, an action that is done over gets a new one; `retcon init` names those triggers. Defaults are fine. `TRUNCATE` at the very moment another program writes to the same table can be written down in the wrong order. Writes made with `session_replication_role = replica`, as some copying tools do, are not seen by any trigger, so not by Retcon either.
+* **PostgreSQL:** every watched table needs a primary key. Statements that use `random()`, `nextval()` or `SKIP LOCKED`, or that read tables Retcon does not watch, are refused. If a trigger of yours makes up a value with `nextval()`, `clock_timestamp()` or `random()`, an action that is done over gets a new one; `retcon init` names those triggers. Defaults are fine. `TRUNCATE` at the very moment another program writes to the same table can be written down in the wrong order. Writes made with `session_replication_role = replica`, as some copying tools do, are not seen by any trigger, so not by Retcon either. A setting of your own (`app.user`) that was never made and one that was made empty are the same to an action that is done over. Behind `retcon serve`, every transaction runs as `REPEATABLE READ`, whatever it asked for.
 * **SQLite:** one computer, one file. While a program has it open, part of the data can be in `app.db-wal`, so back it up with `sqlite3 app.db ".backup copy.db"` and not with `cp`. Search tables that keep their own text and other virtual tables are not watched; an index over a watched table (`content='…'`) is made again after a repair. Changes by other programs less than a second apart are taken for one action. Two rows that are the same in everything, with NULL in their primary key, count as one. Rows that a repair puts back can come out in another order when nobody asked for one. `VACUUM` ends the stretch that can be repaired if you have tables without a primary key, because it gives their rows new numbers. `changes()` is refused; `exec()` reports the same number.
 * History is kept forever for now. There is no pruning.
 * **Nobody has reviewed its security.** Do not give it to people or agents you do not trust, and do not point it at a database that matters yet. It is a young prototype, made in two days. Try it on a copy first.

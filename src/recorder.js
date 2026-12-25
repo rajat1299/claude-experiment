@@ -2,19 +2,23 @@ import { dump, hash, load, objects, rng, same } from './codec.js';
 import { Reads } from './reads.js';
 import { insertParts, nameAt, words } from './sql.js';
 
+/** Statements that only make a setting. */
+export const SETTING = /^\s*((re)?set\b|select\s+set_config\s*\()/i;
+
 /** What a step tells the agent that asked for it. */
 export const told = (o) => (o.k === 's' ? null : o.e ? { error: o.e } : o.k === 'q' ? [...objects({ cols: o.r.c, rows: o.r.v }), ...(o.r.more ? [{ '…': o.r.more }] : [])] : o.r.c && o.r.v.length ? objects({ cols: o.r.c, rows: o.r.v }) : { changes: o.r.n, id: o.r.id });
 
 /**
  * A long answer is written down as its first rows and a fingerprint of all of them. That is enough to see that it has changed.
- * Works on answers as they are recorded ({ c, v }) and as they are handed out (rows as objects).
+ * Works on answers as they are recorded ({ c, v }) and as they are handed out (rows as objects), with the same fingerprint.
+ * Without the statement at hand, the order of the rows counts.
  */
-export function short(r, sql = '') {
+export function short(r, sql) {
   const list = Array.isArray(r) ? r : r?.v;
   if (!list || list.length <= 200) return r;
-  const ordered = /\border\s+by\b/i.test(sql);
+  const ordered = !sql || /\border\s+by\b/i.test(sql);
   let h = 0, size = 0;
-  for (const x of list) { const s = dump(x); size += s.length; h = ordered ? hash(s, h) : (h + (hash(s) % 2 ** 51)) % 2 ** 51; }
+  for (const x of list) { const s = dump(Array.isArray(x) ? x : Object.values(x)); size += s.length; h = ordered ? hash(s, h) : (h + (hash(s) % 2 ** 51)) % 2 ** 51; }
   if (size < 100_000) return r;
   const more = `${list.length - 50} more rows (${h.toString(36)})`;
   return Array.isArray(r) ? [...r.slice(0, 50), { '…': more }] : { ...r, v: r.v.slice(0, 50), more };
@@ -106,28 +110,40 @@ export class Recorder {
       try {
         const out = await this.world.run(how.sql, how.params, this, how);
         this.add(out.net);
+        this.wrote = out.net.size > 0;
         return out;
       } catch (e) { if (e.net) this.add(e.net); throw e; }
     });
   }
 
+  /** Look or change, whichever it turns out to be: only running it shows what a function of the database does. */
+  async either(sql, params) {
+    const info = await this.world.inspect(sql).catch(() => null);
+    if (info && !info.writes.length && !info.opaque) return this.query(sql, params);
+    const r = await this.exec(sql, params);
+    if (info && !info.writes.length && !this.wrote) this.ops.at(-1).k = 'q';
+    return r;
+  }
+
   /** One statement of a transaction. `fails` says that it did, and that the program carried on after it. */
   async step({ sql, params = [], verb, name, fails }) {
-    if (verb || /^\s*(re)?set\b/i.test(sql)) { await this.mark({ sql, verb, name }); return null; }
-    const looks = await this.world.inspect(sql).then((i) => !i.writes.length, () => false);
-    try { await (looks ? this.query(sql, params) : this.exec(sql, params)); } catch (e) { if (!fails) throw e; }
-    return short(told(this.ops.at(-1)));
+    if (verb || SETTING.test(sql)) { await this.mark({ sql, verb, name }); return null; }
+    try { await this.either(sql, params); } catch (e) { if (!fails) throw e; }
+    return short(told(this.ops.at(-1)), sql);
   }
 
   /** SAVEPOINT, ROLLBACK TO and RELEASE, by name, and settings. */
   async mark(m) {
     this.ops.push({ k: 's', ...m });
-    if (m.sql) return this.world.raw.exec(m.sql);
+    if (m.sql) return this.world.setting(m.sql);
     await this.world.raw.exec(`${m.verb} "u_${m.name.replaceAll('"', '""')}"`);
-    if (m.verb === 'SAVEPOINT') return void this.marks.push({ name: m.name, net: new Map(this.net), pins: structuredClone(this.pins) });
+    if (m.verb === 'SAVEPOINT') return void this.marks.push({ name: m.name, net: new Map(this.net), pins: structuredClone(this.pins), path: this.world.path });
     const i = this.marks.findLastIndex((x) => x.name === m.name), was = this.marks[i];
     this.marks.length = m.verb === 'RELEASE' ? i : i + 1;
-    if (m.verb !== 'RELEASE') { this.net = new Map(was.net); this.pins = structuredClone(was.pins); }
+    if (m.verb === 'RELEASE') return;
+    this.net = new Map(was.net);
+    this.world.path = was.path;
+    for (const [t, list] of Object.entries(this.pins)) if (Array.isArray(list)) await this.world.skip(t, list.length - (was.pins[t]?.length ?? 0));
   }
 
   /** Something from outside: a model's answer, a price feed. Asked again only if the question changed. */
@@ -163,15 +179,15 @@ export class Recorder {
   }
 
   /** Run recorded statements again. Stops at the first answer that differs and returns it, or returns null if all agree. */
-  async recheck(ops, { compare = true, all = null } = {}) {
+  async recheck(ops, { compare = true, all = null, ids = true } = {}) {
     for (const [i, old] of ops.entries()) {
       if (old.k === 'o') { this.ops.push(old); continue; }
       if (old.k === 's') { const { k, ...m } = old; void k; await this.mark(m); continue; }
       let e;
       try { if (old.k === 'q') await this.query(old.sql, old.p); else await this.exec(old.sql, old.p); } catch (err) { e = err.message; }
-      const now = this.ops.at(-1);
+      const now = this.ops.at(-1), was = ids || !old.r ? old.r : { ...old.r, id: now.r?.id };
       if (now.r?.v && old.r?.v) now.r = short(narrow(now.r, old.r.c), old.sql);
-      if (!compare || (e === old.e && now.r?.more === old.r?.more && (now.r?.more && !/\border\s+by\b/i.test(old.sql) || this.world.sameAnswer(old.sql, now.r, old.r, same)))) continue;
+      if (!compare || (e === old.e && now.r?.more === old.r?.more && (now.r?.more && !/\border\s+by\b/i.test(old.sql) || this.world.sameAnswer(old.sql, now.r, was, same)))) continue;
       const diff = { at: i, sql: old.sql, params: old.p, tables: this.reached, before: old.e ? { error: old.e } : old.r, after: e ? { error: e } : now.r };
       if (!all) return diff;
       all.push(diff);

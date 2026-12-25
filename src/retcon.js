@@ -1,8 +1,8 @@
 import { dump, hash, load } from './codec.js';
 import { Reads } from './reads.js';
-import { corrected, fields, outsideFields } from './fields.js';
+import { columnsOf, corrected, fields, outsideFields } from './fields.js';
 import { Recorder, memoOf, short } from './recorder.js';
-import { plan } from './repair.js';
+import { differing, plan } from './repair.js';
 import { pause } from './pause.js';
 
 const needSql = (i) => { if (typeof i?.sql !== 'string' || !i.sql.trim()) throw new Error('This needs an input like {"sql": "…", "params": []}.'); return i; };
@@ -45,7 +45,8 @@ export class Retcon {
   async look() {
     this.world = new this.raw.World(this.raw);
     await this.world.loadSchema();
-    if (await this.meta('installed') !== await this.world.fingerprint()) await this.install();
+    const old = async () => await this.meta('installed') !== await this.world.fingerprint();
+    if (await old()) await this.world.alone(async () => { if (await old()) { await this.world.loadSchema(); await this.install(); } });
     else if (await this.world.renumbered?.()) await this.cut();
     this.added = JSON.parse(await this.meta('added') ?? '{}');
     this.schemaVersion = await this.world.version();
@@ -217,7 +218,7 @@ export class Retcon {
   async append(...list) {
     await this.db(`INSERT INTO _retcon_log(id,rev,pos,ts,actor,session,name,input,code,state,error,result,tables,ops,changes,pins,effects,note)
       VALUES${list.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')}`,
-    list.flatMap(({ rec, ...a }) => [a.id, a.rev, a.pos, a.ts, a.actor, a.session, a.name, dump(a.input), a.code, a.state, a.error, dump(short(a.result)),
+    list.flatMap(({ rec, ...a }) => [a.id, a.rev, a.pos, a.ts, a.actor, a.session, a.name, dump(a.input), a.code, a.state, a.error, dump(short(a.result, a.input?.sql)),
       dump(rec.reads.save()), dump(rec.saved ?? rec.ops), dump(rec.changes), dump(rec.pins), dump(rec.effects), a.note]));
   }
 
@@ -252,7 +253,7 @@ export class Retcon {
     const step = (name) => (input, opts) => {
       const ts = opts?.ts ?? this.clock();
       // A statement may say :now. The moment is written down with it, so it means the same thing on replay.
-      if (this.raw.dialect !== 'postgres' && /:now\b/.test(input.sql ?? '')) input = { ...input, params: { ...(Array.isArray(input.params) ? {} : input.params), now: new Date(ts).toISOString() } };
+      if (this.raw.dialect !== 'postgres' && /:now\b/.test(input.sql ?? '')) { if (Array.isArray(input.params) && input.params.length) throw new Error('With :now in it, the other values need names as well: VALUES(:n, :now) with {"n": 5}.'); input = { ...input, params: { ...(Array.isArray(input.params) ? {} : input.params), now: new Date(ts).toISOString() } }; }
       return this.act(name, input, { actor, session: id, ...opts, ts });
     };
     if (task != null) await this.meta('task:' + id, task);
@@ -297,7 +298,11 @@ export class Retcon {
   }
 
   /** Work out what the world would be if history were different. Changes nothing. See README for the shape of `change`. */
-  plan(change, opts) { return this.exclusive(() => plan(this, change, opts)); }
+  plan({ remove, restore, ...change }, opts) {
+    if (remove != null) change.remove = [remove].flat();
+    if (restore != null) change.restore = [restore].flat();
+    return this.exclusive(() => plan(this, change, opts));
+  }
 
   async settleIn() {
     if (await this.world.version() !== this.schemaVersion) await this.look();
@@ -334,7 +339,7 @@ export class Retcon {
 
   /** The values in what an action was given that have a name: [{ name, value }], and for a change by another program also the row, `at`. */
   async named(id) {
-    const now = await this.action(id), cols = (t) => this.world.find(t)?.cols;
+    const now = await this.action(id), cols = columnsOf(this.world);
     if (!now) return [];
     return now.name === '@outside' ? outsideFields({ ...(await this.action(id, 0)), input: now.input }, cols) : fields(now.name, now.input, cols).map(({ name, value }) => ({ name, value }));
   }
@@ -343,15 +348,16 @@ export class Retcon {
   async correct(id, say) {
     const now = await this.action(id);
     if (!now) throw new Error(`There is no action ${id}.`);
-    return corrected(now.name === '@outside' ? { ...(await this.action(id, 0)), input: now.input } : now, say, (t) => this.world.find(t)?.cols);
+    return corrected(now.name === '@outside' ? { ...(await this.action(id, 0)), input: now.input } : now, say, columnsOf(this.world));
   }
 
   /** Answer a held decision: `{ verdict: 'keep' }`, `{ verdict: 'drop' }` or `{ verdict: 'replace', input }`. */
-  async decide(id, { verdict, input, reason = null, by = null }) {
-    if (!(await this.waiting()).some((h) => h.id === Number(id))) throw new Error(`Action ${id} is not waiting for a decision.`);
+  async decide(id, { verdict, input, reason = null, by = null } = {}) {
+    const open = (await this.waiting()).find((h) => h.id === Number(id));
+    if (!open) throw new Error(`Action ${id} is not waiting for a decision.`);
     if (verdict === 'keep') {
       await this.db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [Number(id)]);
-      await this.meta('kept:' + Number(id), dump((await this.action(id)).input));
+      await this.meta('kept:' + Number(id), dump({ input: (await this.action(id)).input, knew: differing(open.brief) }));
       return null;
     }
     if (verdict !== 'drop' && verdict !== 'replace') throw new Error('Answer keep, drop or replace.');
@@ -385,12 +391,12 @@ export class Retcon {
   /** Where the outside world got something other than what history now says it should have. */
   async amends() {
     return (await this.effectRows("(sent IS NOT NULL AND coalesce(want,'null') != coalesce(squared,sent)) OR (held = 1 AND sent IS NULL AND want IS NOT NULL)"))
-      .map((e) => ({ ...e, type: e.want == null ? 'retract' : e.sent == null ? 'send' : 'correct' }));
+      .map((e) => ({ ...e, type: e.want == null ? 'retract' : e.sent == null ? 'send' : e.squared === null ? 'again' : 'correct' }));
   }
 
   async effectRows(where) {
     return (await this.db(`SELECT id,action,kind,want,sent,note,squared FROM _retcon_effects WHERE ${where} ORDER BY action, rowid`))
-      .map(([id, action, kind, want, sent, note, squared]) => ({ id, action, kind, want: load(want), sent: load(sent), note, ...(squared && { squared: load(squared) }) }));
+      .map(([id, action, kind, want, sent, note, squared]) => ({ id, action, kind, want: load(want), sent: load(sent), note, ...(squared != null && { squared: load(squared) }) }));
   }
 
   /** Deliver waiting effects with your own senders: `{ email: async (payload, id) => ... }`. `id` is a stable idempotency key. */

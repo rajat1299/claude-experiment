@@ -146,6 +146,9 @@ export class World {
   /** Take the triggers off for a moment, because SQLite refuses some schema changes while they are there. */
   async uninstall() { for (const t of this.tables.keys()) for (const ev of 'priud') this.raw.exec(`DROP TRIGGER IF EXISTS ${q(`_retcon_${ev}_${t}`)}`); }
 
+  /** SQLite has a lock of its own for this. */
+  alone(fn) { return fn(); }
+
   async forget() {
     for (const kind of ['trigger', 'table']) for (const [name] of this.raw.all("SELECT name FROM sqlite_schema WHERE type=? AND name LIKE '\\_retcon\\_%' ESCAPE '\\'", [kind]).rows) this.raw.exec(`DROP ${kind} ${q(name)}`);
   }

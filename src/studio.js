@@ -13,7 +13,7 @@ export async function studio(rc, { file, port = 0, quiet = false }) {
   let plan = null;
   const show = (p) => ({ summary: p.summary, entries: p.entries.map((e) => ({ ...e, note: { before: sentence({ ...e, note: e.note.before }), after: e.note.after } })), rows: p.rows, outside: p.outside.filter((o) => o.type !== 'cancel' && o.type !== 'waiting'), from: p.line[0].ts });
   const api = {
-    overview: async ({ before }) => ({ file, size: await rc.size(), actions: (await rc.history({ limit: 1500, before: before ?? Infinity })).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: await rc.amends(), held: await Promise.all((await rc.held()).map(async (h) => ({ ...h, fields: await rc.named(h.id) }))), revisions: (await rc.revisions()).map(({ entries, ...r }) => ({ ...r, touched: entries.length, what: what(r.change) })), code: Object.keys(rc.handlers).filter((n) => !n.startsWith('@')) }),
+    overview: async ({ before }) => ({ file, size: await rc.size(), actions: (await rc.history({ limit: 1500, before: before ?? Infinity })).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: await rc.amends(), held: await Promise.all((await rc.held()).map(async (h) => { const a = await rc.action(h.id); return { ...h, actor: a.actor, note: sentence(a), fields: await rc.named(h.id) }; })), revisions: (await rc.revisions()).map(({ entries, ...r }) => ({ ...r, touched: entries.length, what: what(r.change) })), code: Object.keys(rc.handlers).filter((n) => !n.startsWith('@')) }),
     async action({ id }) {
       let a = await rc.action(id);
       if (!a) return null;

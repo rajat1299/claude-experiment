@@ -24,7 +24,7 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
       obj({ kind: str('For example "email" or "refund"'), payload: { type: 'object', description: 'Everything needed to deliver it, including who it is for' }, why: str('In a few words, why') }, ['kind', 'payload', 'why']),
       async ({ kind, payload, why }) => dump(await me.effect(kind, payload, { note: why }))],
     history: ['Recent actions by everyone, newest last.', obj({ limit: { type: 'integer', minimum: 1, maximum: 200 }, actor: str('Only this actor'), find: str('Only actions that mention this') }),
-      async ({ limit = 30, actor: who, find }) => (await rc.catchUp(), await rc.history({ limit: Math.min(200, Math.max(1, limit)), actor: who, text: find })).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${mark(a)}${sentence(a)}`).join('\n') || 'Nothing yet.'],
+      async ({ limit = 30, actor: who, find }) => (await rc.catchUp(), await rc.history({ limit: Math.min(200, Math.max(1, Math.trunc(Number(limit)) || 30)), actor: who, text: find })).map((a) => `#${a.id} ${new Date(a.ts).toISOString()} ${a.actor}: ${mark(a)}${sentence(a)}`).join('\n') || 'Nothing yet.'],
     what_if: ['See what would be different today if some past actions had never happened, or had been given something else. Changes nothing.',
       obj({ remove: { type: 'array', items: { type: 'integer' }, description: 'Action numbers to take out' }, amend: { type: 'object', description: 'Action number to what it should have been given. Only the values that change, by name, are enough: {"12": {"price": 389}}' } }),
       async (change) => { const p = await rc.plan(await fixed(pick(change))); try { return report(p); } finally { await p.discard(); } }],
@@ -52,6 +52,7 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
     if (!line.trim()) continue;
     let m;
     try { m = JSON.parse(line); } catch { send({ id: null, error: { code: -32700, message: 'Not valid JSON' } }); continue; }
+    if (m === null || typeof m !== 'object') { send({ id: null, error: { code: -32600, message: 'Not a request' } }); continue; }
     if (m.id === undefined) continue; // a notification
     const method = Object.hasOwn(methods, m.method) ? methods[m.method] : null;
     if (!method) { send({ id: m.id, error: { code: -32601, message: `Unknown method: ${m.method}` } }); continue; }

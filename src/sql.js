@@ -1,7 +1,7 @@
 import { dump } from './codec.js';
 
 /** Strings, quoted names, comments, words, and everything else one character at a time. */
-export const TOKEN = /[eE]'(?:\\[^]|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\$([A-Za-z_]\w*)?\$[^]*?\$\1\$|--[^\n]*|\/\*(?:[^]*?\*\/|[^]*$)|[A-Za-z_][\w$]*|\d+(?:\.\d+)?|[^]/g;
+export const TOKEN = /[eE]'(?:\\[^]|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\$([A-Za-z_]\w*)?\$[^]*?\$\1\$|--[^\n]*|\/\*(?:[^]*?\*\/|[^]*$)|[A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*|\d+(?:\.\d+)?|[^]/g;
 
 /** An action is made of single statements that read or change rows. Anything else is refused, however it is dressed up. */
 export function onlyOne(sql) {
@@ -25,7 +25,7 @@ export const bare = (t) => (t[0] === '"' || t[0] === '`' ? t.slice(1, -1).replac
 export function nameAt(w, i) {
   let name = '';
   for (;;) {
-    if (w[i]?.t === '[') { let j = i + 1; while (w[j] && w[j].t !== ']') j++; if (!w[j]) return [null, i]; name += w.slice(i + 1, j).map((x) => x.t).join(' '); i = j + 1; } else if (/^["`A-Za-z_]/.test(w[i]?.t ?? '')) name += bare(w[i++].t); else return [null, i];
+    if (w[i]?.t === '[') { let j = i + 1; while (w[j] && w[j].t !== ']') j++; if (!w[j]) return [null, i]; name += w.slice(i + 1, j).map((x) => x.t).join(' '); i = j + 1; } else if (/^["`A-Za-z_\u0080-\uffff]/.test(w[i]?.t ?? '')) name += bare(w[i++].t); else return [null, i];
     if (w[i]?.t !== '.') return [name, i];
     name += '.'; i++;
   }
@@ -82,7 +82,7 @@ export function insertParts(sql, params = []) {
   const auto = (n) => { if (mine[0].low !== 'values') return null; const out = rows().map((r) => empty(r[n])); return out.includes(null) ? null : out; };
   /** The parameters that a part of this statement uses. */
   const given = (part) => { const p = words(part); return !Array.isArray(params) ? Object.fromEntries(Object.entries(params).filter(([k]) => p.some((x, n) => /^[:@$]$/.test(x.t) && p[n + 1]?.t === k.replace(/^[:@$]/, '')))) : numbered ? params : params.slice(0, p.filter((x) => x.t === '?').length); };
-  return { head, table, cols, body: sql.slice(w[from].at, w[k - 1].end), kind: mine[0].low, picky: /^(on)$/.test(w[k]?.low ?? '') || /\bor\s+ignore\b/i.test(head), tail: k < w.length ? sql.slice(w[k].at) : '', before: sql.slice(0, w[start].at), auto, given, count: () => rows().length, width: () => rows()[0]?.length ?? 0 };
+  return { head, table, cols, at: w[from].at, body: sql.slice(w[from].at, w[k - 1].end), kind: mine[0].low, picky: /^(on)$/.test(w[k]?.low ?? '') || /\bor\s+ignore\b/i.test(head), tail: k < w.length ? sql.slice(w[k].at) : '', before: sql.slice(0, w[start].at), auto, given, count: () => rows().length, width: () => rows()[0]?.length ?? 0 };
 }
 
 /** Two answers with the same rows in another order, to a question that did not ask for one. */

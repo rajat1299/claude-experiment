@@ -183,3 +183,119 @@ test('gate: a question goes away only when it is answered', { skip }, async () =
   assert.deepEqual((await vet.query("SELECT f.amount::float, d.mg::float, s.n::float FROM food f, dose d, stock s WHERE f.name='Bramble' AND d.name='Bramble' AND what='drug'")).rows, [{ amount: 62, mg: 1.24, n: 97.96 }]);
   await other.close();
 });
+
+test('gate: a commit never says yes while something is lost', { skip }, async () => {
+  const { rc, guest } = await start(`CREATE TABLE t(id int PRIMARY KEY, n int); INSERT INTO t VALUES(1,0),(2,0); CREATE TABLE log(id serial PRIMARY KEY, n int);
+    CREATE FUNCTION bump(k int) RETURNS int LANGUAGE sql AS 'UPDATE t SET n=n+1 WHERE id=k RETURNING n'; CREATE FUNCTION how() RETURNS text LANGUAGE sql STABLE AS $$ SELECT current_setting('app.mode', true) $$; CREATE TABLE m(id serial PRIMARY KEY, mode text); CREATE TABLE loose(n int)`);
+  const a = await guest('a'), b = await guest('b');
+  const all = async (sql, c = a) => (await c.query(sql)).rows.map((r) => Object.values(r));
+
+  // Something in it cannot be followed, so it cannot be done again on top of what the other one wrote.
+  await a.query('BEGIN'); await a.query('SELECT n FROM t WHERE id=1'); await a.query('SELECT pg_backend_pid()'); await a.query('UPDATE t SET n=n+10 WHERE id=2');
+  await b.query('UPDATE t SET n=5 WHERE id=1');
+  const said = await a.query('COMMIT').then(() => 'ok', code), n = (await all('SELECT n FROM t WHERE id=2'))[0][0];
+  assert.ok(said === '40001' ? n === 0 : said === 'ok' && n === 10, `${said} and ${n}`);
+
+  // The program's own last number is not one of Retcon's.
+  await a.query('INSERT INTO log(n) VALUES(1)');
+  assert.deepEqual(await all('SELECT lastval()::int'), [[1]]);
+
+  // Several statements in one message are one transaction.
+  assert.equal(await a.query('INSERT INTO t VALUES(3,0); INSERT INTO t VALUES(1,0)').then(() => 'ok', code), '23505');
+  assert.deepEqual(await all('SELECT * FROM t WHERE id=3'), []);
+
+  // A function that writes is a change, also when it is called by a SELECT.
+  assert.deepEqual(await all('SELECT bump(1)'), [[6]]);
+  const [last] = await rc.history({ limit: 1 });
+  assert.equal(last.name, '@do');
+  await (await rc.plan({ remove: last.id })).apply();
+  assert.deepEqual(await all('SELECT n FROM t WHERE id=1'), [[5]]);
+
+  // What a setting was belongs to the action, and is the same when it is done again.
+  await a.query("SET app.mode='night'"); await a.query('INSERT INTO m(mode) SELECT how() FROM t WHERE id=1 AND n<9'); await a.query("SET app.mode='day'");
+  console.log(JSON.stringify((await rc.history()).slice(-3)));
+const made = (await rc.history()).findLast((x) => x.input?.sql?.startsWith('INSERT INTO m'));
+  await (await rc.plan({ amend: { [made.id]: { sql: 'INSERT INTO m(mode) SELECT how() FROM t WHERE id=2 AND n<99', params: [] } } })).apply();
+  assert.deepEqual(await all('SELECT mode FROM m'), [['night']]);
+});
+
+test('gate: random transactions, repaired in random ways, end as if they had happened that way', { skip }, async () => {
+  const SCHEMA = 'CREATE TABLE jar(id int PRIMARY KEY, g int, n int); CREATE TABLE note(id text PRIMARY KEY, said int)';
+  const FILL = 'INSERT INTO jar SELECT i, i%3, i*10 FROM generate_series(1,6) i';
+  const s = (sql) => ({ sql });
+  // What a program looks at first, and what it then does. `m` is everything it has seen in earlier transactions, in one number.
+  const programs = {
+    mix: [([a, b]) => [s(`SELECT n FROM jar WHERE id=${a}`), s(`SELECT n FROM jar WHERE id=${b}`)], ([, , c], [x, y], m) => [s(`UPDATE jar SET n=${(x[0].n * 3 + y[0].n + m + 7) % 1000} WHERE id=${c}`)]],
+    branch: [([a]) => [s(`SELECT sum(n)::int AS n FROM jar WHERE g=${a % 3}`)], ([a, b], [x], m) => (x[0].n % 2 ? [s(`INSERT INTO note VALUES('n${b}',${m}) ON CONFLICT(id) DO UPDATE SET said=note.said+1`)] : [s(`DELETE FROM note WHERE id='n${b}'`), s(`UPDATE jar SET n=n+1 WHERE id=${a}`)])],
+    save: [([a, b]) => [s(`SELECT n FROM jar WHERE id=${a}`), { verb: 'SAVEPOINT', name: 'x; "y' }, s(`INSERT INTO note VALUES('n${b}',${a})`), { verb: 'ROLLBACK TO', name: 'x; "y' }], ([, b], [x, , y], m) => [s(y.error ? `UPDATE note SET said=said+${x[0].n % 7} WHERE id='n${b}'` : `INSERT INTO note VALUES('n${b}',${(x[0].n + m) % 50})`), { verb: 'SAVEPOINT', name: 'q' }, s('UPDATE jar SET n=0'), { verb: 'ROLLBACK TO', name: 'q' }, s(`UPDATE jar SET n=n+${x[0].n % 5 + 1} WHERE id=${b}`)]],
+    top: [([a]) => [s(`SELECT id,n FROM jar ORDER BY n DESC,id LIMIT ${1 + a % 3}`)], (_, [x], m) => x.map((r) => s(`UPDATE jar SET n=${(r.n >> 1) + m % 3} WHERE id=${r.id}`))],
+    look: [([a, b]) => [s(`SELECT n FROM jar WHERE id=${a}`), s(`SELECT count(*)::int AS n FROM note WHERE id<>'n${b}'`)], () => []],
+    back: [([a]) => [s(`UPDATE jar SET n=n+1 WHERE id=${a} RETURNING n`)], ([, b], [x], m) => [s(`UPDATE jar SET n=${x[0].n + m % 10} WHERE id=${b}`)]],
+    set: [([a]) => [s("SET LOCAL work_mem='5MB'"), s(`SELECT n FROM jar WHERE id=${a}`)], ([, b], [, x]) => [s(`UPDATE jar SET n=n+${x[0].n % 9} WHERE id=${b}`)]],
+  };
+  const learn = (m, saw) => (m * 3 + saw.reduce((k, x) => (Array.isArray(x) ? x.reduce((q, r) => (typeof r.n === 'number' ? (q * 7 + r.n) % 997 : q), k) : k), 0)) % 997;
+  /** Runs one transaction as its program would, and says what it saw before it decided. */
+  const live = async (c, { name, args }, m) => {
+    const [reads, writes] = programs[name], saw = [];
+    await c.query('BEGIN');
+    const go = async (x) => (x.verb ? (await c.query(`${x.verb} "${x.name.replaceAll('"', '""')}"`), null) : (await c.query(x.sql)).rows);
+    for (const x of reads(args)) saw.push(await go(x).catch((e) => ({ error: e.message })));
+    for (const x of writes(args, saw, m)) await go(x);
+    await c.query('COMMIT');
+    return saw;
+  };
+  const state = async (c) => [(await c.query('SELECT id,n FROM jar ORDER BY id')).rows, (await c.query('SELECT * FROM note ORDER BY id')).rows];
+  const { rc, guest } = await start(SCHEMA + ';' + FILL), pg = (await import('pg')).default;
+  const plain = new pg.Client({ connectionString: URL_ });
+  await plain.connect(); open_.unshift(() => plain.end().catch(() => {}));
+  await plain.query(SCHEMA.replaceAll('CREATE TABLE', 'CREATE TEMP TABLE'));
+  /** What there would be if this history had simply happened, in a database without Retcon. */
+  const truth = async (hist) => {
+    await plain.query('TRUNCATE jar, note;' + FILL);
+    const mind = {};
+    for (const h of hist) if (!h.gone) { if (h.sql) await plain.query(h.sql); else mind[h.who] = learn(mind[h.who] ?? 0, await live(plain, h, mind[h.who] ?? 0)); }
+    return state(plain);
+  };
+  const desk = await guest('desk');
+  let start_ = 0;
+  for (let round = 0; round < Number(process.env.RUNS ?? 12); round++) {
+    const r = rng(SEED * 7919 + round), pick = (n) => Math.floor(r() * n), hist = [], mind = {}, cs = [];
+    await desk.query(`DELETE FROM note; DELETE FROM jar; ${FILL}`);
+    start_ = (await rc.history({ limit: 1 }))[0].id;
+    for (let i = 0; i < 3; i++) cs.push(await guest(`P${i}/${round}`));
+    for (let i = 8 + pick(8); i--;) {
+      const h = r() < 0.25 ? { a: 1 + pick(6), v: pick(100) } : { who: pick(3), name: Object.keys(programs)[pick(7)], args: [1 + pick(6), 1 + pick(6), 1 + pick(6)] };
+      if (h.a) { h.sql = `UPDATE jar SET n=${h.v} WHERE id=${h.a}`; await desk.query(h.sql); } else { h.saw = await live(cs[h.who], h, mind[h.who] ?? 0); mind[h.who] = learn(mind[h.who] ?? 0, h.saw); }
+      hist.push(h);
+    }
+    const log = (await rc.history()).filter((a) => a.id > start_), where = `SEED=${SEED}, round ${round}`;
+    assert.equal(log.length, hist.length, where);
+    log.forEach((a, i) => { hist[i].id = a.id; });
+    const before = await state(desk);
+    assert.deepEqual(before, await truth(hist), where);
+    /** The program again: it knows nothing but what the question tells it, and what it was told before. */
+    const answer = ({ seen, decision }) => {
+      const me = hist.find((h) => h.id === decision.action);
+      if (me.sql) return { verdict: 'keep' };
+      const [reads, writes] = programs[me.name];
+      for (const x of seen) { const h = hist.find((y) => y.id === x.id); if (h?.saw && x.part < h.saw.length) h.saw[x.part] = x.saw; }
+      const m = hist.slice(0, hist.indexOf(me)).reduce((k, h) => (!h.gone && h.who === me.who ? learn(k, h.saw) : k), 0);
+      const steps = [...reads(me.args).map((x, i) => (me.saw[i]?.error ? { ...x, fails: true } : x)), ...writes(me.args, me.saw, m)];
+      const plainly = (l) => JSON.stringify(l.map((x) => [x.sql, x.verb, x.name, !!x.fails]));
+      return plainly(steps) === plainly(decision.input.steps) ? { verdict: 'keep' } : { verdict: 'replace', input: { steps: steps.map((x) => (x.sql ? { params: [], ...x } : x)) } };
+    };
+    let first;
+    for (let k = 0; k < 3; k++) {
+      const h = hist[pick(hist.length)];
+      let change;
+      if (h.gone) { change = { restore: [h.id] }; h.gone = false; } else if (h.sql && r() < 0.7) { h.sql = `UPDATE jar SET n=${pick(100)} WHERE id=${h.a}`; change = { amend: { [h.id]: { sql: h.sql, params: [] } } }; } else { change = { remove: [h.id] }; h.gone = true; }
+      const done = await (await rc.plan(change, round % 2 ? { rethink: answer } : {})).apply();
+      first ??= done.rev;
+      for (let q, n = 0; (q = (await rc.held())[0]); n++) { assert.ok(n < 60, where + ' never ends'); await rc.decide(q.id, answer(q.brief)); }
+      assert.deepEqual(await state(desk), await truth(hist), `${where}, change ${k}`);
+    }
+    await (await rc.plan({ back: first })).apply();
+    assert.deepEqual([await state(desk), await rc.held()], [before, []], `${where}, taken back`);
+    for (const c of cs) await c.end();
+  }
+});
