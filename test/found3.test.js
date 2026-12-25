@@ -152,3 +152,39 @@ test("an agent that looked at Retcon's own notes is not asked about those", asyn
   assert.equal(plan.summary.held ?? 0, 0);
   await plan.apply();
 });
+
+test('a correction in code names only what was wrong, and a slip of the pen is refused', async () => {
+  const handlers = { show: async (c, i) => { await c.exec('INSERT INTO show VALUES(?,?,?)', [i.id, i.title, i.seats]); } };
+  const rc = await open(':memory:', { schema: 'CREATE TABLE show(id INTEGER PRIMARY KEY, title TEXT, seats INT)', handlers });
+  await rc.act('show', { id: 1, title: 'The Tempest', seats: 6 });
+  await assert.rejects(repair(rc, { amend: { 1: { saets: 12 } } }), /was not given "saets".*"id", "title", "seats"/);
+  await repair(rc, { amend: { 1: { seats: 12 } } });
+  assert.deepEqual(all(rc, 'SELECT * FROM show'), [[1, 'The Tempest', 12]]);
+  await repair(rc, { amend: { 1: { id: 1, title: 'Macbeth', seats: 5, note: 'new' } } });
+  assert.deepEqual((await rc.action(1)).input, { id: 1, title: 'Macbeth', seats: 5, note: 'new' });
+});
+
+test('repairs before new code can be undone by whoever has the old code', async () => {
+  const add = (n) => async (c, i) => { await c.exec('INSERT INTO t VALUES(?,?)', [i.id, i.v + n]); }, old = add(0), later = async (c, i) => { await c.exec('INSERT INTO t VALUES(?,?)', [i.id, i.v + 100]); };
+  const rc = await open(':memory:', { schema: 'CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)', handlers: { a: old } });
+  await rc.act('a', { id: 1, v: 1 }); await rc.act('a', { id: 2, v: 2 });
+  await repair(rc, { amend: { 1: { v: 5 } } });
+  await repair(rc, { patch: { a: later } });
+  assert.deepEqual(all(rc, 'SELECT * FROM t'), [[1, 105], [2, 102]]);
+  await assert.rejects(repair(rc, { back: 1 }), /changed the code of a\. .*old version/);
+  await repair(rc, { patch: { a: old } });
+  await repair(rc, { back: 1 });
+  assert.deepEqual(all(rc, 'SELECT * FROM t'), [[1, 1], [2, 2]]);
+});
+
+test('who saw something else and did nothing after it is named in the report', async () => {
+  const rc = await make(OWLS), s = await rc.session({ actor: 'Scale' }), t = await rc.session({ actor: 'Vet' }), u = await rc.session({ actor: 'Keeper' });
+  await s.do('UPDATE owl SET grams=411 WHERE id=1');
+  await t.look('SELECT grams FROM owl WHERE id=1');
+  await u.look('SELECT grams FROM owl WHERE id=1');
+  await u.do("UPDATE owl SET name='Fir' WHERE id=2");
+  const plan = await rc.plan({ amend: { 1: { grams: 211 } } });
+  assert.deepEqual(plan.idle.map((e) => e.id), [2]);
+  assert.match(report(plan), /did nothing after it: Vet \(#2\)/);
+  await plan.discard();
+});

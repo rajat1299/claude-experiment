@@ -177,7 +177,12 @@ export function corrected(action, say, cols) {
   const has = fields(name, input, cols), now = { ...input }, to = new Map();
   for (const [k, v] of Object.entries(say)) {
     const f = has.find((x) => x.name === k || x.full === k) ?? has.find((x) => x.name.toLowerCase() === k.toLowerCase()) ?? byValue(has, k, action, step);
-    if (!f && !step) { now[k] = v; continue; }
+    if (!f && !step) {
+      // Nobody should read "Done" after a slip of the pen. Something really new can be added along with everything else.
+      const left = Object.keys(input).filter((x) => !(x in say));
+      if (left.length) throw new Error(`Action ${id} was not given "${k}". It was given ${list(Object.keys(input))}. To add something new, give all of those as well.`);
+      now[k] = v; continue;
+    }
     const many = f ? [] : has.filter((x) => bareName(x.name) === k);
     const text = f || many.length ? null : byWords(has, k, v, action, step);
     if (text) { to.set(text, String(to.get(text) ?? text.value).replaceAll(k, () => v)); continue; }

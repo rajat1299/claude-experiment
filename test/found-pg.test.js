@@ -176,7 +176,7 @@ test('a Date as a parameter', { skip }, async () => {
 
 test('a trigger function that was rewritten ends the stretch', { skip }, async () => {
   const f = (k) => `CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.fee = NEW.n * ${k}; RETURN NEW; END $$`; const d = await db(K + `CREATE TABLE o(id int PRIMARY KEY, n int, fee int); ${f(10)}; CREATE TRIGGER f BEFORE INSERT ON o FOR EACH ROW EXECUTE FUNCTION f()`);
-  const rc = await watch(d, { handlers: { x, async t(c) { const r = await c.one('SELECT n FROM k WHERE id=1'); await c.exec('INSERT INTO o VALUES(1,$1)', [r.n]); } } }); await rc.act('x', A1); await rc.act('t'); await rc.migrate(f(1000)); await assert.rejects(undo(rc, { remove: [1] }), /older than the last schema change/);
+  const rc = await watch(d, { handlers: { x, async t(c) { const r = await c.one('SELECT n FROM k WHERE id=1'); await c.exec('INSERT INTO o VALUES(1,$1)', [r.n]); } } }); await rc.act('x', A1); await rc.act('t'); await rc.migrate(f(1000)); await assert.rejects(undo(rc, { remove: [1] }), /can no longer be repaired/);
 });
 
 test('an app trigger whose name sorts before ours', { skip }, async () => {

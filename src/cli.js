@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { open, reopen } from './index.js';
-import { json } from './codec.js';
+import { dump, json } from './codec.js';
 import { columnsOf, leftovers } from './fields.js';
 import { clip, letters, mark, news, question, report, sentence, status, what } from './words.js';
 
@@ -59,7 +59,7 @@ Agents
                                          --allow-repair lets this agent change the past too
   retcon serve postgres://localhost      let in programs that know nothing about Retcon. They connect to port 5433 instead
                                          of to PostgreSQL, and every transaction is recorded with what it read
-                                         [--port 5433]
+                                         [--port 5433] [--looks also records what ordinary programs only looked at]
   --programs web,worker                  with any command: these are ordinary programs, where one transaction has
                                          nothing to do with the next. Remembered, and saves you many questions
   Or from any shell. Keep --session the same for one agent, so Retcon knows what it has read:
@@ -76,7 +76,7 @@ Options
 
 const OPTIONS = { allowPositionals: true, options: {
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
-  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
+  by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
 try { parsed = parseArgs(OPTIONS); } catch (e) { console.error(`retcon: ${e.message.split('. ')[0]}. Run retcon --help.`); process.exit(1); }
 const { values: o, positionals: [cmd, given, ...rest] } = parsed;
@@ -108,13 +108,16 @@ const shell = (command, text, env = {}) => new Promise((ok, no) => {
 const asker = (command) => command && (async (brief) => {
   if (o['only-related'] && !brief.related) return { verdict: 'keep', reason: 'Nobody was asked, because it mentions nothing that is different.' };
   const out = await shell(command, question({ brief }));
-  try { return JSON.parse(/\{[\s\S]*\}/.exec(out)[0]); } catch { throw new Error(`The --ask command did not answer with JSON: ${out.slice(0, 200)}`); }
+  let answer;
+  try { answer = JSON.parse(/\{[\s\S]*\}/.exec(out)[0]); } catch { /* said below */ }
+  if (!['keep', 'drop', 'replace'].includes(answer?.verdict)) throw new Error(`The --ask command has to print {"verdict":"keep"}, {"verdict":"drop"} or {"verdict":"replace","input":{…}}. It printed: ${clip(out, 200) || 'nothing'}`);
+  return answer;
 });
 
 async function change(rc, what) {
   const plan = await rc.plan(what, { rethink: asker(o.ask) });
   const { summary, rows, outside, broken } = plan, rest = Object.entries(what.amend ?? {}).flatMap(([n, input]) => { const e = plan.entries.find((x) => x.id === Number(n)); return e ? forgotten(rc, e.name, e.input, input) : []; }).join('');
-  const lost = plan.entries.some((e) => /^No code is registered/.test(e.reason ?? '')) ? '\nSome of these actions were done by code. Add --code with the file that exports it, and they run again instead of waiting for you.' : '';
+  const lost = byCode(plan);
   if (o.apply) {
     if (broken.length) { await plan.discard(); throw new Error(`Nothing was changed, because the new version of action ${broken[0].id} fails: ${broken[0].error}`); }
     const text = report(plan, { rows: LIMIT, done: true }), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
@@ -126,7 +129,9 @@ async function change(rc, what) {
 }
 /** Corrected in one place, and still there in another. */
 const forgotten = (rc, name, was, now) => leftovers(name, was, now, columnsOf(rc.world)).map((f) => `\nNote: ${json(f.value)} is still there as "${f.name}". If that should change too, give both.`);
-const hints = (s) => (s.open ? `\n  retcon questions ${file}` : '') + (s.correct ? `\n  retcon letters ${file}` : '');
+const code = o.code ? ` --code ${o.code}` : '';
+const hints = (s) => (s.open ? `\n  retcon questions ${file}${code}` : '') + (s.correct ? `\n  retcon letters ${file}` : '') + ((s.open || s.correct) && file.includes(':…@') ? '\n(… stands for your password)' : '');
+const byCode = (plan) => (plan.entries.some((e) => /^No code is registered/.test(e.reason ?? '')) ? '\nSome of these actions were done by code. Add --code with the file that exports it, and they run again instead of waiting for you.' : '');
 
 /** One step of an agent that works from a shell. */
 async function me(rc) {
@@ -204,6 +209,21 @@ const commands = {
   },
   async settle(rc) { if (!rest[0]) throw new Error(`Which one? retcon letters ${file} shows an id at the end of each line.`); if (!(await rc.amends()).some((e) => e.id === rest[0])) throw new Error(`Nothing open has the id ${rest[0]}.`); await rc.settle(rest[0], o.note); print({ settled: rest[0] }, 'Marked as dealt with.'); },
   async questions(rc) {
+    if (o.ask) {
+      // The oldest first: another answer there can change what the later ones are about, or settle them.
+      const ask = asker(o.ask), wanted = (x) => (!o.actor || x.actor?.toLowerCase() === o.actor.toLowerCase()) && (!rest[0] || x.id === id(rest[0])) && x.brief, done = [];
+      for (const seen = new Set(); ;) {
+        const h = (await rc.held()).find((x) => wanted(x) && !seen.has(x.id + dump(x.brief.seen)));
+        if (!h) break;
+        seen.add(h.id + dump(h.brief.seen));
+        const answer = await ask(h.brief);
+        await rc.decide(h.id, { ...answer, by: h.actor });
+        done.push({ id: h.id, ...answer });
+        if (!o.json) console.log(`#${h.id}  ${h.actor}: ${answer.verdict}${answer.reason ? `. ${answer.reason}` : ''}`);
+      }
+      const s = await rc.status();
+      return print({ answers: done, status: s }, `${done.length ? '' : 'No decisions are waiting.\n'}${status(s)}${hints(s)}`);
+    }
     const h = (await rc.held()).filter((x) => (!o.actor || x.actor?.toLowerCase() === o.actor.toLowerCase()) && (!rest[0] || x.id === id(rest[0])));
     if (rest[0] || !h.length) return print(h, h.map((x) => question(x, `retcon decide ${file} ${x.id}`)).join('') || (rest[0] ? `Action ${rest[0]} is not waiting for a decision.` : 'No decisions are waiting.'));
     const done = new Map();
@@ -212,11 +232,12 @@ const commands = {
     print(h, [...near.map((x) => [show(x), ...news(x).map((l) => '      ' + l)].join('\n')),
       far.length && `\nThese came after the change but mention nothing that is different. To keep them all: retcon decide ${file} unrelated keep\n${far.map(show).join('\n')}`,
       far.length > 4 && `\nIs ${[...new Set(far.map((x) => x.actor))].join(' or ')} an ordinary program, where one transaction has nothing to do with the next? Say so with --programs ${[...new Set(far.map((x) => x.actor))].join(',')} and it is never asked about these again.`,
-      `\nAnswer with: retcon decide ${file} ${near[0]?.id ?? far[0].id} keep, or drop, or a new input. Everything about one: retcon questions ${file} ${near[0]?.id ?? far[0].id}`].filter(Boolean).join('\n'));
+      `\nAnswer with: retcon decide ${file} ${near[0]?.id ?? far[0].id}${code} keep, or drop, or a new input. Everything about one: retcon questions ${file} ${near[0]?.id ?? far[0].id}`].filter(Boolean).join('\n'));
   },
   async decide(rc) {
     const answer = rest.at(-1), which = rest.slice(0, -1);
     if (!which.length) throw new Error('Which action, and keep, drop or a new input?');
+    if (!/^[-{]/.test(answer.trim()) && !['keep', 'drop'].includes(answer)) throw new Error(`Answer keep, drop or a new input in braces, like '{"price": 389}'. "${clip(answer, 40)}" is none of these.`);
     const given = ['keep', 'drop'].includes(answer) ? { verdict: answer } : fromJson(answer, 'The new input');
     const verdict = given?.verdict ? given : { verdict: 'replace', input: given };
     const before = await rc.held(), ids = which[0] === 'unrelated' ? before.filter((h) => h.brief?.related === false).map((h) => h.id) : which.map(id);
@@ -239,7 +260,7 @@ const commands = {
       done.push(n);
       const now = await rc.action(n);
       notes.push(...(now.state === 'failed' ? [`Note: #${n} does not go through any more: ${now.error}`] : []), ...forgotten(rc, was.name, was.input, now.input).map((x) => x.trim()));
-      if (r) { texts.push(report(r.plan, { rows: LIMIT, done: true })); revs.push(r.rev); }
+      if (r) { texts.push(report(r.plan, { rows: LIMIT, done: true }) + byCode(r.plan).replace(/^\n/, '\n\n')); revs.push(r.rev); }
     }
     const s = await rc.status(), more = (await rc.held()).filter((h) => !before.some((b) => b.id === h.id)).length;
     print({ decided: done, settledByOthers: gone, repairs: revs, status: s }, [...texts, `Decided ${done.length > 8 ? done.length : done.map((n) => '#' + n).join(', ')}.${gone.length ? ` ${gone.map((n) => '#' + n).join(', ')} no longer needed an answer after that.` : ''}${more ? ` That puts ${more} more decision(s) in question.` : ''}${revs.length ? ` To undo it: retcon back ${file} ${revs[0]} --apply` : ''}`, ...notes, status(s) + hints(s)].join('\n'));
@@ -260,7 +281,7 @@ try {
   if (!where) throw new Error(given ? `${given.slice(4)} is not set.` : 'Which database? Give a file name or a postgres:// address.');
   if (cmd === 'serve') {
     if (!/^postgres(ql)?:/.test(where)) throw new Error('Only a PostgreSQL server can be served like this. For SQLite, use retcon mcp, look and do.');
-    const { serve } = await import('./gate.js'), gate = await serve(where, { port: Number(o.port ?? 5433), programs: (o.programs ?? "").split(",").filter(Boolean) });
+    const { serve } = await import('./gate.js'), gate = await serve(where, { port: Number(o.port ?? 5433), programs: (o.programs ?? "").split(",").filter(Boolean), looks: !!o.looks });
     console.log(`Listening. Connect to 127.0.0.1:${gate.port} instead of ${new URL(where).host}, with the same user, password and database.\nThe name in ?application_name= is the name in the history. "Planner/monday" is Planner, in a conversation called monday.`);
   } else if (cmd === 'demo') {
     const { existsSync } = await import('node:fs');

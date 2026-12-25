@@ -47,7 +47,7 @@ export class Retcon {
     await this.world.loadSchema();
     const old = async () => await this.meta('installed') !== await this.world.fingerprint();
     if (await old()) await this.world.alone(async () => { if (await old()) { await this.world.loadSchema(); await this.install(); } });
-    else if (await this.world.renumbered?.()) await this.cut();
+    else if (await this.world.renumbered?.()) await this.cut('rows without a primary key got new numbers (VACUUM)');
     this.added = JSON.parse(await this.meta('added') ?? '{}');
     this.schemaVersion = await this.world.version();
   }
@@ -55,12 +55,12 @@ export class Retcon {
   /** Start watching. New tables and added columns carry on the same history. Any other schema change ends the stretch that can be repaired, because old rows no longer fit. */
   async install() {
     const { world } = this, shape = await world.shape(), was = JSON.parse(await this.meta('shape') ?? 'null');
-    const grown = !!was && await this.grown(was, shape);
+    const why = was ? await this.grown(was, shape) : 'recording began', grown = !why;
     if (!grown) {
       // Write down what others did up to now while it can still be read.
       const had = Object.keys(was?.tables ?? {}).filter((n) => world.tables.has(n));
       if (had.length && await world.capturing(had)) { await world.begin(); try { await this.claimOutside(); await world.commit(); } catch (e) { await world.rollback(); throw e; } }
-      await this.cut();
+      await this.cut(why);
     }
     await world.installCapture();
     // A new partition is a new piece of a table that was there already. What is in it was put there from outside.
@@ -86,28 +86,32 @@ export class Retcon {
   }
 
   /** What came before can still be read, but no longer repaired. */
-  async cut() {
+  async cut(why) {
+    await this.meta('ended', why);
     await this.meta('floor', (await this.db('SELECT coalesce(max(pos),0) FROM _retcon_log'))[0][0]);
     await this.meta('added', '{}');
   }
 
-  /** If the schema only gained things, write down what the new columns hold as one more change from outside, and say yes. */
+  /** If the schema only gained things, write down what the new columns hold as one more change from outside. Otherwise, what is in the way. */
   async grown(was, now) {
-    const { world } = this, old = Object.keys(was.tables), starts = (a, b) => a.every((x, i) => dump(x) === dump(b[i]));
-    if (!old.every((n) => now.tables[n] && starts(was.tables[n].cols, now.tables[n].cols) && starts(was.tables[n].types, now.tables[n].types) && dump(was.tables[n].key) === dump(now.tables[n].key))) return false;
+    const { world } = this, before = Object.keys(was.tables), gone = await this.unused(before.filter((n) => !now.tables[n])), old = before.filter((n) => !gone.includes(n)), starts = (a, b) => a.every((x, i) => dump(x) === dump(b[i]));
+    const lost = old.find((n) => !now.tables[n]), other = old.find((n) => now.tables[n] && !(starts(was.tables[n].cols, now.tables[n].cols) && starts(was.tables[n].types, now.tables[n].types) && dump(was.tables[n].key) === dump(now.tables[n].key)));
+    if (lost) return `table ${lost} was dropped or renamed`;
+    if (other) return `columns of ${other} were changed`;
     // Other defaults or other rules for the columns that were there already: what was done then would come out differently.
     for (const n of old) {
       const a = was.tables[n], b = now.tables[n], had = new Set((a.rules ?? []).map(dump)), has = new Set((b.rules ?? []).map(dump));
-      if (!starts(a.fills ?? [], b.fills ?? []) || [...had].some((r) => !has.has(r)) || (b.rules ?? []).some((r) => !had.has(dump(r)) && (r[1] ?? a.cols).some((c) => a.cols.includes(c)))) return false;
+      if (!starts(a.fills ?? [], b.fills ?? []) || [...had].some((r) => !has.has(r)) || (b.rules ?? []).some((r) => !had.has(dump(r)) && (r[1] ?? a.cols).some((c) => a.cols.includes(c)))) return `a default or a rule of ${n} was changed`;
     }
     const had = new Set(was.code.map(dump)), has = new Set(now.code.map(dump));
-    if (was.code.some((c) => !has.has(dump(c))) || now.code.some((c) => c[0] === 'trigger' && !had.has(dump(c)) && was.tables[c[1]])) return false;
-    if (!(await world.capturing(old))) return false;
+    const code = was.code.find((c) => !has.has(dump(c)) && !(c[0] === 'trigger' && gone.includes(c[1]))) ?? now.code.find((c) => c[0] === 'trigger' && !had.has(dump(c)) && was.tables[c[1]]);
+    if (code) return code[0] === 'trigger' ? `a trigger on ${code[1]} was changed` : `the ${code[0]} ${code[1]} was changed or dropped`;
+    if (!(await world.capturing(old))) return 'recording was switched off for a while';
     const wide = [];
     for (const n of old) {
       const t = world.tables.get(n), from = was.tables[n].cols.length, fills = [];
       for (let i = from; i < t.cols.length; i++) fills.push(await world.fill(t, i));
-      if (fills.includes(undefined)) return false;
+      if (fills.includes(undefined)) return `${n} got a column whose old values cannot be told`;
       if (fills.length) wide.push({ t, from, fills });
     }
     await world.begin();
@@ -129,7 +133,19 @@ export class Retcon {
       await this.meta('added', JSON.stringify(this.added));
       await world.commit();
     } catch (e) { await world.rollback(); throw e; }
-    return true;
+    return null;
+  }
+
+  /** Dropped tables that nothing here ever looked at or changed. What other programs did to them is of no use to anyone now. */
+  async unused(names) {
+    const out = [], floor = Number(await this.meta('floor') ?? 0);
+    for (const n of names) {
+      const like = `%${dump(n)}%`;
+      if (Number((await this.db("SELECT count(*) FROM _retcon_log WHERE pos > ? AND name != '@outside' AND (tables LIKE ? OR changes LIKE ?)", [floor, like, like]))[0][0])) continue;
+      for (const [id, rev, changes] of await this.db('SELECT id, rev, changes FROM _retcon_log WHERE changes LIKE ?', [like])) await this.db('UPDATE _retcon_log SET changes=? WHERE id=? AND rev=?', [dump(load(changes).filter((c) => c[0] !== n)), id, rev]);
+      out.push(n);
+    }
+    return out;
   }
 
   /** A row from before some columns were added, as it was right after. */
@@ -249,7 +265,7 @@ export class Retcon {
   /**
    * A conversation with an AI agent (or a person). Everything it has looked at so far counts as what its next decision was based on.
    */
-  async session({ actor, id = crypto.randomUUID().slice(0, 8), task = null }) {
+  async session({ actor, session, id = session ?? crypto.randomUUID().slice(0, 8), task = null }) {
     const step = (name) => (input, opts) => {
       const ts = opts?.ts ?? this.clock();
       // A statement may say :now. The moment is written down with it, so it means the same thing on replay.
@@ -257,11 +273,13 @@ export class Retcon {
       return this.act(name, input, { actor, session: id, ...opts, ts });
     };
     if (task != null) await this.meta('task:' + id, task);
+    const send = (kind, payload, opts = {}) => step('@effect')({ kind, payload, key: opts.key }, opts);
     return {
       id,
       look: (sql, params = [], opts) => step('@look')({ sql, params }, opts),
       do: (sql, params = [], opts) => step('@do')({ sql, params }, opts),
-      effect: (kind, payload, opts = {}) => step('@effect')({ kind, payload, key: opts.key }, opts),
+      send,
+      effect: send,
     };
   }
 
@@ -301,7 +319,15 @@ export class Retcon {
   plan({ remove, restore, ...change }, opts) {
     if (remove != null) change.remove = [remove].flat();
     if (restore != null) change.restore = [restore].flat();
-    return this.exclusive(() => plan(this, change, opts));
+    return this.exclusive(async () => {
+      // Naming only what was wrong is enough here as well: { amend: { 1: { capacity: 12 } } }.
+      const amend = change.amend && { ...change.amend };
+      for (const [id, say] of Object.entries(amend ?? {})) {
+        const a = await this.action(id);
+        if (a && a.name !== '@outside' && say && typeof say === 'object' && !['sql', 'params', 'steps', 'payload'].some((k) => a.name[0] === '@' && k in say)) amend[id] = await this.correct(id, say);
+      }
+      return plan(this, amend ? { ...change, amend } : change, opts);
+    });
   }
 
   async settleIn() {
@@ -445,6 +471,7 @@ export class Retcon {
         }
         const old = `SELECT id FROM ${LOG} AND pos < ?`, gone = await one(`SELECT count(*) FROM (${old}) x`, [from]), done = { gone, stay: await this.size() - gone, waits: from < wanted };
         if (!apply || !gone) { await world.rollback(); return done; }
+        await this.meta('ended', 'history was shortened');
         await this.meta('floor', Math.max(Number(await this.meta('floor')), await one(`SELECT max(pos) FROM ${LOG} AND pos < ?`, [from])));
         // A repair that also touched what goes away now can no longer be taken back, nor can any before it.
         await this.meta('settled', Math.max(Number(await this.meta('settled') ?? 0), await one(`SELECT max(rev) FROM _retcon_log WHERE id IN (${old})`, [from])));

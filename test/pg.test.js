@@ -236,6 +236,6 @@ test('Postgres: history carries on when somebody adds a column, and stops when t
   await (await rc.plan({ back: 1 })).apply();
   assert.deepEqual(await all(), ['camp 7 red ', 'gully 9 grey ', 'ridge 5 grey ']);
   await other.exec('ALTER TABLE place DROP COLUMN day');
-  await assert.rejects(rc.plan({ remove: [1] }), /schema change/);
+  await assert.rejects(rc.plan({ remove: [1] }), /can no longer be repaired/);
   await other.close(); await rc.close();
 });

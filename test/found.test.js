@@ -111,8 +111,8 @@ const check = (title, expected, get) => test(title, async () => {
 {
   const T = 'CREATE TABLE p(id TEXT PRIMARY KEY, n INT); CREATE TABLE log(id TEXT PRIMARY KEY, n INT);', TR = 'CREATE TRIGGER tt AFTER INSERT ON p BEGIN INSERT INTO log VALUES(NEW.id,NEW.n); END';
   const a = sql("INSERT INTO p VALUES('a',1)"), b = { amend: { 1: [["INSERT INTO p VALUES('a',5)"]] } };
-  check('trigger created after action 1: refused, or no log row from before it existed', /older than the last schema change/, async () => { const rc = await make(T, [a, (rc) => rc.migrate(TR)]); await repair(rc, b); return all(rc, 'SELECT * FROM log'); });
-  check('trigger dropped after action 1: refused, or the log row it wrote is kept', /older than the last schema change/, async () => { const rc = await make(T + TR, [a, (rc) => rc.migrate('DROP TRIGGER tt')]); await repair(rc, b); return all(rc, 'SELECT * FROM log'); });
+  check('trigger created after action 1: refused, or no log row from before it existed', /can no longer be repaired/, async () => { const rc = await make(T, [a, (rc) => rc.migrate(TR)]); await repair(rc, b); return all(rc, 'SELECT * FROM log'); });
+  check('trigger dropped after action 1: refused, or the log row it wrote is kept', /can no longer be repaired/, async () => { const rc = await make(T + TR, [a, (rc) => rc.migrate('DROP TRIGGER tt')]); await repair(rc, b); return all(rc, 'SELECT * FROM log'); });
 }
 
 // Statements from before a column
@@ -161,7 +161,7 @@ const check = (title, expected, get) => test(title, async () => {
 
 // Vacuum
 {
-  check('no primary key, VACUUM, then take out b: refused', /older than the last schema change/, async () => { const rc = await make('CREATE TABLE p(m TEXT)', [sql("INSERT INTO p VALUES('a')"), sql("INSERT INTO p VALUES('b')"), sql("INSERT INTO p VALUES('c')"), sql("DELETE FROM p WHERE m='a'"), (rc) => rc.raw.exec('VACUUM')]); await repair(rc, { remove: [2] }); return all(rc, 'SELECT * FROM p').map((r) => r.m); });
+  check('no primary key, VACUUM, then take out b: refused', /can no longer be repaired/, async () => { const rc = await make('CREATE TABLE p(m TEXT)', [sql("INSERT INTO p VALUES('a')"), sql("INSERT INTO p VALUES('b')"), sql("INSERT INTO p VALUES('c')"), sql("DELETE FROM p WHERE m='a'"), (rc) => rc.raw.exec('VACUUM')]); await repair(rc, { remove: [2] }); return all(rc, 'SELECT * FROM p').map((r) => r.m); });
 }
 
 // Small things

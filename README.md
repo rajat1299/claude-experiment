@@ -37,7 +37,7 @@ retcon show shop.db 65
 retcon amend shop.db 65 '{"product": "alta"}' --code examples/company.js
 ```
 
-`undo`, `amend`, `restore`, `distrust` and `back` only show what would happen until you add `--apply`. `--code` is there because the shop's agents are plain functions, and Retcon needs them to do their work again. Agents that work with SQL need no code.
+`undo`, `amend`, `restore`, `distrust` and `back` only show what would happen until you add `--apply`. `--code` is there because the shop's agents are plain functions, and Retcon needs them to do their work again (JavaScript only: give it to `decide` too). Agents that work with SQL need no code, and programs in other languages get their questions asked, as described under Decisions.
 
 ## Use it on your own database
 
@@ -87,6 +87,8 @@ Nobody waits for a client that is thinking. A transaction works on its own snaps
 
 A statement that cannot be done over (`random()`, `SKIP LOCKED`, `COPY … FROM`, a procedure) is passed on as it is, and its transaction is written down by what it changed. If somebody else changed what such a transaction had read, it gets 40001 as well. So a program that comes in this way should do what PostgreSQL's manual says of `REPEATABLE READ`: when it gets 40001, start the transaction over.
 
+What programs named with `--programs` only looked at is not written down, because a web page reads a lot and decides little. Add `--looks` to `serve` if yours do decide things by looking. After a repair, the report names everyone who saw something that is different now and did nothing after it.
+
 Tables without a primary key are not watched. A client is told so by a warning when it connects, and `retcon init` lists them.
 
 ### Repairing
@@ -101,13 +103,13 @@ retcon status app.db                                               # what is lef
 
 Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A name that stands in more than one place gets a number (`id#2`), and Retcon says which is which. If you do not know what a value is called, what it says now does as well: `'{"soy": "sesame"}'`. That also works for a few words in the middle of a longer text. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
 
-**Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers, and they count at once (`back` undoes them). Start with the oldest: a different answer there can bring back a later question that you had already answered. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON. With `--only-related` it is not asked about decisions that mention nothing that changed. In [the museum](examples/museum/README.md) that is 8 questions and not 29, but it relies on a guess: a decision can rest on something without mentioning it.
+**Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers, and they count at once (`back` undoes them). Start with the oldest: a different answer there can bring back a later question that you had already answered. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON (`{"verdict": "keep"}`, `{"verdict": "drop"}` or `{"verdict": "replace", "input": {…}, "reason": "…"}`). `retcon questions app.db --ask …` does that for questions that are already waiting. With `--only-related` it is not asked about decisions that mention nothing that changed. In [the museum](examples/museum/README.md) that is 8 questions and not 29, but it relies on a guess: a decision can rest on something without mentioning it.
 
 ```sh
 retcon amend app.db 2 '{"species": "merlin"}' --ask ./ask-my-model.sh --apply
 ```
 
-**Messages.** What agents `send` is written down first and goes out when you deliver it, so a repair can still correct what has not left yet. `retcon letters` lists what did leave and is wrong now.
+**Messages.** What agents `send` is written down first and goes out when you deliver it, so a repair can still correct what has not left yet. `retcon letters` lists what did leave and is wrong now. A message that a repair finds should have been sent long ago is on that list too, and not sent by itself: it is late, and may need other words.
 
 ```sh
 retcon deliver app.db email --with ./send-email.sh                 # one message on stdin each time
@@ -140,6 +142,35 @@ plan.outside;                                  // what the world was told that i
 await plan.apply({ by: 'me', reason: 'the guide was wrong' });
 ```
 
+What can be asked of history, one at a time or together:
+
+```js
+{ remove: [1] }                                             // it never happened. restore: [1] puts it back
+{ amend: { 1: { days: 3 } } }                               // the same action, given something else. Name only what was wrong
+{ insert: [{ after: 1, name: 'makePlan', input: { plant: 'ivy' }, actor: 'Planner' }] }
+{ patch: { makePlan: betterMakePlan } }                     // there was a bug in the code: all of these again, with the new one
+{ distrust: { actor: 'Research agent', since: 1 } }         // nothing from this one, from action 1 on
+{ back: 2 }                                                 // undo repair 2 and those after it
+```
+
+If the new version of an action fails, its entry says `broke: true` (and `plan.broken` has them all). `apply` does it anyway, so look first.
+
+**Agents in the same program** get a session. What one session sees and does is one conversation:
+
+```js
+const vet = await rc.session({ actor: 'Vet', id: 'monday', task: 'Keep the owls well' });
+await vet.look('SELECT * FROM owl WHERE id = ?', [7]);
+await vet.do('UPDATE owl SET ring = ? WHERE id = ?', ['blue', 7], { note: 'Easier to spot' });
+await vet.send('email', { to: 'keeper', text: 'Owl 7 has a blue ring now' });
+```
+
+They decide by themselves, so there is no code to run again. After a repair their questions wait in `rc.held()`, each with a `brief`: what was `seen` (`saw`, and `sawBefore` where that is different), the `decision`, and whether it is `related` to what changed. Answer with `rc.decide(id, { verdict: 'keep' })`, `'drop'`, or `{ verdict: 'replace', input: { ring: 'red' } }`. Or answer at once, while the repair is worked out:
+
+```js
+import { question } from './retcon/src/words.js';           // the brief as a text that any model understands
+await rc.plan({ remove: [1] }, { rethink: async (brief) => JSON.parse(await askModel(question({ brief }))) });
+```
+
 
 ## How it works
 
@@ -170,6 +201,7 @@ That repair had to look at 6 of the 4,990 later actions. With real agents the ti
 ## What it cannot do
 
 * **It only knows what went through it.** (`retcon serve` lets more go through it.) If an agent read something on a web page, or remembered it from another conversation, Retcon cannot tell that it mattered. Agents are asked to look things up in the database for that reason. An outside program's writes are recorded, but not what it read: they are carried over as they were, and put up as a question if they no longer fit.
+* **It does not ask about what nobody did.** If an agent looked, saw that all was well and did nothing, there is no decision on record to ask about again. The report names those agents, and that is all.
 * **It cannot unsend.** It tells you what to correct.
 * **An agent asked again may answer differently** for no better reason than chance. Decisions whose reads did not change are never asked again, and neither is one that you kept, unless something else about what it saw changes.
 * **It questions a whole conversation at a time.** Once an agent has seen something that is different now, any later decision in the same session might rest on it. Retcon sorts them by whether they mention what changed, but that is a guess to help you, so it asks about all of them.

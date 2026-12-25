@@ -90,20 +90,21 @@ function stillOpen(old, now) {
 }
 
 /** History as it was before one repair: that repair and every later one are undone, and whatever happened since stays. */
-async function undoing(db, back, put, pins) {
+async function undoing(db, back, put, pins, codeNow) {
   const revs = await db('SELECT change,stats FROM _retcon_revisions WHERE rev >= ? ORDER BY rev', [back]);
   if (!revs.length) throw new Error(`There is no repair ${back}.`);
   if (back <= Number((await db("SELECT value FROM _retcon_meta WHERE key='settled'"))[0]?.[0] ?? 0)) throw new Error(`Repair ${back} can no longer be undone, because part of what was repaired since has been deleted from history.`);
-  if (revs.some(([c]) => load(c).patch)) throw new Error('One of these repairs changed code. Put the old code back with another patch instead.');
-  for (const [id, name, state, input, mine] of await db('SELECT id,name,state,input,pins FROM _retcon_log WHERE ended IS NULL AND rev >= ? ORDER BY pos', [back])) {
-    const [was] = await db('SELECT state,input,held,pins FROM _retcon_log WHERE id=? AND rev < ? ORDER BY rev DESC LIMIT 1', [id, back]);
+  for (const [id, name, state, input, mine, code] of await db('SELECT id,name,state,input,pins,code FROM _retcon_log WHERE ended IS NULL AND rev >= ? ORDER BY pos', [back])) {
+    const [was] = await db('SELECT state,input,held,pins,code FROM _retcon_log WHERE id=? AND rev < ? ORDER BY rev DESC LIMIT 1', [id, back]);
     if (!was || was[0] === 'removed') { if (state !== 'removed') await put(id, { type: 'remove' }); continue; }
     // The ids it had then are its own again, if they are free.
     if (was[3] !== mine) pins.set(id, load(was[3]));
     const last = state === 'removed' && (await db("SELECT input FROM _retcon_log WHERE id=? AND state != 'removed' ORDER BY rev DESC LIMIT 1", [id]))[0][0];
     if (last === was[1]) await put(id, { type: 'restore', held: load(was[2]) });
+    // Code is not kept, so what was done by other code can only be undone by whoever still has that.
+    else if (code !== was[4] && codeNow(name) !== was[4]) throw new Error(`Repair ${back} or one after it changed the code of ${name}. To undo it, open this with the old version of ${name}, or put that back with another patch first.`);
     // An agent's steps are what they were by decision, so they are put back one by one. Code just runs again if it has to.
-    else if (state === 'removed' || input !== was[1] || (name[0] === '@' && name !== '@outside')) await put(id, { type: 'amend', input: load(was[1]), back: true, held: load(was[2]) });
+    else if (state === 'removed' || input !== was[1] || code !== was[4] || (name[0] === '@' && name !== '@outside')) await put(id, { type: 'amend', input: load(was[1]), back: true, held: load(was[2]) });
   }
   return load(revs[0][1]).last ?? 0;
 }
@@ -147,7 +148,7 @@ function related(brief, changes, drift, cols) {
   return hits.length > 0;
 }
 
-async function resolve(db, change) {
+async function resolve(rc, db, change) {
   const jobs = new Map();
   const put = async (id, job) => {
     const [row] = await db('SELECT state FROM _retcon_log WHERE id=? AND ended IS NULL', [id]);
@@ -158,7 +159,7 @@ async function resolve(db, change) {
   };
   const pins = new Map();
   // What was there before the repair that is undone sees again what it saw then, so there is nothing to ask it.
-  const calmed = change.back == null ? 0 : await undoing(db, Number(change.back), put, pins);
+  const calmed = change.back == null ? 0 : await undoing(db, Number(change.back), put, pins, (name) => rc.handlers[name] && rc.codeOf(name, rc.handlers[name]));
   for (const id of change.remove ?? []) await put(id, { type: 'remove' });
   for (const [id, input] of Object.entries(change.amend ?? {})) await put(id, { type: 'amend', input });
   for (const id of change.restore ?? []) await put(id, { type: 'restore' });
@@ -227,12 +228,12 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   world ??= await freeze(rc, calm);
   try {
   const db = async (sql, params) => (await world.raw.own(sql, params)).rows;
-  const { jobs, inserts, patch, pins, calmed } = await resolve(db, change);
+  const { jobs, inserts, patch, pins, calmed } = await resolve(rc, db, change);
   if (!jobs.size && !inserts.length && !pins.size) throw new Error(change.back == null ? 'Nothing in history matches this change.' : 'Everything is already as it was before that repair.');
   let first = Math.min(...inserts.map((i) => i.pos));
   for (const id of [...jobs.keys(), ...pins.keys()]) first = Math.min(first, (await db('SELECT pos FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0][0]);
   const floor = Number(await rc.meta('floor'));
-  if (first <= floor) throw new Error('This action is older than the last schema change, or than what is kept of history, so it can no longer be repaired.');
+  if (first <= floor) { const why = await rc.meta('ended'); throw new Error(`This action can no longer be repaired, because ${why ? `${why} after it. What came before a change like that can only be read` : 'it is older than what is kept of history'}.`); }
 
   const head = await headOf(db);
   if (world.ahead) head[0] = null; // never equal to the real log, so the repair is worked out again before it is applied
@@ -503,8 +504,8 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       } else {
         if (!now) {
           if (!step) asked = true;
-          if (handlers[a.name]) { now = await execute(a, old, job, input); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(a.name, handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
-          else if (job?.type === 'insert' || job?.type === 'amend') throw new Error(`No handler named "${a.name}", so this action cannot be run.`);
+          if (handlers[a.name]) { now = await execute(a, old, job, input); now.by = rc.codeOf(a.name, handlers[a.name]); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(a.name, handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
+          else if (job?.type === 'insert' || job?.type === 'amend') throw new Error(`No handler named "${a.name}", so this action cannot be run. At the command line, give the file that exports it: --code file.js`);
           else { now = await repeat(a, old, job); outcome = 'held'; count.held++; reason = 'No code is registered for this action, so it was repeated as it was.'; }
           if (verdict?.verdict === 'hold') { if (step && a.name !== '@effect') brief.kept = instead(old, now); outcome = 'held'; count.held++; reason = 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
         }
@@ -538,9 +539,11 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
 
     const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.saved ?? now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], k === 'pins' ? old.had ?? old.pins : old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held' || !!job?.held || (asked && !!old.held) || (a.name === '@outside' && !!old.held);
-    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: a.name === '@outside' && outcome !== 'held' ? null : outcome === 'held' ? sorted(stillOpen(old.held, { reason, brief, because, did: did(old) }), [...old.changes, ...now.changes]) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
+    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: now.by ?? old.code ?? null }, held: a.name === '@outside' && outcome !== 'held' ? null : outcome === 'held' ? sorted(stillOpen(old.held, { reason, brief, because, did: did(old) }), [...old.changes, ...now.changes]) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
     const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, fails: a.state === 'ok' && now.state === 'failed', broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, about: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.about : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
       rows: { before: old.changes.length, after: now.changes.length }, effects: { before: wasEffects, after: now.effects } };
+    // It looked, and wrote nothing. That may have been a decision as well, and now it saw something else.
+    entry.idle = step && !job && a.name !== '@effect' && a.name !== '@do' && a.state === 'ok' && now.state === 'ok' && !now.effects.length && !(now.rec.ops ?? []).some((o) => o.k === 'x') && !same(old.result, now.result);
     entries.push(entry);
     onStep?.(entry);
   }
@@ -607,6 +610,13 @@ export class Repair {
     const by = {};
     for (const e of this.entries) by[e.outcome] = (by[e.outcome] ?? 0) + 1;
     return { actions: this.line.length, untouched: this.count.untouched, ...by, rows: this.drift.rows.size, outside: this.outside.length, asked: { rechecked: this.count.rechecked, rerun: this.count.rerun, rethought: this.count.rethought }, ms: Math.round(this.ms * 10) / 10 };
+  }
+
+  /** Who saw something that is different now and did nothing after it. Nobody is asked about that, so somebody has to be told. */
+  get idle() {
+    const idle = new Map(this.entries.filter((e) => e.idle).map((e) => [e.id, e])), last = new Map();
+    for (const a of this.line) { const key = a.talk ?? a.id; if (idle.has(a.id)) last.set(key, idle.get(a.id)); else if (a.name !== '@look') last.delete(key); }
+    return [...last.values()];
   }
 
   /** Changed actions that worked before and would now fail. Usually a slip in the new input. */

@@ -74,7 +74,7 @@ function sort(sql) {
   if (!a) return { kind: 'empty' };
   if (/^(rollback|commit) prepared|^prepare transaction/.test(rest)) return { kind: 'no', why: 'Two-phase commit is not supported through Retcon.' };
   if (/^set (session |local )?(role|session authorization)|^reset (role|session)/.test(rest)) return { kind: 'no', why: 'SET ROLE is not supported through Retcon: connect as the user that owns the tables.' };
-  if (/\b(retcon|session_replication_role)\b/.test(rest) && /^(set|reset)$/.test(a)) return { kind: 'no', why: 'Retcon needs this setting for itself.' };
+  if (/\b(retcon|session_replication_role)\b/.test(rest) && /^(set|reset)$/.test(a)) return { kind: 'no', why: 'Retcon needs this setting for itself. If this was a retcon command, give it the address of the database, and not the one of retcon serve.' };
   if (/^set (session |local )?(client_encoding|names)\b/.test(rest) && !/utf-?8|unicode|default/i.test(sql)) return { kind: 'no', why: 'Retcon only speaks UTF8.' };
   if (/^set (session |local )?datestyle\b/.test(rest) && !/iso|default/i.test(sql)) return { kind: 'no', why: 'Retcon needs dates in ISO style.' };
   if (CONTROL.test(a)) {
@@ -641,7 +641,7 @@ class Guest {
     const { rec } = tx, n = rec.ops.findIndex((o) => o.k !== 'q');
     rec.ops = (n < 0 ? rec.ops : rec.ops.slice(0, n)).filter((o) => !o.e);
     // What was refused will be tried again, and has nothing to say in the meantime.
-    if (!rec.ops.length || !this.who.session || tx.refused) return this.drop();
+    if (!rec.ops.length || !(this.who.session || this.gate.looks) || tx.refused) return this.drop();
     this.rc.world.path = tx.path;
     this.changed = true;
     await this.raw.exec('ROLLBACK TO start');
@@ -657,7 +657,8 @@ class Guest {
       try {
         await world.settle(rec);
         const ops = rec.ops.filter((o) => o.k !== 's'), wrote = tx.outside || ops.some((o) => o.k === 'x');
-        if (wrote || tx.strict || (session && ops.length)) {
+        const keep = wrote || ((session || this.gate.looks) && ops.length > 0);
+        if (keep || tx.strict) {
           await raw.exec('SET LOCAL lock_timeout = 0; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE');
           // This transaction still sees the world as it was when it began. Somebody has to look at it as it is now.
           const side = await raw.side(), [[id, pos, rev, floor]] = (await side.all(HEAD)).rows;
@@ -670,7 +671,7 @@ class Guest {
             world.only = `WHERE seq = ANY('{${open.join()}}'::pg_lsn[])`;
             try { if ((await world.unclaimed()).length) await rc.claimOutside(); } finally { world.only = only; }
           }
-          if (wrote || (session && ops.length)) await rc.append(this.action(tx, ops, wrote, { id: await rc.nextId(), pos, actor, session }));
+          if (keep) await rc.append(this.action(tx, ops, wrote, { id: await rc.nextId(), pos, actor, session }));
         }
         await raw.exec('COMMIT');
         if (tx.local) world.path = tx.path;
@@ -744,11 +745,12 @@ function cellsOf(b) {
 /**
  * Open the door. `url` says where the real server is; who comes in, and to which database, is up to each client.
  * `programs` are names (application_name) of ordinary programs, where one transaction has nothing to do with the next.
+ * What those only looked at is not written down, unless `looks` says so: a web page reads a lot and decides little.
  */
-export async function serve(url, { port = 5433, programs = [] } = {}) {
+export async function serve(url, { port = 5433, programs = [], looks = false } = {}) {
   const u = new URL(url), sides = new Map(), guests = new Set();
   const gate = {
-    url, host: u.hostname, port: Number(u.port || 5432), programs: new Set(programs),
+    url, host: u.hostname, port: Number(u.port || 5432), programs: new Set(programs), looks,
     side: (where) => sides.get(where) ?? sides.set(where, openPg(where).then((s) => { s.client.on('error', () => sides.delete(where)); return s; }, (e) => { sides.delete(where); throw e; })).get(where),
   };
   const server = net.createServer((socket) => { const g = new Guest(socket, gate), run = g.live(); guests.add(g); run.catch(() => {}).finally(() => guests.delete(g)); });

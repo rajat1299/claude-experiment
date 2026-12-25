@@ -88,7 +88,7 @@ export function contrast(before, after, max = 4) {
 export function report(plan, { rows = 20, done = false } = {}) {
   const s = plan.summary, out = [];
   const same = s.untouched + (s.stands ?? 0) + (s.adjusted ?? 0);
-  out.push(`${s.actions} actions from that point on. ${same} not affected.`);
+  out.push(`${s.actions} action${s.actions === 1 ? '' : 's'} from that point on. ${same} not affected.`);
   for (const e of plan.broken) out.push('', `The new version of #${e.id} fails: ${e.error}`);
   for (const [k, w] of [['removed', 'taken out'], ['inserted', 'added'], ['changed', done ? 'went differently' : 'would have gone differently'], ['dropped', done ? 'no longer done' : 'would not have been done'], ['held', 'need a decision']]) if (s[k]) out.push(`  ${s[k]} ${w}`);
   const moved = plan.entries.filter((e) => ['changed', 'dropped', 'held', 'inserted'].includes(e.outcome));
@@ -122,6 +122,8 @@ export function report(plan, { rows = 20, done = false } = {}) {
   const o = plan.outside.filter((x) => x.type !== 'cancel' && x.type !== 'waiting'), soon = plan.outside.length - o.length;
   if (o.length) out.push('', `Already out in the world and now wrong (${o.length})`, ...letters(o).slice(0, rows * 2));
   if (soon) out.push('', `${soon} message(s) had not been sent yet. They will go out corrected, or not at all.`);
+  const idle = plan.idle ?? [], who = Map.groupBy(idle, (e) => e.actor);
+  if (idle.length) out.push('', `Looked at something that is different now, and did nothing after it: ${[...who].slice(0, rows).map(([n, all]) => `${n} (${all.slice(0, 5).map((e) => '#' + e.id).join(', ')}${all.length > 5 ? ` and ${all.length - 5} more` : ''})`).join(', ')}.`, 'If doing nothing was a decision, it may be a wrong one now. Retcon does not ask about that.');
   return out.join('\n');
 }
 

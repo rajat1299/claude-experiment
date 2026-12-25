@@ -162,7 +162,7 @@ test('history carries on across new tables and added columns, and stops at other
   assert.deepEqual(all(), [['cup', 7, 9, 'grey', null], ['mug', 1, 50, 'grey', null], ['pot', 2, 0, 'red', null]]);
 
   await rc.migrate('ALTER TABLE product RENAME COLUMN stock TO left_over');
-  await assert.rejects(rc.plan({ remove: [1] }), /schema change/);
+  await assert.rejects(rc.plan({ remove: [1] }), /can no longer be repaired/);
   await rc.act('set', { id: 'mug', price: 5 });
   await (await rc.plan({ remove: [(await rc.history()).at(-1).id] })).apply();
   assert.equal(all()[1][1], 1);
@@ -317,4 +317,14 @@ test('several questions can get the same few words, and none does if one of them
   assert.match((await run('decide', f, '3', '6', '{"16 June":"26 June"}')).out, /Decided #3, #6/);
   assert.match((await run('letters', f)).out, /Harbour on 16 June[^]*Harbour on 26 June/);
   assert.deepEqual(all('SELECT day FROM shoot'), [['26 June'], ['1 July']]);
+});
+
+test('--ask answers what is already open, oldest first, and says what an answer looks like', async () => {
+  const { f, all } = await film();
+  await run('amend', f, '1', '{"16 June":"26 June"}', '--apply');
+  assert.match((await run('questions', f, '--ask', 'echo {}')).err, /has to print \{"verdict":"keep"\}/);
+  const brain = `${process.execPath} -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(/decided to[^]*16 June/.test(s)?{verdict:'replace',input:{'16 June':'26 June'},reason:'moved'}:{verdict:'keep'})))"`;
+  assert.match((await run('questions', f, '--ask', brain)).out, /#3 .*replace\. moved[^]*#4 .*keep[^]*#6 .*replace[^]*waiting to be sent/);
+  assert.deepEqual(all('SELECT day FROM shoot'), [['26 June'], ['1 July']]);
+  assert.match((await run('outbox', f)).out, /Harbour on 26 June/);
 });
