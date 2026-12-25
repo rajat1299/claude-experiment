@@ -43,7 +43,7 @@ retcon amend shop.db 65 '{"product": "alta"}' --code examples/company.js
 retcon init app.db
 ```
 
-This adds tables and triggers whose names start with `_retcon_`, and leaves yours alone. Writes from programs that have never heard of Retcon are recorded too, as made by `outside`. `retcon forget app.db --apply` removes every trace.
+This adds tables and triggers whose names start with `_retcon_`, and leaves yours alone. Writes from programs that have never heard of Retcon are recorded too, as made by `outside` (on PostgreSQL under their `application_name`, if they have one). `retcon forget app.db --apply` removes every trace.
 
 **PostgreSQL** 16 or newer works the same way. Run `npm ci` first, then give an address instead of a file. `env:DATABASE_URL` keeps the password out of your shell history. Statements use `$1` where SQLite has `?`.
 
@@ -79,7 +79,7 @@ retcon serve postgres://localhost:5432          # listens on 127.0.0.1:5433
 
 Point the program at port 5433 instead of 5432, with the same user, password and database. Every transaction becomes one action, with everything it read. After a repair, a transaction whose reads would have been different comes up as a question, with the old and the new answers next to each other. Transactions that read nothing different are left as they are.
 
-The name in the history is the program's `application_name`, for example `postgres://…@localhost:5433/db?application_name=Planner/monday`: that is Planner, in a conversation called monday. Without the second part, each connection is a conversation of its own. For ordinary programs, where one transaction has nothing to do with the next, use `--programs web,worker`, and each stands by itself.
+The name in the history is the program's `application_name`, for example `postgres://…@localhost:5433/db?application_name=Planner/monday`: that is Planner, in a conversation called monday. Without the second part, each connection is a conversation of its own. For ordinary programs, where one transaction has nothing to do with the next, add `--programs web,worker` to any command, also later: then each stands by itself, and you get far fewer questions. With a connection pool this is what you want.
 
 Nobody waits for a client that is thinking. A transaction works on its own snapshot, and when it commits Retcon checks that nothing it read has changed since. If something has, its statements are run once more. With the same answers it goes through. With other answers the client gets PostgreSQL's own error for this, 40001, and should try again, as it would with `SERIALIZABLE`.
 
@@ -95,9 +95,9 @@ retcon amend app.db 2 '{"species": "merlin"}' --apply --reason "it was a merlin"
 retcon status app.db                                               # what is left to do
 ```
 
-Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`.
+Values are corrected by name, whether they were a parameter, part of the statement, a field in a message or something another program wrote. A name that is not there is refused. A value without a column's name goes by its place (`$1`, or `?1`). For anything else, give a whole new statement: `'{"sql": "UPDATE …"}'`. In a transaction of several statements a number in front says which one: `'{"2.mg": 3}'`, or `'{"4.sql": "…"}'` for all of the fourth.
 
-**Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers. Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON.
+**Decisions.** After a repair, `retcon questions` lists the decisions an agent made after seeing something that has changed. Those that mention what changed come first, and the rest can be kept with one command. `retcon decide` takes the answers, and they count at once (`back` undoes them). Or let the agents answer by themselves: `--ask` runs a command of yours that passes the question on to a model: it gets the question as text on its input and prints the answer as JSON.
 
 ```sh
 retcon amend app.db 2 '{"species": "merlin"}' --ask ./ask-my-model.sh --apply

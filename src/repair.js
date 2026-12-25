@@ -119,7 +119,7 @@ function telling(seen) {
 
 /** A guess for sorting only: does this decision mention, or touch, anything that is different now? */
 function related(brief, changes, drift) {
-  if (brief.seen.some((s) => s.part != null && 'sawBefore' in s) || changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
+  if (brief.seen.some((s) => s.id === brief.decision.action && 'sawBefore' in s) || changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
   const { out, said } = telling(brief.seen), mine = new Map(), { step, input } = brief.decision;
   said(input, mine);
   const text = [...mine.keys()].join(' '), named = fields('@' + step, input).map((f) => ({ ...f, name: f.name.replace(/^\d+\./, '') }));
@@ -213,6 +213,9 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   const handlers = { ...rc.handlers, ...patch };
   const line = (await db(`SELECT ${LIGHT} FROM _retcon_log WHERE ended IS NULL AND pos >= ? ORDER BY pos`, [first]))
     .map((r) => ({ id: r[0], rev: r[1], pos: r[2], ts: r[3], actor: r[4], session: r[5], name: r[6], state: r[7], reads: load(r[8]) })).map((a) => ({ ...a, tables: a.reads.map((r) => r.t ?? r) }));
+  // Which conversation an action belongs to. Ordinary programs have none: one transaction has nothing to do with the next.
+  const alone = new Set(await rc.programs());
+  for (const a of [...line, ...inserts]) a.talk = alone.has(a.actor) ? null : a.session;
   for (const i of inserts) line.splice(line.findIndex((a) => a.pos > i.pos) < 0 ? line.length : line.findIndex((a) => a.pos > i.pos), 0, i);
   // Rows written down before a column was added are given that column, as the database did with the rows that were there.
   const fit = (changes) => changes.map(([t, k, b, c, ...more]) => [t, k, rc.widen(t, b), rc.widen(t, c), ...more]);
@@ -317,10 +320,12 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   };
 
   /** Is everything this agent saw before this decision, and the decision itself, what it was when it was first made? Then there is nothing to ask, whatever happened in between. */
-  const asFirst = async (a, input) => {
-    if (!a.session) return false;
-    const now = new Map((await db("SELECT id,state,result,error FROM _retcon_log WHERE ended IS NULL AND rev > 0 AND session=? AND pos < ? AND name != '@effect'", [a.session, a.pos])).map(([id, state, result, error]) => [id, { state, result: load(result), error }]));
-    for (const u of updates) if (u.a.session === a.session && u.a.name !== '@effect') now.set(u.a.id, u.row);
+  const asFirst = async (a, input, result) => {
+    // What a transaction read by itself counts as well.
+    if (a.name === '@tx' && result !== undefined && !same(load((await db('SELECT result FROM _retcon_log WHERE id=? AND rev=0', [a.id]))[0]?.[0]), result)) return false;
+    if (!a.talk) return false;
+    const now = new Map((await db("SELECT id,state,result,error FROM _retcon_log WHERE ended IS NULL AND rev > 0 AND session=? AND pos < ? AND name != '@effect'", [a.talk, a.pos])).map(([id, state, result, error]) => [id, { state, result: load(result), error }]));
+    for (const u of updates) if (u.a.talk === a.talk && u.a.name !== '@effect') now.set(u.a.id, u.row);
     const first = async (id) => (await db('SELECT state,result,error,input FROM _retcon_log WHERE id=? AND rev=0', [id]))[0];
     for (const [id, r] of now) { const f = await first(id); if (!f || f[0] !== r.state || (f[2] ?? null) !== (r.error ?? null) || !same(load(f[1]), r.result)) return false; }
     const me = await first(a.id);
@@ -329,7 +334,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
 
   for (let i = 0; i < line.length; i++) {
     const a = line[i], job = a.inserted ? { type: 'insert', input: a.input } : jobs.get(a.id);
-    const shaken = a.session && unsettled.get(a.session);
+    const shaken = a.talk && unsettled.get(a.talk);
     if (!brute && !left && !pins.size && !drift.rows.size && !unsettled.size) { reached = i; break; }
     if (job) left--;
     const step = a.name.startsWith('@') && a.name !== '@outside';
@@ -348,7 +353,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     if (job?.type === 'remove') {
       now = { rec: { reads: new Reads(), ops: old.ops }, state: 'removed', result: null, error: null, changes: [], effects: [], pins: old.pins };
       outcome = 'removed';
-      if (a.session && a.name !== '@effect') unsettled.set(a.session, { action: a.id, because: null });
+      if (a.talk && a.name !== '@effect') unsettled.set(a.talk, { action: a.id, because: null });
     } else if (a.name === '@outside') {
       if (job?.type === 'amend') input = load(dump(job.input));
       now = await merge(a, old, input);
@@ -360,10 +365,10 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       let verdict = null;
       /** Put the decision back in front of whoever made it. `own` is what a transaction saw for itself on the way. */
       const consult = async (own = []) => {
-        brief = { actor: a.actor, session: a.session, task: (a.session && await rc.meta('task:' + a.session)) ?? null, seen: [...context.get(a.session) ?? [], ...own], decision: { action: a.id, step: a.name.slice(1), input } };
+        brief = { actor: a.actor, session: a.session, task: (a.talk && await rc.meta('task:' + a.talk)) ?? null, seen: [...context.get(a.talk) ?? [], ...own], decision: { action: a.id, step: a.name.slice(1), input } };
         because ??= shaken?.because ?? null;
         // Somebody has already said that this one stands, and what is different now has nothing to do with it.
-        if (!own.length && await rc.meta('kept:' + a.id) === dump(input) && !related(brief, old.changes, drift)) { brief = because = null; return; }
+        if (!own.some((s) => 'sawBefore' in s) && await rc.meta('kept:' + a.id) === dump(input) && !related(brief, old.changes, drift)) { brief = because = null; return; }
         if (!rethink) { verdict = { verdict: 'hold' }; return; }
         const key = 'rethink' + dump(brief);
         const ask = { key, fn: () => rethink(brief) };
@@ -393,13 +398,14 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
           }
           return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec) : rec.pins };
         });
+        const views = () => ops.slice(0, ops.findLastIndex((o) => o.k === 'x')).flatMap((o, i) => (o.k === 's' || (o.k === 'x' && !o.r?.c && !diffs.some((x) => x.at === i)) ? [] : [{ id: a.id, part: i, did: { sql: o.sql, params: o.p }, saw: told({ ...o, r: short(o.r, o.sql) }), ...(diffs.some((x) => x.at === i) && { sawBefore: told(old.ops[i]) }) }]));
         if (peek) now = null;
-        if (!diffs.length) { if (!peek) count.rechecked++; return; }
+        if (!diffs.length) { if (peek) return views(); count.rechecked++; return; }
         const [d] = diffs;
         because = { sql: d.sql, params: d.params, before: d.before, after: d.after, from: drift.sources(d) };
         now = null;
         // Whoever sent this transaction worked out the later statements from the answers to the earlier ones.
-        if (a.name === '@tx' && old.ops.slice(d.at + 1).some((o) => o.k === 'x')) return ops.slice(0, ops.findLastIndex((o) => o.k === 'x')).flatMap((o, i) => (o.k === 's' || (o.k === 'x' && !o.r?.c && !diffs.some((x) => x.at === i)) ? [] : [{ id: a.id, part: i, did: { sql: o.sql, params: o.p }, saw: told({ ...o, r: short(o.r, o.sql) }), ...(diffs.some((x) => x.at === i) && { sawBefore: told(old.ops[i]) }) }]));
+        if (peek || (a.name === '@tx' && old.ops.slice(d.at + 1).some((o) => o.k === 'x'))) return views();
       };
       // Something that failed left nothing behind to reconsider.
       if (step && shaken && !job && a.name !== '@look' && a.state === 'ok' && !(await asFirst(a, input))) {
@@ -441,21 +447,22 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       : now.state === a.state && effectsSame && (step || a.name === '@outside' ? same(input, old.input) : askedSame) ? 'adjusted' : 'changed';
 
     // An agent acts on what it was told. If this step now answers differently, everything it does next is in question.
-    if (a.session) {
-      if (a.name === '@tx' && a.state !== 'removed' && now.state !== 'removed') {
+    if (a.talk) {
+      if (a.name === '@tx' && a.state === 'ok' && now.state === 'failed') context.set(a.talk, [...context.get(a.talk) ?? [], { id: a.id, did: input, outcome: `This transaction did not go through any more: ${now.error}`, sawBefore: old.result }]);
+      else if (a.name === '@tx' && a.state !== 'removed' && now.state !== 'removed') {
         const parts = input.steps.flatMap((s, i) => (s.sql && !/^\s*(re)?set\b/i.test(s.sql) ? [{ id: a.id, part: i, did: s, saw: now.result?.[i] ?? null, ...(!same(old.input.steps?.[i], s) || same(old.result?.[i], now.result?.[i]) ? {} : { sawBefore: old.result?.[i] ?? null }) }] : []));
-        context.set(a.session, [...context.get(a.session) ?? [], ...parts]);
-      } else if (step && a.state !== 'removed') (context.get(a.session) ?? context.set(a.session, []).get(a.session)).push(now.state === 'removed' ? { id: a.id, did: input, outcome: 'This step was taken out of history.', sawBefore: old.error ? { error: old.error } : old.result } : { id: a.id, did: input, saw: now.error ? { error: now.error } : now.result, ...(same(old.result, now.result) && old.error === now.error ? {} : { sawBefore: old.error ? { error: old.error } : old.result }) });
-      if (now.state !== 'removed' && !(same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.session)) {
+        context.set(a.talk, [...context.get(a.talk) ?? [], ...parts]);
+      } else if (step && a.state !== 'removed') (context.get(a.talk) ?? context.set(a.talk, []).get(a.talk)).push(now.state === 'removed' ? { id: a.id, did: input, outcome: 'This step was taken out of history.', sawBefore: old.error ? { error: old.error } : old.result } : { id: a.id, did: input, saw: now.error ? { error: now.error } : now.result, ...(same(old.result, now.result) && old.error === now.error ? {} : { sawBefore: old.error ? { error: old.error } : old.result }) });
+      if (now.state !== 'removed' && !(same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.talk)) {
         const n = a.name === '@tx' ? (old.result ?? []).findIndex((r, i) => !same(r, now.result?.[i])) : -1, at = n < 0 ? null : n;
-        unsettled.set(a.session, { action: a.id, because: because ?? { ...input?.steps?.[at] ?? { sql: input?.sql, params: input?.params }, before: at == null ? old.result : old.result[at], after: at == null ? now.result : now.result?.[at], from: [a.id] } });
+        unsettled.set(a.talk, { action: a.id, because: because ?? { ...input?.steps?.[at] ?? { sql: input?.sql, params: input?.params }, before: at == null ? old.result : old.result[at], after: at == null ? now.result : now.result?.[at], from: [a.id] } });
       }
     }
 
     const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.saved ?? now.rec.ops, changes: now.changes, pins: keepPins(old.pins, now.pins), effects: now.effects };
-    const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], k === 'pins' ? old.had ?? old.pins : old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held' || !!job?.held;
-    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? stillOpen(old.held, { reason, brief: brief && { ...brief, related: related(brief, old.changes, drift) }, because }) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
-    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
+    const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], k === 'pins' ? old.had ?? old.pins : old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held' || !!job?.held || (a.name === '@outside' && !!old.held);
+    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: a.name === '@outside' && outcome !== 'held' ? null : outcome === 'held' ? stillOpen(old.held, { reason, brief: brief && { ...brief, related: related(brief, old.changes, drift) }, because }) : asked ? job?.held ?? null : old.held ?? null, wasEffects });
+    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, fails: a.state === 'ok' && now.state === 'failed', broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
       rows: { before: old.changes.length, after: now.changes.length }, effects: { before: wasEffects, after: now.effects } };
     entries.push(entry);
     onStep?.(entry);
@@ -472,8 +479,8 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     }
     return true;
   };
-  for (const u of updates) if (u.held && (await settled(u.held) || await asFirst(u.a, u.row.input))) { u.held = null; const e = entries.find((x) => x.id === u.a.id); if (e.outcome === 'held') { Object.assign(e, { outcome: 'stands', because: null, reason: null }); count.held--; } }
-  for (const [id, h, session, pos, input] of await db('SELECT id, held, session, pos, input FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL')) if (!byId.has(id) && (await settled(load(h)) || await asFirst({ id, session, pos }, load(input)))) closes.push(id);
+  for (const u of updates) if (u.held && (await settled(u.held) || await asFirst(u.a, u.row.input, u.row.result))) { u.held = null; const e = entries.find((x) => x.id === u.a.id); if (e.outcome === 'held') { Object.assign(e, { outcome: 'stands', because: null, reason: null }); count.held--; } }
+  for (const [id, h, session, pos, input, name, result] of await db('SELECT id, held, session, pos, input, name, result FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL')) if (!byId.has(id) && (await settled(load(h)) || await asFirst({ id, talk: session, pos, name }, load(input), load(result)))) closes.push(id);
 
   const sent = new Map();
   for (const { row, wasEffects } of updates) for (const { id } of [...wasEffects, ...row.effects]) if (!sent.has(id)) sent.set(id, (([s, late, squared]) => ({ sent: load(s), late, known: load(squared ?? s) }))((await db('SELECT sent, held, squared FROM _retcon_effects WHERE id=?', [id]))[0] ?? ['null', 1]));

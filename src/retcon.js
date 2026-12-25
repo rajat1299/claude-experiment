@@ -232,16 +232,16 @@ export class Retcon {
       for (const [t, from, to] of moves) { first.set(t + '\0' + to, first.get(t + '\0' + from) ?? from); first.delete(t + '\0' + from); }
       for (const [to, from] of first) { const b = net.get(to), a = net.get(b?.[0] + '\0' + from); if (a?.[2] && !a[3] && b && !b[2] && b[3]) b[4] = from; }
     }
-    await this.writeOutside(...others.map(({ net, at }) => [net, this.clock === Date.now ? at : this.clock()]));
+    await this.writeOutside(...others.map(({ net, at, who }) => [net, this.clock === Date.now ? at : this.clock(), who]));
     return true;
   }
   async writeOutside(...list) {
     let id = await this.nextId();
-    await this.append(...list.map(([net, ts]) => {
+    await this.append(...list.map(([net, ts, who]) => {
       const reads = new Reads();
       reads.changes(this.world, net.values());
       const rec = { reads, ops: [], changes: [...net.values()], pins: {}, effects: [] };
-      return { id, rev: 0, pos: id++, ts, actor: 'outside', session: null, name: '@outside', input: null, code: null, state: 'ok', error: null, result: null, rec, note: null };
+      return { id, rev: 0, pos: id++, ts, actor: who || 'outside', session: null, name: '@outside', input: null, code: null, state: 'ok', error: null, result: null, rec, note: null };
     }));
   }
 
@@ -268,11 +268,11 @@ export class Retcon {
   async history({ limit = 100, before = Infinity, actor, session, since, text } = {}) {
     const w = ['ended IS NULL'], p = [];
     if (before !== Infinity) { w.push('pos < ?'); p.push(before); }
-    if (actor) { w.push('actor = ?'); p.push(actor); }
+    if (actor) { w.push('lower(actor) = lower(?)'); p.push(actor); }
     if (session) { w.push('session = ?'); p.push(session); }
     if (since) { w.push('ts >= ?'); p.push(since); }
-    // Anywhere: what it was given, what it said, the rows it touched and the messages it sent.
-    if (text) { w.push(`lower(coalesce(note,'') || ' ' || coalesce(input,'') || ' ' || changes || ' ' || effects || ' ' || actor) LIKE ? ESCAPE '!'`); p.push('%' + JSON.stringify(String(text).toLowerCase()).slice(1, -1).replace(/[!%_]/g, '!$&') + '%'); }
+    // Anywhere: what it was given, what it said, what it read, the rows it touched and the messages it sent.
+    if (text) { w.push(`lower(coalesce(note,'') || ' ' || coalesce(input,'') || ' ' || changes || ' ' || ops || ' ' || effects || ' ' || actor) LIKE ? ESCAPE '!'`); p.push('%' + JSON.stringify(String(text).toLowerCase()).slice(1, -1).replace(/[!%_]/g, '!$&') + '%'); }
     return (await this.db(`SELECT id,rev,pos,ts,actor,session,name,input,state,error,note, CASE WHEN name='@outside' THEN changes END, rev > 0 AND input IS DISTINCT FROM (SELECT o.input FROM _retcon_log o WHERE o.id=l.id ORDER BY o.rev LIMIT 1) FROM _retcon_log l WHERE ${w.join(' AND ')} ORDER BY pos DESC LIMIT ?`, [...p, limit]))
       .map(([id, rev, pos, ts, actor, session, name, input, state, error, note, changes, amended]) => ({ id, rev, pos, ts, actor, session, name, input: load(input), state, error, note, ...(changes && { changes: load(changes) }), ...(amended && { amended: true }) })).reverse();
   }
@@ -318,6 +318,18 @@ export class Retcon {
   }
   async waiting() {
     return (await this.db('SELECT id, actor, held FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL ORDER BY pos')).map(([id, actor, held]) => ({ id, actor, ...load(held) }));
+  }
+
+  /** Names of ordinary programs, whose transactions have nothing to do with each other. */
+  async programs() { return JSON.parse(await this.meta('programs') ?? '[]'); }
+
+  /** Say that these are ordinary programs. Questions that only came up because of an earlier transaction in the same conversation are closed. Returns how many. */
+  async standAlone(names) {
+    const all = [...new Set([...await this.programs(), ...names])];
+    await this.meta('programs', JSON.stringify(all));
+    let n = 0;
+    for (const h of await this.waiting()) if (all.includes(h.actor) && h.brief && !h.brief.seen.some((s) => s.id === h.id && 'sawBefore' in s)) { await this.db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [h.id]); n++; }
+    return n;
   }
 
   /** The values in what an action was given that have a name: [{ name, value }], and for a change by another program also the row, `at`. */

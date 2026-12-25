@@ -3,6 +3,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { open, openPg } from '../src/index.js';
 import { serve } from '../src/gate.js';
+import { leftovers } from '../src/fields.js';
 import { rng } from '../src/codec.js';
 
 const URL_ = process.env.PG_URL, skip = !URL_ && 'set PG_URL to run these', SEED = Number(process.env.SEED ?? 1);
@@ -154,4 +155,31 @@ test('gate: a long answer is kept as a fingerprint, and still noticed when it ch
   const p = await rc.plan({ remove: [1] });
   assert.deepEqual(p.entries.map((e) => [e.id, e.outcome]), [[1, 'removed'], [3, 'held'], [4, 'adjusted'], [5, 'stands']]);
   await p.discard();
+});
+
+test('gate: a question goes away only when it is answered', { skip }, async () => {
+  const { url, rc, guest } = await start(`CREATE TABLE animal(name text PRIMARY KEY, g int); CREATE TABLE food(name text PRIMARY KEY, amount numeric); CREATE TABLE dose(name text PRIMARY KEY, mg numeric); CREATE TABLE stock(what text PRIMARY KEY, n numeric CHECK(n >= 0));
+    INSERT INTO animal VALUES('Tawny',400); INSERT INTO stock VALUES('drug',100),('worms',5000)`);
+  const desk = await guest('Desk'), vet = await guest('Vet'), other = await openPg(url);
+  const treat = async (name) => { await vet.query('BEGIN'); const { g } = (await vet.query('SELECT g FROM animal WHERE name=$1', [name])).rows[0]; await vet.query('INSERT INTO dose VALUES($1,$2)', [name, g / 500]); await vet.query("UPDATE stock SET n=n-$1 WHERE what='drug'", [g / 500]); await vet.query('COMMIT'); };
+  const feed = async (name) => { await vet.query('BEGIN'); const { g } = (await vet.query('SELECT g FROM animal WHERE name=$1', [name])).rows[0]; await vet.query('INSERT INTO food VALUES($1,$2)', [name, g / 10]); await vet.query('COMMIT'); };
+  await desk.query('INSERT INTO animal VALUES($1,$2)', ['Bramble', 6200]);
+  await treat('Bramble'); await feed('Bramble'); await treat('Tawny'); await feed('Tawny');
+  await other.exec("SET application_name TO 'Ines'; UPDATE stock SET n=n-1 WHERE what='worms'");
+  await rc.catchUp();
+  assert.equal((await rc.history()).at(-1).actor, 'Ines');
+  assert.deepEqual((await rc.history({ text: '6200' })).map((a) => a.id), [1, 2, 3], 'also those who only read it');
+  await (await rc.plan({ amend: { 1: await rc.correct(1, { g: 620 }) } })).apply();
+  assert.deepEqual((await rc.held()).map((h) => [h.id, h.brief.related]), [[2, true], [3, true], [4, false], [5, false]]);
+  // What its own transaction read is always there, also when that is the same as before.
+  assert.deepEqual((await rc.held())[2].brief.seen.filter((s) => s.id === 4).map((s) => s.saw), [[{ g: 400 }]]);
+  const { name, input } = await rc.action(2), cols = (t) => rc.world.find(t)?.cols;
+  assert.deepEqual(leftovers(name, input, await rc.correct(2, { mg: 1.24 }), cols), [{ name: '3.$1', value: '12.4' }]);
+  await rc.decide(2, { verdict: 'replace', input: { mg: 1.24, '3.$1': 1.24 } });
+  assert.deepEqual((await rc.held()).map((h) => h.id), [3, 4, 5], 'nobody has answered these');
+  await rc.standAlone(['Vet']);
+  assert.deepEqual((await rc.held()).map((h) => h.id), [3], 'only the one that read it itself');
+  await rc.decide(3, { verdict: 'replace', input: { '2.sql': 'INSERT INTO food VALUES($1,$2)', '2.params': ['Bramble', 62] } });
+  assert.deepEqual((await vet.query("SELECT f.amount::float, d.mg::float, s.n::float FROM food f, dose d, stock s WHERE f.name='Bramble' AND d.name='Bramble' AND what='drug'")).rows, [{ amount: 62, mg: 1.24, n: 97.96 }]);
+  await other.close();
 });

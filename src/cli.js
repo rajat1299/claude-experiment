@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { open, reopen } from './index.js';
+import { leftovers } from './fields.js';
 import { clip, letters, mark, news, question, report, sentence, status, what } from './words.js';
 
 process.removeAllListeners('warning');
@@ -35,7 +36,7 @@ Change the past (these only show what would happen; add --apply to make it real)
 Afterwards
   retcon questions app.db [42] [--actor A]        decisions to make again; with a number, everything about one
   retcon decide app.db 42 [43 …] keep             it still stands
-  retcon decide app.db 42 drop                    it should not have been done
+  retcon decide app.db 42 drop                    it should not have been done. Answers count at once; back undoes them
   retcon decide app.db 42 '{"price": 389}'        do it with this value, or '{"sql": "…"}' for something else
                                          (what was done by code needs --code to be done differently)
   retcon decide app.db unrelated keep             keep every decision that mentions nothing that changed
@@ -52,7 +53,9 @@ Agents
                                          --allow-repair lets this agent change the past too
   retcon serve postgres://localhost      let in programs that know nothing about Retcon. They connect to port 5433 instead
                                          of to PostgreSQL, and every transaction is recorded with what it read
-                                         [--port 5433] [--programs web,worker]  whose transactions have nothing to do with each other
+                                         [--port 5433]
+  --programs web,worker                  with any command: these are ordinary programs, where one transaction has
+                                         nothing to do with the next. Remembered, and saves you many questions
   Or from any shell. Keep --session the same for one agent, so Retcon knows what it has read:
   retcon look app.db "SELECT …" --as "Planner" --session p1 [--params '[…]']
   retcon do app.db "UPDATE …" --as "Planner" --session p1 --why "…"
@@ -102,17 +105,19 @@ const asker = (command) => command && (async (brief) => {
 
 async function change(rc, what) {
   const plan = await rc.plan(what, { rethink: asker(o.ask) });
-  const { summary, rows, outside, broken } = plan;
+  const { summary, rows, outside, broken } = plan, rest = Object.entries(what.amend ?? {}).flatMap(([n, input]) => { const e = plan.entries.find((x) => x.id === Number(n)); return e ? forgotten(rc, e.name, e.input, input) : []; }).join('');
   const lost = plan.entries.some((e) => /^No code is registered/.test(e.reason ?? '')) ? '\nSome of these actions were done by code. Add --code with the file that exports it, and they run again instead of waiting for you.' : '';
   if (o.apply) {
     if (broken.length) { await plan.discard(); throw new Error(`Nothing was changed, because the new version of action ${broken[0].id} fails: ${broken[0].error}`); }
     const text = report(plan, { rows: LIMIT }), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
-    print({ applied: done, rows, outside, status: s }, `${text}\n${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev}\n${status(s)}${hints(s)}`);
+    print({ applied: done, rows, outside, status: s }, `${text}\n${rest}${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev}\n${status(s)}${hints(s)}`);
   } else {
-    print({ summary, rows, outside, entries: plan.entries }, `${report(plan, { rows: LIMIT })}\n${lost}\nNothing has been changed. Add --apply to make it real.`);
+    print({ summary, rows, outside, entries: plan.entries }, `${report(plan, { rows: LIMIT })}\n${rest}${lost}\nNothing has been changed. Add --apply to make it real.`);
     await plan.discard();
   }
 }
+/** Corrected in one place, and still there in another. */
+const forgotten = (rc, name, was, now) => leftovers(name, was, now, (t) => rc.world.find(t)?.cols).map((f) => `\nNote: ${JSON.stringify(f.value)} is still there as "${f.name}". If that should change too, give both.`);
 const hints = (s) => (s.open ? `\n  retcon questions ${file}` : '') + (s.correct ? `\n  retcon letters ${file}` : '');
 
 /** One step of an agent that works from a shell. */
@@ -133,7 +138,7 @@ const commands = {
   async do(rc) { const r = await (await me(rc)).do(rest[0] ?? '', params(), { note: o.why ?? null }); console.log(JSON.stringify({ action: rc.last, ...(Array.isArray(r) ? { rows: r } : r) })); },
   async send(rc) { const r = await (await me(rc)).effect(rest[0], json(rest[1], 'The message'), { note: o.why ?? null }); console.log(JSON.stringify({ action: rc.last, ...r })); },
   async init(rc) { print({ watching: [...rc.world.tables.keys()], notWatching: Object.fromEntries(rc.world.unwatched) }, `Watching ${rc.world.tables.size} table(s): ${[...rc.world.tables.keys()].join(', ')}.\n${[...rc.world.unwatched].map(([n, why]) => `Not watching ${n}, because ${why}.\n`).join('')}${(rc.world.warnings ?? []).map((w) => `Note: ${w}\n`).join('')}Changes from any program are recorded from now on. To record what agents read as well, give them: retcon mcp ${file} --as "Agent name"`); },
-  async log(rc) { const h = await rc.history({ limit: LIMIT, actor: o.actor, session: o.session, since: o.since && date(o.since), text: o.find }); print(h, h.map((a) => `${String(a.id).padStart(6)}  ${stamp(a.ts)}  ${(a.actor ?? '').padEnd(18).slice(0, 18)}  ${mark(a)}${sentence(a)}`).join('\n') || (o.find || o.actor || o.session || o.since ? 'Nothing on record matches that.' : 'Nothing has been recorded yet.')); },
+  async log(rc) { const h = await rc.history({ limit: LIMIT, actor: o.actor, session: o.session, since: o.since && date(o.since), text: o.find }); print(h, (h.length === LIMIT ? `Only the last ${LIMIT}. --limit shows more, --find looks for something in all of them.\n` : '') + h.map((a) => `${String(a.id).padStart(6)}  ${stamp(a.ts)}  ${(a.actor ?? '').padEnd(18).slice(0, 18)}  ${mark(a)}${sentence(a)}`).join('\n') || (o.find || o.actor || o.session || o.since ? 'Nothing on record matches that.' : 'Nothing has been recorded yet.')); },
   async show(rc) {
     const a = await rc.action(id(rest[0]));
     if (!a) throw new Error(`There is no action ${rest[0]}.`);
@@ -192,6 +197,7 @@ const commands = {
     const show = (x) => `#${x.id}  ${x.actor}: ${sentence(done.get(x.id))}`, far = h.filter((x) => x.brief?.related === false), near = h.filter((x) => !far.includes(x));
     print(h, [...near.map((x) => [show(x), ...news(x).map((l) => '      ' + l)].join('\n')),
       far.length && `\nThese came after the change but mention nothing that is different. To keep them all: retcon decide ${file} unrelated keep\n${far.map(show).join('\n')}`,
+      far.length > 4 && `\nIs ${[...new Set(far.map((x) => x.actor))].join(' or ')} an ordinary program, where one transaction has nothing to do with the next? Say so with --programs ${[...new Set(far.map((x) => x.actor))].join(',')} and it is never asked about these again.`,
       `\nAnswer with: retcon decide ${file} ${near[0]?.id ?? far[0].id} keep, or drop, or a new input. Everything about one: retcon questions ${file} ${near[0]?.id ?? far[0].id}`].filter(Boolean).join('\n'));
   },
   async decide(rc) {
@@ -204,16 +210,18 @@ const commands = {
     // Nothing is decided unless all of them can be.
     const odd = ids.filter((n) => !before.some((h) => h.id === n));
     if (odd.length) throw new Error(`Nothing was decided, because ${odd.map((n) => '#' + n).join(', ')} ${odd.length === 1 ? 'is' : 'are'} not waiting for a decision.`);
-    const done = [], gone = [], texts = [], revs = [];
+    const notes = [], done = [], gone = [], texts = [], revs = [];
     for (const n of ids) {
       // The answer to an earlier one can settle a later one.
       if (done.length && !(await rc.held()).some((h) => h.id === n)) { gone.push(n); continue; }
-      const r = await rc.decide(n, { ...verdict, by: o.by ?? process.env.USER ?? null, reason: o.reason ?? verdict.reason ?? null });
+      const was = await rc.action(n), r = await rc.decide(n, { ...verdict, by: o.by ?? process.env.USER ?? null, reason: o.reason ?? verdict.reason ?? null });
       done.push(n);
+      const now = await rc.action(n);
+      notes.push(...(now.state === 'failed' ? [`Note: #${n} does not go through any more: ${now.error}`] : []), ...forgotten(rc, was.name, was.input, now.input).map((x) => x.trim()));
       if (r) { texts.push(report(r.plan, { rows: LIMIT })); revs.push(r.rev); }
     }
     const s = await rc.status(), more = (await rc.held()).filter((h) => !before.some((b) => b.id === h.id)).length;
-    print({ decided: done, settledByOthers: gone, repairs: revs, status: s }, [...texts, `Decided ${done.length > 8 ? done.length : done.map((n) => '#' + n).join(', ')}.${gone.length ? ` ${gone.map((n) => '#' + n).join(', ')} no longer needed an answer after that.` : ''}${more ? ` That puts ${more} more decision(s) in question.` : ''}${revs.length ? ` To undo it: retcon back ${file} ${revs[0]}` : ''}`, status(s) + hints(s)].join('\n'));
+    print({ decided: done, settledByOthers: gone, repairs: revs, status: s }, [...texts, `Decided ${done.length > 8 ? done.length : done.map((n) => '#' + n).join(', ')}.${gone.length ? ` ${gone.map((n) => '#' + n).join(', ')} no longer needed an answer after that.` : ''}${more ? ` That puts ${more} more decision(s) in question.` : ''}${revs.length ? ` To undo it: retcon back ${file} ${revs[0]}` : ''}`, ...notes, status(s) + hints(s)].join('\n'));
   },
   async mcp(rc) { const { serve } = await import('./mcp.js'); await serve(rc, { actor: o.as ?? 'agent', task: o.task ?? null, allowRepair: !!o['allow-repair'] }); return true; },
   async studio(rc) { const { studio } = await import('./studio.js'); await studio(rc, { file, port: Number(o.port ?? 0) }); return true; },
@@ -226,7 +234,7 @@ try {
   if (!where) throw new Error(given ? `${given.slice(4)} is not set.` : 'Which database? Give a file name or a postgres:// address.');
   if (cmd === 'serve') {
     if (!/^postgres(ql)?:/.test(where)) throw new Error('Only a PostgreSQL server can be served like this. For SQLite, use retcon mcp, look and do.');
-    const { serve } = await import('./gate.js'), gate = await serve(where, { port: Number(o.port ?? 5433), programs: (o.programs ?? '').split(',').filter(Boolean) });
+    const { serve } = await import('./gate.js'), gate = await serve(where, { port: Number(o.port ?? 5433), programs: (o.programs ?? "").split(",").filter(Boolean) });
     console.log(`Listening. Connect to 127.0.0.1:${gate.port} instead of ${new URL(where).host}, with the same user, password and database.\nThe name in ?application_name= is the name in the history. "Planner/monday" is Planner, in a conversation called monday.`);
   } else if (cmd === 'demo') {
     const { existsSync } = await import('node:fs');
@@ -241,6 +249,7 @@ try {
     if (cmd === 'init' && !/^postgres(ql)?:/.test(where) && !(await import('node:fs')).existsSync(where)) throw new Error(`There is no file at ${file}.`);
     const rc = cmd === 'init' ? await open(where) : await reopen(where, { code: o.code });
     if (cmd !== 'forget') await rc.catchUp();
+    if (o.programs) { const n = await rc.standAlone(o.programs.split(',').filter(Boolean)); if (n) console.error(`${n} question(s) closed.`); }
     if (!(await commands[cmd](rc))) await rc.close();
   }
 } catch (e) {

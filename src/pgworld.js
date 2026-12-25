@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS _retcon_effects(
   id text PRIMARY KEY, action bigint NOT NULL, kind text NOT NULL, want text, sent text, held int NOT NULL DEFAULT 0, note text, squared text, rowid bigint GENERATED ALWAYS AS IDENTITY);
 CREATE TABLE IF NOT EXISTS _retcon_revisions(
   rev bigint PRIMARY KEY, ts bigint NOT NULL, by text, reason text, change text NOT NULL, stats text NOT NULL, entries text NOT NULL);
-CREATE TABLE IF NOT EXISTS _retcon_changes(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), tbl text NOT NULL, op text NOT NULL, o text, n text, tx xid8 NOT NULL DEFAULT pg_current_xact_id(), at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS _retcon_changes(seq pg_lsn NOT NULL DEFAULT pg_current_wal_insert_lsn(), tbl text NOT NULL, op text NOT NULL, o text, n text, tx xid8 NOT NULL DEFAULT pg_current_xact_id(), at timestamptz NOT NULL DEFAULT now(), who text DEFAULT nullif(current_setting('application_name'), 'retcon'));
 CREATE TABLE IF NOT EXISTS _retcon_pins(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, given boolean NOT NULL, tbl text NOT NULL, vals jsonb NOT NULL);`;
 
 /** The functions behind the triggers. Text forms are fixed here so that every program's changes are written the same way. */
@@ -464,10 +464,10 @@ export class PgWorld {
 
   /** What other programs did, one transaction at a time, in the order in which they finished: [{ at, net, moves }]. When there are many, neighbours are taken together. */
   async others() {
-    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8 FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq`), out = [];
+    const { rows } = await this.raw.all(`WITH d AS (DELETE FROM _retcon_changes ${this.only ?? ''} RETURNING *) SELECT tbl, op, o, n, tx::text, (extract(epoch FROM at) * 1000)::float8, who FROM d ORDER BY max(seq) OVER (PARTITION BY tx), seq`), out = [];
     this.count(rows);
     const by = [...Map.groupBy(rows, (r) => r[4]).values()], size = Math.ceil(by.length / 20);
-    for (let i = 0; i < by.length; i += size) { const moves = [], some = by.slice(i, i + size).flat(); out.push({ at: Math.round(some.at(-1)[5]), net: this.net(some, new Map(), null, moves), moves }); }
+    for (let i = 0; i < by.length; i += size) { const moves = [], some = by.slice(i, i + size).flat(); const who = new Set(some.map((r) => r[6])); out.push({ at: Math.round(some.at(-1)[5]), who: who.size === 1 ? some[0][6] : null, net: this.net(some, new Map(), null, moves), moves }); }
     return out;
   }
 

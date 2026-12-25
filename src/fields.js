@@ -17,7 +17,7 @@ function slot(input, w) {
   const cast = w.findIndex((x, i) => x.t === ':' && w[i + 1]?.t === ':');
   if (cast > 0 && w.slice(cast + 2).every((x) => /^\w+$/.test(x.t))) w = w.slice(0, cast);
   const [a, b] = w;
-  const put = (key) => (key in Object(params) ? { value: params[key], set: (v) => (now) => { now.params = Array.isArray(now.params) ? now.params.with(key, v) : { ...now.params, [key]: v }; } } : null);
+  const put = (key) => (key in Object(params) ? { value: params[key], no: key, set: (v) => (now) => { now.params = Array.isArray(now.params) ? now.params.with(key, v) : { ...now.params, [key]: v }; } } : null);
   if (a?.t === '?' && w.length === 1) return Array.isArray(params) ? put(a.q) : null;
   if (w.length === 2 && /^[?$]$/.test(a.t) && /^\d+$/.test(b.t)) return Array.isArray(params) ? put(b.t - 1) : null;
   if (w.length === 2 && /^[:@$]$/.test(a.t)) return b.t === 'now' ? null : put(b.t in Object(params) ? b.t : a.t + b.t);
@@ -57,6 +57,11 @@ function inStatement(input, cols) {
     }
     i = Math.max(i, j - 1);
   }
+  // A parameter without a column's name, as in n = n - $1, goes by its own.
+  if (Array.isArray(input.params)) for (const [i, x] of w.entries()) {
+    const f = x.t === '?' ? slot(input, [x]) : x.t === '$' && /^\d+$/.test(w[i + 1]?.t) ? slot(input, [x, w[i + 1]]) : null, no = x.t === '?' ? x.q : w[i + 1]?.t - 1;
+    if (f && !out.some((o) => o.no === no)) out.push({ name: x.t === '?' ? `?${no + 1}` : `$${no + 1}`, ...f, no });
+  }
   return out;
 }
 
@@ -73,7 +78,7 @@ export function fields(name, input, cols) {
   if (name === '@tx') {
     // What the transaction wrote goes by its own name if there is only one of that name, and by the number of its statement otherwise.
     const all = (input?.steps ?? []).flatMap((s, i) => (s.sql ? inStatement({ params: [], ...s }, cols).map((f) => ({ ...f, i, writes: /^\s*(insert|update|delete|merge|with)\b/i.test(s.sql) })) : []));
-    return all.map(({ i, writes, set, ...f }) => ({ ...f, name: writes && all.filter((x) => x.writes && x.name === f.name).length === 1 ? f.name : `${i + 1}.${f.name}`, set: (v) => (now) => { const s = { ...now.steps[i] }; set(v)(s); now.steps = now.steps.with(i, s); } }));
+    return all.map(({ i, writes, set, no, ...f }) => ({ ...f, name: writes && !/^[$?]/.test(f.name) && all.filter((x) => x.writes && x.name === f.name).length === 1 ? f.name : `${i + 1}.${f.name}`, set: (v) => (now) => { const s = { ...now.steps[i] }; set(v)(s); now.steps = now.steps.with(i, s); } }));
   }
   const box = name === '@effect' ? input?.payload : input;
   if (name === '@outside' || !plain(box)) return [];
@@ -88,6 +93,18 @@ export function corrected(action, say, cols) {
   const { id, name, input } = action;
   if (name === '@outside') return outside(action, say, cols);
   if (!plain(say) || !plain(input)) return say;
+  // One whole statement of a transaction: { "4.sql": "…", "4.params": […] }.
+  const parts = name === '@tx' ? Object.keys(say).filter((k) => /^\d+\.(sql|params)$/.test(k)) : [];
+  if (parts.length) {
+    const steps = [...input.steps], rest = Object.fromEntries(Object.entries(say).filter(([k]) => !parts.includes(k)));
+    for (const k of parts) {
+      const [n, what] = k.split('.');
+      if (!steps[n - 1]?.sql) throw new Error(`Action ${id} has no statement ${n}. It has ${steps.length}.`);
+      steps[n - 1] = { ...steps[n - 1], ...(what === 'sql' && !(`${n}.params` in say) && { params: [] }), [what]: say[k] };
+    }
+    const now = { ...input, steps };
+    return Object.keys(rest).length ? corrected({ ...action, input: now }, rest, cols) : now;
+  }
   const step = name[0] === '@', whole = name === '@effect' ? ['kind', 'payload', 'key'] : name === '@tx' ? ['steps'] : ['sql', 'params'];
   if (step && Object.keys(say).some((k) => whole.includes(k))) {
     const odd = Object.keys(say).filter((k) => !whole.includes(k));
@@ -99,7 +116,9 @@ export function corrected(action, say, cols) {
   for (const [k, v] of Object.entries(say)) {
     const f = has.find((x) => x.name === k) ?? has.find((x) => x.name.toLowerCase() === k.toLowerCase());
     if (!f && !step) { now[k] = v; continue; }
-    if (!f) throw new Error(`Action ${id} was not given "${k}". ${has.length ? `It was given ${list(has.map((x) => x.name))}.` : 'None of its values has a name.'}${step && name !== '@effect' ? ` To change the statement itself, give ${name === '@tx' ? '{"steps": […]}' : '{"sql": "…", "params": […]}'}.` : ''}`);
+    const many = f ? [] : has.filter((x) => x.name.replace(/^\d+\./, '') === k).map((x) => x.name);
+    if (many.length) throw new Error(`"${k}" is in ${many.length} statements of action ${id}. The number in front says which one: ${list(many)}.`);
+    if (!f) throw new Error(`Action ${id} was not given "${k}". ${has.length ? `It was given ${list(has.map((x) => x.name))}.` : 'None of its values has a name.'}${step && name !== '@effect' ? ` To change the statement itself, give ${name === '@tx' ? '{"3.sql": "…", "3.params": […]} for the third one, for example' : '{"sql": "…", "params": […]}'}.` : ''}`);
     steps.push([f.at ?? -1, f.set(v)]);
   }
   for (const [, set] of steps.sort((a, b) => b[0] - a[0])) set(now);
@@ -124,4 +143,12 @@ function outside(action, say, cols) {
     out[mine[0].at] = { ...out[mine[0].at], [k]: v };
   }
   return out;
+}
+
+/** Values that were corrected in one place and still stand somewhere else in the same input: probably forgotten. [{ value, name }] */
+export function leftovers(name, was, now, cols) {
+  const a = fields(name, was, cols), b = new Map(fields(name, now, cols).map((f) => [f.name, f.value])), text = (v) => String(v).toLowerCase();
+  const gone = new Set(a.filter((f) => f.value != null && b.has(f.name) && text(b.get(f.name)) !== text(f.value)).map((f) => text(f.value)));
+  // A 1 or a yes is in everything.
+  return [...b].filter(([k, v]) => v != null && typeof v !== 'object' && text(v).length > 2 && gone.has(text(v)) && a.some((f) => f.name === k)).map(([k, value]) => ({ name: k, value }));
 }

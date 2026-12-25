@@ -190,6 +190,7 @@ class Guest {
     client.on('notification', (m) => { this.send(frame('A', i32(m.processId), z(m.channel), z(m.payload ?? ''))); this.flush(); });
     client.on('error', () => this.socket.destroy());
     this.send(frame('R', i32(0)), ...Object.entries(raw.params).map(([k, v]) => frame('S', z(k), z(v))), frame('K', i32(client.processID), i32(client.secretKey)));
+    this.alone = new Set(await this.rc.programs());
     this.conversation = crypto.randomUUID().slice(0, 8);
     this.ready();
     return true;
@@ -198,7 +199,7 @@ class Guest {
   /** Who is this, and which conversation is it? `Planner/monday` is Planner, and all of monday is one conversation, over as many connections as it takes. */
   get who() {
     const name = this.raw.params.application_name || this.name, at = name.indexOf('/'), actor = at > 0 ? name.slice(0, at) : name;
-    return { actor, session: this.gate.programs.has(actor) || this.gate.programs.has('*') ? null : at > 0 ? name : this.conversation };
+    return { actor, session: this.alone.has(actor) || this.gate.programs.has(actor) || this.gate.programs.has('*') ? null : at > 0 ? name : this.conversation };
   }
 
   /** Do something as the client would, and notice when it moves to another search_path. */
@@ -231,7 +232,7 @@ class Guest {
 
   /** Something went wrong. Say so, and leave the transaction in the state that PostgreSQL would. */
   async stumble(e) {
-    if (this.block && this.tx) this.tx.failed = true;
+    if (this.block && this.tx) Object.assign(this.tx, { failed: true, refused: this.tx.refused || !!e.refused });
     else if (this.block) this.tx = { failed: true };
     else if (this.tx) await this.drop();
     this.send(e.frame ?? failure(e));
@@ -558,7 +559,7 @@ class Guest {
     await this.open();
     Object.assign(this.tx, { blind: tx.blind });
     const diff = await this.tx.rec.recheck(ops);
-    if (diff) throw oops('40001', 'could not serialize access: something this transaction has read was changed in the meantime');
+    if (diff) throw Object.assign(oops('40001', 'could not serialize access: something this transaction has read was changed in the meantime'), { refused: true });
   }
 
   /** The client does not want what it did. But it has seen what it has seen. */
@@ -567,7 +568,8 @@ class Guest {
     if (!tx.rec) { this.tx = null; return; }
     const { rec } = tx, n = rec.ops.findIndex((o) => o.k !== 'q');
     rec.ops = (n < 0 ? rec.ops : rec.ops.slice(0, n)).filter((o) => !o.e);
-    if (!rec.ops.length || !this.who.session) return this.drop();
+    // What was refused will be tried again, and has nothing to say in the meantime.
+    if (!rec.ops.length || !this.who.session || tx.refused) return this.drop();
     this.rc.world.path = tx.path;
     this.changed = true;
     await this.raw.exec('ROLLBACK TO start');
