@@ -7,3 +7,9 @@ out
 __pycache__
 django/shop/migrations/0*
 package-lock.json
+rust/target
+rust/Cargo.lock
+go/app
+*.class
+*.jar
+ruby/gems

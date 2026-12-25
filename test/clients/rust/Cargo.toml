@@ -1,0 +1,8 @@
+[package]
+name="app"
+version="0.1.0"
+edition="2021"
+[dependencies]
+sqlx={version="0.8",default-features=false,features=["runtime-tokio","postgres","json","macros"]}
+tokio={version="1",features=["rt-multi-thread","macros"]}
+futures="0.3"
