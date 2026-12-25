@@ -25,7 +25,9 @@ header a{font-size:15px;text-decoration:none;padding:6px 0}header a:hover{text-d
 button,.btn{font:600 16px/1.2 "Instrument Sans",system-ui,sans-serif;min-height:46px;padding:12px 20px;border:1.5px solid currentColor;border-radius:0;background:none;color:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:10px;text-align:center}
 button.main{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 button:hover:not(:disabled),.btn:hover{outline:1.5px solid currentColor;outline-offset:2px}
-button:disabled{opacity:.45;cursor:default}
+.btn{text-decoration:none}
+button:disabled,button[aria-disabled=true]{opacity:.45;cursor:default}
+#hero{background:url(samples/speech.jpg) center/95.4% 96.3% no-repeat}#page{background:url(samples/dream.jpg) center/95.4% 96.3% no-repeat}#page.drawn,#hero.drawn{background:none}
 :focus-visible{outline:3px solid var(--hot)!important;outline-offset:3px}
 .row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
 canvas,img,video{display:block;max-width:100%}
@@ -75,7 +77,7 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
 </style>
 </head>
 <body>
-<header><b>Keepsay</b><a href="#ruin">Ruin</a><a href="#make">Make</a><a href="#read">Read</a><a href="#how">How it works</a></header>
+<header><b>Keepsay</b><a href="#ruin">Ruin</a><a href="#make">Make</a><a href="#read">Hear one</a><a href="#how">How it works</a></header>
 
 <main>
 <section class="band top" id="listen"><div class="in hero">
@@ -83,17 +85,17 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
   <div class="words">
     <h1>This picture can talk.</h1>
     <p>It’s only ink: 103,680 small strokes. How thick each one is draws the portrait. Which way it leans spells out eleven seconds of a voice.</p>
-    <p>Print it, put it in a drawer, and point a phone at it years later. The sound comes from the paper. There’s no link and no recording stored anywhere.</p>
-    <div class="row"><button class="main" id="heroPlay">Hear the picture</button></div>
-    <div class="status small" id="heroSay" role="status">Playing downloads a voice model once, about 76 MB. Move over the picture to see the strokes.</div>
+    <p>Print it, put it in a drawer, and photograph it years later with this page open. The sound comes out of the ink. Nothing is stored anywhere else.</p>
+    <div class="row"><button class="main" id="heroPlay">Hear the picture</button><a class="btn" href="#read">Someone gave me one</a></div>
+    <div class="status small" id="heroSay" role="status">The first time, playing downloads about 76 MB. Point at the picture, or touch it, to see the strokes.</div>
   </div>
 </div></section>
 
 <section class="band" id="ruin"><div class="in two">
   <div class="words">
     <h2>Go on, ruin it.</h2>
-    <p>The voice is scattered over the whole sheet, so damage never takes out a word. It wears away the finest detail first, then the likeness, and the words go last.</p>
-    <div class="row"><button id="tear">Tear a piece off</button><button id="spill">Spill coffee</button><button id="send">Send it to a friend</button><button id="fresh">Fresh print</button></div>
+    <p>The voice is scattered over the whole sheet, so a tear never knocks out one word. Damage wears away the finest detail first, then the likeness, then the words.</p>
+    <div class="row"><button id="tear">Tear a piece off</button><button id="spill">Spill coffee</button><button id="send">Send it to a friend</button><button id="fresh">Mend it</button></div>
     <p class="small">Or drag across the painting to scribble on it. Sending shrinks and squashes it the way a chat app would, so press it a few times.</p>
     <div class="small" id="sent" role="status"></div>
     <ul class="lives" id="lives">
@@ -116,38 +118,40 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
       <p class="small">Faces that fill the frame come out best.</p>
       <div id="framing" hidden><label>Zoom, then drag the photo into place<input type="range" id="zoom" min="1" max="5" step="0.02" value="1"></label><label class="btn" for="pic">Choose another photo</label></div>
       <label>Print size<select id="size"></select></label>
-      <label class="tick"><input type="checkbox" id="wash" checked>Keep a pale wash of colour</label>
+      <label class="tick"><input type="checkbox" id="wash" checked>Tint it with the photo’s colours</label>
     </div>
     <div class="step"><h3>A voice</h3>
       <div class="row"><button id="rec">Record</button><span class="btn">Use a sound file<input type="file" id="snd" accept="audio/*,video/*" aria-label="Choose a sound file"></span></div>
       <canvas id="wave" hidden></canvas>
+      <div class="row"><button id="try" hidden>Play it</button></div>
+      <label class="tick" id="hushBox" hidden><input type="checkbox" id="hush">Quieten a steady hum or hiss</label>
       <label id="fromBox" hidden>Which part to keep<input type="range" id="from" min="0" max="0" step="0.1" value="0"></label>
-      <div class="small" id="sndSay" role="status">A saved voicemail works too.</div>
-      <label>A few words to go with it<input type="text" id="caption" maxlength="80" placeholder="Gran, Christmas 2026"></label>
+      <div class="small" id="sndSay" role="status">Clear speech works best. For a voicemail, open it on your phone, share or save it as a file, then choose it here.</div>
+      <label>A caption, printed under the picture<input type="text" id="caption" maxlength="80" placeholder="Gran, Christmas 2026"></label>
     </div>
     <div class="step"><h3>The print</h3>
       <p id="fit">Add a picture and a voice, and this will tell you how well they fit.</p>
       <button class="main" id="go" disabled>Make the picture</button>
-      <div class="small" id="goSay" role="status">Making one downloads a second model once, about 78 MB.</div>
+      <div class="small" id="goSay" role="status">The first time, this downloads about 78 MB.</div>
     </div>
   </div>
   <div id="made" hidden>
     <div class="print"><canvas id="out" role="img" aria-label="Your picture, drawn in ink strokes"></canvas><canvas class="glow" id="outGlow" aria-hidden="true"></canvas></div>
     <div class="words">
       <h3 id="madeTitle">Listen before you print it</h3>
-      <p>The second button plays what this page read back out of the finished picture. The voice is rebuilt from a very small description, so check it still sounds like them.</p>
-      <div class="row"><button id="playIn">Your recording</button><button class="main" id="playOut">The picture</button></div>
+      <p>Compare your recording with what this page read back out of the finished picture. The voice is rebuilt from very little, so check it still sounds like them.</p>
+      <div class="row"><button id="playIn">Play your recording</button><button class="main" id="playOut">Play the picture</button></div>
       <div class="status small" id="madeSay" role="status"></div>
       <div class="row" id="saves"><button id="saveLab">Save for a photo lab</button><button id="savePdf">Save PDF for your printer</button><button id="saveJpg">Save picture to send</button><button id="show">Show it full screen</button></div>
-      <p class="small">A photo lab gives the sharpest print. Order the size you picked, on matte paper. At home, print the PDF at 100% and the best quality your printer has. You can also send the picture in a chat, and whoever gets it opens it here or in the saved reader. Try reading it before you give it away, and keep the original recording as well.</p>
+      <p class="small">A photo lab gives the sharpest print. Order the size you picked, on matte paper. At home, print the PDF at 100% and the best quality your printer has. You can also send the picture in a chat. Tell them it talks: they need this page, or the reader you can save further down, to hear it. Try reading it before you give it away, and keep the original recording as well.</p>
     </div>
   </div>
 </div></section>
 
 <section class="band" id="read" style="padding-top:0"><div class="in two">
   <div class="words">
-    <h2>Read one</h2>
-    <p>Take a photo of a print. Keep it sharp, and don’t worry about the angle, a bend in the paper or which way is up. A picture someone sent you works too, and so does a screenshot of one. You can paste it here.</p>
+    <h2>Hear one</h2>
+    <p>Were you given one of these? Take a photo of it and open the photo here. Keep it sharp, and don’t worry about the angle, a bend in the paper or which way is up. A picture someone sent you works too, and so does a screenshot of one. You can paste it here.</p>
     <p>If it’s big, or in pieces, take several close-ups. They add up, in any order.</p>
     <div class="row"><span class="btn">Choose pictures<input type="file" id="shot" accept="image/*" multiple aria-label="Choose or take photos of a print"></span><button id="cam">Use the camera</button></div>
     <div class="status" id="readSay" role="status"></div>
@@ -165,11 +169,11 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
       <p>Every cell holds one diagonal. Leaning right means 1, leaning left means 0. Making it thicker or thinner changes how dark that spot looks and leaves the message alone.</p></div>
     <div><h3>A voice in 2,200 bits a second</h3>
       <p>A neural codec called Mimi, made by Kyutai, describes speech with 16 numbers twelve and a half times a second. The first few carry the words, the next the speaker, the rest the fine detail. The same codec turns the numbers back into sound.</p>
-      <p>That means the voice is rebuilt, not replayed. In a test of 40 clips from 20 speakers, software picked the right speaker all 40 times, and transcripts had as few mistakes as those from the originals.</p></div>
+      <p>That means the voice is rebuilt, not replayed. In a test of 40 clips from 20 speakers, software picked the right speaker all 40 times, and transcripts had as few mistakes as those from the originals. With recordings made to sound like an old voicemail it was 38 of 40, and mistakes in the words went from about 4% to 8%.</p></div>
     <div><h3>What it survives</h3><table id="hurt"></table><p class="small">These are simulated photos, printers and screens, not real ones yet. The first row is 200 photos the reader had never been tried on. A photo that’s too damaged gives a rougher voice, or a message saying it couldn’t be read. None gave a wrong voice.</p></div>
     <div><h3>What fits</h3><table id="fits"></table><p class="small">“All the detail” is what the examples above use. “Longest” still sounds like the person, more roughly.</p></div>
     <div><h3>What it can’t do</h3>
-      <p>It’s for a few sentences, not a conversation. Music and noisy rooms come out badly, and Hindi lost more clarity than the other languages we tried. An old voicemail still sounds like the same person, but words that were hard to make out get harder. If a photo won’t read, move closer and take several. Small prints need a good printer.</p>
+      <p>It’s for a few sentences, not a conversation. Music and very noisy recordings come out badly, and Hindi lost more clarity than the other languages we tried. An old voicemail still sounds like the same person, but words that were hard to make out get harder. If a photo won’t read, move closer and take several. Small prints need a good printer.</p>
       <p>Treat it as a keepsake. If a recording matters to you, keep the file and copies of the file too.</p></div>
     <div><h3>If this page disappears</h3>
       <p>Save the reader. It’s a single file of about 100 MB with the voice model inside, and it opens in a browser with no internet. Put it wherever the family photos live.</p>
@@ -182,10 +186,10 @@ footer{border-top:1px solid var(--line)}footer p+p{margin-top:12px}
 
 <footer class="band"><div class="in small">
   <p>Portrait: “Kennedy for President” poster, about 1960, National Portrait Gallery, Smithsonian, CC0. Voice: Kennedy’s inaugural address, 1961, public domain. Painting: Eastman Johnson, “The Girl I Left Behind Me”, Smithsonian American Art Museum, CC0. Its voice is a LibriVox volunteer reading from a letter by Charlotte Brontë, via LibriSpeech, CC BY 4.0. We paired them; the reader isn’t the woman in the painting.</p>
-  <p>Voice model: Mimi by Kyutai, CC BY 4.0, trimmed to 16 layers from the ONNX Community conversion. It runs here on ONNX Runtime Web, MIT.</p>
+  <p>Voice model: Mimi by Kyutai, CC BY 4.0, trimmed to 16 layers from the ONNX Community conversion. It runs here on ONNX Runtime Web, MIT. Hum removal: GTCRN by Xiaobin Rong, MIT.</p>
 </div></footer>
 
-<dialog id="full" aria-label="Picture, full screen"><canvas id="fullPic"></canvas><p>Take a photo of this with your phone, then open it under Read one there.</p><button id="shut">Close</button></dialog>
+<dialog id="full" aria-label="Picture, full screen"><canvas id="fullPic"></canvas><p>Take a photo of this with your phone, then open it under Hear one there.</p><button id="shut">Close</button></dialog>
 <script type="module" src="app.js"></script>
 </body>
 </html>

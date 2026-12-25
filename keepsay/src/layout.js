@@ -168,6 +168,16 @@ export function decode(id, llr) {
   return { frames: head.frames, meta: head.meta, N: head.N, seconds: head.frames / FRAME_RATE, codes, layers, text, groups };
 }
 
+/** The share of strokes misread, counting only the parts that came back whole. */
+export function misread(id, llr, cells, { N, groups }) {
+  const { order, pilot } = gridMap(id), end = HEAD_N * HEAD_REP + N.reduce((s, n, g) => s + (groups[g] ? n * UNIT : 0), 0);
+  let wrong = 0, all = end;
+  const off = (i) => (cells[i] ? llr[i] >= 0 : llr[i] <= 0);
+  for (let i = 0; i < end; i++) if (off(order[i])) wrong++;
+  for (let i = 0; i < pilot.length; i++) if (pilot[i] >= 0) { all++; if (off(i)) wrong++; }
+  return wrong / all;
+}
+
 /** For showing off: which moment of the voice each stroke carries (-1 for the rest). */
 export function cellFrames(id, frames, metaBytes, N) {
   const { order, w, h } = gridMap(id), out = new Int16Array(w * h).fill(-1);

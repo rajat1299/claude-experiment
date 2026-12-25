@@ -56,7 +56,7 @@ canvas{max-width:100%;display:block}[hidden]{display:none}
   const tell = (r) => {
     const c = $('sofar'), p = r.part; c.hidden = !p; $('hear').hidden = !r.ok; found = r.ok ? r : null;
     if (p) { c.width = p.w; c.height = p.h; const im = new ImageData(p.w, p.h); p.shade.forEach((v, i) => { im.data.set(v ? [v, v, v, 255] : [255, 213, 30, 255], i * 4); }); c.getContext('2d').putImageData(im, 0, 0); }
-    $('say').textContent = !p ? 'No strokes found in that photo. Move closer, hold still, and use good light.' : r.ok ? `${r.text ? `“${r.text}” ` : ''}${r.seconds.toFixed(1)} seconds of voice.${p.all ? '' : ` ${Math.round(p.share * 100)}% of the picture seen. More photos bring back more detail.`}` : `${Math.round(p.share * 100)}% of the picture seen so far. Open a close-up of another part.`;
+    $('say').textContent = !p || r.seen < 0.03 ? `No voice found in that photo. Move closer, hold still, and use good light.${p ? ' What the earlier photos showed still counts.' : ''}` : r.ok ? `${r.text ? `“${r.text}” ` : ''}${r.seconds.toFixed(1)} seconds of voice.${p.all ? '' : ` ${Math.round(p.share * 100)}% of the picture seen. More photos bring back more detail.`}` : `${Math.round(p.share * 100)}% of the picture seen so far. Open a close-up of another part.`;
   };
   $('shot').addEventListener('change', async (e) => {
     const files = [...e.target.files]; e.target.value = '';
@@ -74,11 +74,12 @@ canvas{max-width:100%;display:block}[hidden]{display:none}
   $('hear').addEventListener('click', async () => {
     if (navigator.audioSession) navigator.audioSession.type = 'playback'; // or an iPhone's ring switch silences it
     ctx ||= new AudioContext(); ctx.resume(); src?.stop();
-    const b = $('hear'), before = $('say').textContent; b.disabled = true; b.textContent = 'Turning strokes into sound…';
+    const b = $('hear'), before = $('say').textContent; if (b.ariaDisabled === 'true') return; b.ariaDisabled = 'true'; b.textContent = 'Turning strokes into sound…';
     try {
-      found.pcm ||= (await ask('speak', { codes: found.codes, layers: found.layers })).pcm;
-      const a = ctx.createBuffer(1, found.pcm.length, 24000); a.copyToChannel(found.pcm, 0); src = ctx.createBufferSource(); src.buffer = a; src.connect(ctx.destination); src.start(); $('say').textContent = before;
-    } catch (err) { console.error(err); $('say').textContent = `The sound could not be made: ${err.message}`; } finally { b.disabled = false; b.textContent = 'Hear it'; }
+      const r = found; r.pcm ||= (await ask('speak', { codes: r.codes, layers: r.layers })).pcm;
+      if (found !== r) return;
+      const a = ctx.createBuffer(1, r.pcm.length, 24000); a.copyToChannel(r.pcm, 0); src = ctx.createBufferSource(); src.buffer = a; src.connect(ctx.destination); src.start(); $('say').textContent = before;
+    } catch (err) { console.error(err); $('say').textContent = `The sound could not be made: ${err.message}`; } finally { b.ariaDisabled = null; b.textContent = 'Hear it'; }
   });
 }
 </script>

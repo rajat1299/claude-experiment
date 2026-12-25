@@ -1,5 +1,5 @@
 // Fold the reader, the voice model and the runtime into one HTML file that needs nothing else.
-const CODE = ['src/code.js', 'src/layout.js', 'src/lattice.js', 'src/engrave.js', 'src/read.js', 'src/pile.js', 'src/voice.js', 'vendor/ort.wasm.min.mjs', 'vendor/ort-wasm-simd-threaded.mjs', 'worker.js', 'FORMAT.md'];
+const CODE = ['src/code.js', 'src/layout.js', 'src/lattice.js', 'src/engrave.js', 'src/read.js', 'src/pile.js', 'src/voice.js', 'src/quiet.js', 'vendor/ort.wasm.min.mjs', 'vendor/ort-wasm-simd-threaded.mjs', 'worker.js', 'FORMAT.md'];
 const b64 = async (blob) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1)); r.onerror = () => no(r.error); r.readAsDataURL(blob); });
 
 /** base: where the page's files are. tell(done, total) reports bytes. */

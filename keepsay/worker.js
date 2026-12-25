@@ -1,9 +1,10 @@
 // Everything heavy, off the main thread.
 import * as ort from './vendor/ort.wasm.min.mjs';
 import { makeVoice, RATE } from './src/voice.js';
-import { encode, cellFrames, GRIDS } from './src/layout.js';
+import { encode, cellFrames, misread, GRIDS } from './src/layout.js';
 import { toneMap, paint, washMap, colour } from './src/engrave.js';
 import { read } from './src/read.js';
+import { quieten } from './src/quiet.js';
 import { addUp } from './src/pile.js';
 
 const here = /^(blob|data):/.test(import.meta.url) ? '' : new URL('.', import.meta.url).href;
@@ -46,6 +47,7 @@ const ops = {
   stock(files) { stock = files; },
   async warm() { await runtime(); await voice.readyToSpeak(); return true; },
   async listen({ pcm }) { await runtime(); say({ kind: 'encode' }); const codes = await voice.encode(pcm); return { codes }; },
+  async quieten({ pcm }) { await runtime(); return { pcm: await quieten(ort, await load('quiet.onnx'), pcm) }; },
   async forget() { await voice.doneListening(); },
   engrave({ id, codes, text, gray, rgb, px, wash }) {
     const { w, h } = GRIDS[id], { cells, plan } = encode(id, codes, text), ink = toneMap(gray, w, h), im = paint(cells, ink, w, h, px);
@@ -61,9 +63,8 @@ const ops = {
       if (pile) { r = pile; so = { part: { share: pile.seen, photos: pile.photos, shade: pile.shade, w: pile.grid.w, h: pile.grid.h, all: pile.ok && pile.groups.every(Boolean) } }; }
     }
     const { ok, layers, seconds, text, codes, frames, meta, N } = r, id = r.grid?.id;
-    let wrong = 0;
-    if (ok) { const { cells } = encode(id, codes, text); for (let i = 0; i < cells.length; i++) if (cells[i] ? r.llr[i] >= 0 : r.llr[i] <= 0) wrong++; wrong /= cells.length; }
-    return { ok, why: one.why, corners: one.corners, cellPx: one.cellPx, seen: one.seen || 0, layers, seconds, text, codes, frames, wrong, id, when: ok ? cellFrames(id, frames, meta, N) : null, ...so };
+    const wrong = ok ? misread(id, r.llr, encode(id, codes, text).cells, r) : 0, whole = !!r.groups?.every(Boolean);
+    return { ok, why: one.why, corners: one.corners, cellPx: one.cellPx, seen: one.seen || 0, layers, seconds, text, codes, frames, wrong, whole, id, when: ok ? cellFrames(id, frames, meta, N) : null, ...so };
   },
   clear() { pile = null; },
   async speak({ codes, layers }) { await runtime(); await voice.readyToSpeak(); say({ kind: 'speak' }); return { pcm: await voice.decode(codes, layers), rate: RATE }; },

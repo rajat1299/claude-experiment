@@ -16,6 +16,7 @@ The page needs two things that aren't in the repository because they're big: the
 
     npm pack onnxruntime-web@1.31.1       # copy dist/ort.wasm.min.mjs and dist/ort-wasm-simd-threaded.{mjs,wasm} into vendor/
     python tools/slim_models.py encoder_model_fp16.onnx decoder_model_q4f16.onnx models
+    curl -Lo models/quiet.onnx https://raw.githubusercontent.com/Xiaobin-Rong/gtcrn/main/stream/onnx_models/gtcrn_simple.onnx
     python tools/pack_models.py models
     python -m http.server                 # then open /index.html
 
@@ -31,7 +32,7 @@ The two ONNX files come from `onnx-community/kyutai-mimi-ONNX` on Hugging Face (
 | `src/code.js`, `src/layout.js` | error correction, and which stroke carries what |
 | `src/engrave.js`, `src/pdf.js` | drawing the picture, and a print-size PDF |
 | `src/lattice.js`, `src/read.js`, `src/pile.js` | finding strokes in a photo, reading them, adding photos together |
-| `src/voice.js`, `worker.js` | voice to numbers and back |
+| `src/voice.js`, `src/quiet.js`, `worker.js` | voice to numbers and back, and taking out hum |
 | `index.html`, `app.js` | the page |
 | `reader.html`, `src/keep.js` | a small reader, and folding it into one file that works offline |
 | `tools/` | a deliberately bad camera, and the scripts that test the reader against it |
@@ -48,10 +49,11 @@ Everything here is simulated (`tools/camera.py`, `tools/output.py`). No real pri
 - The digital picture, shrunk to 1600 pixels and saved twice as a poor JPEG: 15 of 15 across every print size. The 4 × 6 also survives 1280 pixels. No real chat app has been tried.
 - No photo in any set gave a wrong voice. Each part of the recording carries a checksum and is dropped if it doesn't match.
 - Phone-quality recordings: a speaker-recognition model matched the rebuilt voice to the right person for 38 of 40. Word errors rose from 3.6% to 7.7%.
+- With a loud hum or fan behind the voice, the optional noise removal cut word errors from 22% to 17%, and from 59% to 43% when the hum was as loud as the voice. It made clean recordings, voicemails and background chatter slightly worse, so it's off unless asked for.
 - Mandarin, Arabic, Spanish and Swahili came through with small losses. Hindi lost noticeably more, though the transcriber used to measure it is weak on Hindi too.
 
 ## Credits
 
-Voice model: Mimi by Kyutai, CC BY 4.0. Runtime: ONNX Runtime Web, MIT. The pictures and recordings in `samples/` are credited at the bottom of the page.
+Voice model: Mimi by Kyutai, CC BY 4.0. Runtime: ONNX Runtime Web, MIT. Noise removal: GTCRN by Xiaobin Rong, MIT. The pictures and recordings in `samples/` are credited at the bottom of the page.
 
 Ideas that came first: Xerox's DataGlyphs drew pictures with leaning strokes that carry data, and Olympus's ScanTalk put sound on paper in the 1990s. HeardForever and TinyVoice put voices in QR codes.

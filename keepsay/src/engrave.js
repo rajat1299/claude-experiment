@@ -9,7 +9,8 @@ export const PAD = MARGIN + FRAME + GAP;
 /** Fit a grey image (0 black … 1 white) to ink coverage per cell, with local contrast. */
 export function toneMap(gray, w, h) {
   const n = w * h, s = Float32Array.from(gray).sort();
-  const lo = s[Math.floor(n * 0.01)], hi = Math.max(lo + 0.05, s[Math.floor(n * 0.99)]);
+  // a nearly blank white picture stays white, a nearly black one stays black
+  const top = s[Math.floor(n * 0.99)], lo = Math.min(s[Math.floor(n * 0.01)], Math.max(0, top - 0.05)), hi = Math.max(top, lo + 0.05);
   const g = Float32Array.from(gray, (v) => Math.min(1, Math.max(0, (v - lo) / (hi - lo))));
   const b = blur(g, w, h, Math.max(1, Math.round(w / 60)));
   const ink = new Float32Array(n);

@@ -1,8 +1,8 @@
 // Only for the hosted page: keeps it working with no internet, and takes pictures shared from other apps.
-const SHELL = 'keepsay-page-1';
-const FILES = ['./', 'app.js', 'worker.js', 'src/code.js', 'src/layout.js', 'src/lattice.js', 'src/engrave.js', 'src/read.js', 'src/pile.js', 'src/voice.js', 'src/pdf.js', 'src/keep.js', 'reader.html', 'FORMAT.md', 'models/manifest.json', 'vendor/ort.wasm.min.mjs', 'vendor/ort-wasm-simd-threaded.mjs', 'vendor/ort-wasm-simd-threaded.wasm', 'samples/speech.json', 'samples/speech.jpg', 'samples/dream.json', 'samples/dream.jpg', 'samples/photo.jpg'];
+const SHELL = 'keepsay-page-1'; // change this when anything in vendor/ changes
+const FILES = ['./', 'app.js', 'worker.js', 'src/code.js', 'src/layout.js', 'src/lattice.js', 'src/engrave.js', 'src/read.js', 'src/pile.js', 'src/voice.js', 'src/quiet.js', 'src/pdf.js', 'src/keep.js', 'reader.html', 'FORMAT.md', 'models/manifest.json', 'vendor/ort.wasm.min.mjs', 'vendor/ort-wasm-simd-threaded.mjs', 'vendor/ort-wasm-simd-threaded.wasm', 'samples/speech.json', 'samples/speech.jpg', 'samples/dream.json', 'samples/dream.jpg', 'samples/photo.jpg'];
 self.addEventListener('install', (e) => { self.skipWaiting(); e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES))); });
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith('keepsay-page-') && k !== SHELL).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', (e) => {
   const { request: r } = e, u = new URL(r.url);
   if (r.method === 'POST' && u.pathname.endsWith('/shared')) {

@@ -48,9 +48,10 @@ function play(pcm, button, frame) {
 /** Wire a button that prepares a sound, plays it, and stops it when pressed again. */
 function speaker(button, status, prepare, frame) {
   button.addEventListener('click', async () => {
+    if (button.ariaDisabled === 'true') return;
     if (playing?.button === button) return stop();
-    stop(); sound(); button.disabled = true;
-    try { const pcm = await prepare(progress(status)); button.disabled = false; if (pcm) play(pcm, button, frame); } catch (e) { console.error(e); status.textContent = `That didn’t work: ${e.message}. Try again.`; } finally { button.disabled = false; }
+    stop(); sound(); button.ariaDisabled = 'true'; // really disabling it would lose a keyboard user's place
+    try { const pcm = await prepare(progress(status)); if (pcm) play(pcm, button, frame); } catch (e) { console.error(e); status.textContent = `That didn’t work: ${e.message}. Try again.`; } finally { button.ariaDisabled = null; }
   });
 }
 
@@ -95,7 +96,7 @@ function redraw(c, resize = true) {
   const g = c.getContext('2d'); g.clearRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(s, 0, 0, c.width, c.height);
 }
 addEventListener('resize', () => { for (const c of sheets.keys()) redraw(c); });
-const show = (c, image, id) => { const s = sheetOf(c); c.dataset.cells = GRIDS[id].w + 2 * PAD; put(s, image); redraw(c); };
+const show = (c, image, id) => { c.classList.add('drawn'); const s = sheetOf(c); c.dataset.cells = GRIDS[id].w + 2 * PAD; put(s, image); redraw(c); };
 const put = (c, image) => { c.width = image.width; c.height = image.height; c.getContext('2d', { willReadFrequently: true }).putImageData(image, 0, 0); };
 
 /** Which part of a photo to use for a w by h picture. x and y run 0 to 1 over the room there is to move. */
@@ -124,11 +125,11 @@ const sample = async (name) => {
 };
 const WHY = {
   'no-frame': 'No Keepsay picture found in that photo. Move closer so the strokes show, and hold still.',
-  'no-strokes': 'There’s a picture, but its strokes can’t be made out. Move closer or hold steadier.',
+  'no-strokes': 'No voice found. If the picture is made of tiny leaning strokes, move closer or hold steadier. If it isn’t, it’s an ordinary picture.',
   blurry: 'Found it, but it’s too blurry to read. Move closer, or tap the print to focus.',
   'too-damaged': 'Found it, but too much is missing or unclear to hear the voice. Try a sharper photo in even light.',
 };
-const spoke = (r) => `${r.seconds.toFixed(1)} seconds of voice. ${r.wrong < 0.0005 ? 'Every stroke was legible' : `${(r.wrong * 100).toFixed(r.wrong < 0.01 ? 1 : 0)}% of the strokes were lost or misread, and repaired`}.`;
+const spoke = (r) => `${r.seconds.toFixed(1)} seconds of voice. ${r.wrong < 0.0005 ? 'Every stroke was legible' : `${(r.wrong * 100).toFixed(r.wrong < 0.01 ? 1 : 0)}% of the strokes were lost or misread, and repaired`}.${r.whole === false ? ' Some of the finer detail is gone for good.' : ''}`;
 
 // ---- hero ----
 let hero;
@@ -222,9 +223,9 @@ let ruin, clean, reading, stale = false, seed = 7, corner = 0;
   speaker($('ruinPlay'), say, async (note) => {
     const r = reading ? await reading : ruin;
     if (!r?.ok) return null;
-    const before = say.textContent;
     r.pcm ||= (await ask('speak', { codes: r.codes, layers: r.layers }, note)).pcm;
-    say.textContent = before.startsWith('Fetching') || before.startsWith('Turning') ? spoke(r) : before;
+    if (ruin !== r) return null; // damaged again meanwhile
+    say.textContent = spoke(r);
     return r.pcm;
   }, glower($('pageGlow'), () => ruin));
 }
@@ -243,6 +244,7 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
   const size = $('size'), drop = $('dropPic'), say = $('sndSay'), go = $('go'), goSay = $('goSay');
   size.innerHTML = SIZES.map((s, i) => `<option value="${i}">${s.name}</option>`).join('');
   const id = () => SIZES[size.value].id, words = () => new TextEncoder().encode($('caption').value.trim()).length;
+  let busy = false;
   const longest = () => maxSeconds(id(), 8, words());
   const part = () => { const n = Math.min(voice.length, Math.floor(longest() * RATE)), a = Math.min(voice.length - n, Math.round($('from').value * RATE)); return voice.subarray(a, a + n); };
 
@@ -261,7 +263,7 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
       const n = part().length, p = plan(id(), Math.ceil(n / HOP), words());
       $('fit').textContent = `${(n / RATE).toFixed(1)} seconds at this size keeps ${p.layers === 16 ? 'the words, the person and the fine detail' : 'the words and the person, with a rougher sound. A bigger print or a shorter recording keeps more'}.`;
     }
-    go.disabled = !(pic && voice);
+    go.disabled = busy || !(pic && voice);
   };
   for (const e of ['size', 'from', 'caption']) $(e).addEventListener('input', refresh);
 
@@ -281,11 +283,14 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
   $('zoom').addEventListener('input', (e) => { frame.zoom = +e.target.value; if (pic) refresh(); });
   for (const t of ['dragover', 'dragleave', 'drop']) drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.toggle('over', t === 'dragover'); if (t === 'drop') takePic(e.dataTransfer.files[0]); });
 
+  const resample = async (a, rate) => { const off = new OfflineAudioContext(1, Math.ceil(a.duration * rate), rate), s = off.createBufferSource(); s.buffer = a; s.connect(off.destination); s.start(); return off.startRendering(); };
   /** To 24 kHz mono, silence trimmed off both ends, at a sensible loudness. */
-  async function tidy(bytes) {
-    const a = await sound().decodeAudioData(bytes), off = new OfflineAudioContext(1, Math.ceil(a.duration * RATE), RATE), s = off.createBufferSource();
-    s.buffer = a; s.connect(off.destination); s.start();
-    const x = (await off.startRendering()).getChannelData(0), win = 480, loud = [];
+  async function tidy(a) {
+    if ($('hush').checked) {
+      const b = await resample(a, 16000), { pcm } = await ask('quieten', { pcm: b.getChannelData(0) }), c = sound().createBuffer(1, pcm.length, 16000);
+      c.copyToChannel(pcm, 0); a = c;
+    }
+    const x = (await resample(a, RATE)).getChannelData(0), win = 480, loud = [];
     for (let i = 0; i < x.length; i += win) { let e = 0; for (let k = i; k < Math.min(x.length, i + win); k++) e += x[k] * x[k]; loud.push(Math.sqrt(e / win)); }
     const top = Math.max(...loud.slice(0, 50000)), on = loud.map((v) => v > top * 0.04), i0 = on.indexOf(true), i1 = on.lastIndexOf(true);
     if (top < 0.0005 || i0 < 0) throw new Error('That recording seems to be silent.');
@@ -295,46 +300,51 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
     const gain = Math.min(0.95 / peak, 0.09 / Math.sqrt(sum / y.length));
     return y.map((v) => v * gain);
   }
-  const takeSound = async (blob) => { say.classList.remove('rec'); say.textContent = 'Opening it…'; try { voice = await tidy(await blob.arrayBuffer()); say.textContent = `${(voice.length / RATE).toFixed(1)} seconds, with the silence trimmed off the ends.`; $('from').value = 0; refresh(); } catch (e) { say.textContent = e.name === 'EncodingError' ? 'This browser can’t open that sound file. Try an MP3, M4A or WAV.' : e.message; } };
+  let raw, turn = 0;
+  const takeSound = async (blob) => { const mine = ++turn; say.classList.remove('rec'); say.textContent = 'Opening it…'; try { if (blob) raw = await sound().decodeAudioData(await blob.arrayBuffer()); if ($('hush').checked) say.textContent = 'Taking the noise out…'; const v = await tidy(raw); if (turn !== mine) return; voice = v; $('hushBox').hidden = $('try').hidden = false; say.textContent = `${(voice.length / RATE).toFixed(1)} seconds, with the silence trimmed off the ends.`; $('from').value = 0; refresh(); } catch (e) { say.textContent = e.name === 'EncodingError' ? 'This browser can’t open that sound file. Try an MP3, M4A or WAV.' : e.message; } };
   $('snd').addEventListener('change', (e) => e.target.files[0] && takeSound(e.target.files[0]));
+
+  $('hush').addEventListener('change', () => raw && takeSound());
+  speaker($('try'), say, async () => part().slice());
 
   let tape;
   $('rec').addEventListener('click', async () => {
     if (tape) return tape.stop();
+    const b = $('rec'); if (b.ariaDisabled === 'true') return; b.ariaDisabled = 'true';
     try {
       session('play-and-record');
       const mic = await navigator.mediaDevices.getUserMedia({ audio: true }), bits = [], t0 = Date.now();
-      stop(); tape = new MediaRecorder(mic);
-      const tick = setInterval(() => { const s = (Date.now() - t0) / 1000; say.textContent = `Recording, ${s.toFixed(0)} s. This size holds up to ${longest().toFixed(0)}.`; if (s > 120) tape?.stop(); }, 250);
+      stop(); const mine = tape = new MediaRecorder(mic);
+      const tick = setInterval(() => { const s = (Date.now() - t0) / 1000; say.textContent = `Recording, ${s.toFixed(0)} s. This size holds up to ${longest().toFixed(0)}.`; if (s > 120) mine.stop(); }, 250);
       tape.ondataavailable = (e) => bits.push(e.data);
-      tape.onstop = () => { clearInterval(tick); mic.getTracks().forEach((t) => t.stop()); $('rec').textContent = 'Record again'; const type = tape.mimeType; tape = null; takeSound(new Blob(bits, { type })); };
-      tape.start(); $('rec').textContent = 'Stop recording'; say.classList.add('rec'); say.textContent = 'Recording…';
-    } catch { $('rec').hidden = true; say.textContent = 'The microphone isn’t available here. Record with your phone or computer and choose the file instead.'; }
+      tape.onstop = () => { clearInterval(tick); say.ariaLive = null; mic.getTracks().forEach((t) => t.stop()); $('rec').textContent = 'Record again'; const type = mine.mimeType; tape = null; takeSound(new Blob(bits, { type })); };
+      tape.start(); $('rec').textContent = 'Stop recording'; say.classList.add('rec'); say.textContent = 'Recording…'; say.ariaLive = 'off'; // or a screen reader would talk over it
+    } catch (e) { const no = e.name === 'NotAllowedError'; b.hidden = !no; say.textContent = no ? 'The microphone wasn’t allowed. Press Record to try again, or choose a sound file.' : 'The microphone isn’t available here. Record with your phone or computer and choose the file instead.'; } finally { b.ariaDisabled = null; }
   });
 
   go.addEventListener('click', async () => {
-    stop(); go.disabled = true;
-    try {
-      const gid = id(), text = $('caption').value.trim(), pcm = part().slice(), note = progress(goSay);
+    stop(); busy = go.disabled = true;
+    try { // everything is taken as it stands now, whatever gets changed while this runs
+      const gid = id(), text = $('caption').value.trim(), pcm = part().slice(), inches = SIZES[size.value].w, look = { ...toCells(pic, gid, frame), wash: $('wash').checked ? 1 : 0 }, note = progress(goSay);
       goSay.textContent = 'Listening to the recording…';
       const { codes } = await ask('listen', { pcm }, note);
       ask('forget');
       goSay.textContent = 'Drawing the strokes…';
-      const job = { id: gid, codes, text, ...toCells(pic, gid, frame), wash: $('wash').checked ? 1 : 0 }, w = SIZES[size.value].w;
+      const job = { id: gid, codes, text, ...look };
       const { image } = await ask('engrave', { ...job, px: 6 });
-      $('made').hidden = false; show($('out'), image, gid);
       goSay.textContent = 'Reading it back to make sure…';
-      const r = await ask('read', grab(sheetOf($('out'))));
+      const r = await ask('read', greyOf(image));
       if (!r.ok || r.codes.slice(0, r.layers * r.frames).some((c, i) => c !== codes[i])) throw new Error('the picture did not read back correctly');
-      made = { job, r, pcm, inches: w };
+      made = { job, r, pcm, inches };
+      $('made').hidden = false; show($('out'), image, gid);
       $('madeTitle').textContent = text || 'Listen before you print it';
       $('madeSay').textContent = `Read back correctly from the picture. ${spoke(r)}`;
       goSay.textContent = 'Done. It’s below.';
       $('made').scrollIntoView({ block: 'center' });
-    } catch (e) { console.error(e); goSay.textContent = `That didn’t work: ${e.message}. Try again.`; } finally { go.disabled = false; }
+    } catch (e) { console.error(e); goSay.textContent = `That didn’t work: ${e.message}. Try again.`; } finally { busy = false; refresh(); }
   });
   speaker($('playIn'), $('madeSay'), async () => made.pcm);
-  speaker($('playOut'), $('madeSay'), async (note) => { made.r.pcm ||= (await ask('speak', { codes: made.r.codes, layers: made.r.layers }, note)).pcm; $('madeSay').textContent = `Read back from the picture. ${spoke(made.r)}`; return made.r.pcm; }, glower($('outGlow'), () => made?.r));
+  speaker($('playOut'), $('madeSay'), async (note) => { const { r } = made; r.pcm ||= (await ask('speak', { codes: r.codes, layers: r.layers }, note)).pcm; if (made.r !== r) return null; $('madeSay').textContent = `Read back from the picture. ${spoke(r)}`; return r.pcm; }, glower($('outGlow'), () => made?.r));
 
   // ---- take it away ----
   const saver = window.claude ? window.claude.use('downloads') : Promise.resolve({ save: async ({ filename, data }) => { const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); } });
@@ -344,27 +354,31 @@ const frame = { x: 0.5, y: 0.5, zoom: 1 };
     try { const data = await build(); await (await saver).save({ filename: name, data }); } catch (e) { console.error(e); $('madeSay').textContent = 'It wasn’t saved. Press the button again if you still want it.'; } finally { b.disabled = false; b.textContent = label; }
   });
   const fine = () => ask('engrave', { ...made.job, px: made.job.id === 4 ? 9 : 10 });
-  save('saveJpg', 'keepsay.jpg', async () => { const { image } = await ask('engrave', { ...made.job, px: 6 }), c = document.createElement('canvas'); put(c, image); return new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.92)); });
-  // a finished photo print: paper margins a lab can trim, and a strip that says what this is
-  save('saveLab', 'keepsay-print.jpg', async () => {
-    const { image } = await ask('engrave', { ...made.job, px: made.job.id === 4 ? 6 : 8 }), [pw, ph] = PAPER[made.job.id], c = document.createElement('canvas'), pic = document.createElement('canvas'), g = c.getContext('2d');
+  // where to hear it: the page's own address once it has a public one
+  const where = !window.claude && location.protocol === 'https:' ? `at ${location.host}${location.pathname.replace(/(index\.html)?$/, '').replace(/\/$/, '')}` : 'with the Keepsay reader';
+  /** The picture with a strip below it that says what it is. shape: paper to fill, with margins a photo lab can trim. */
+  const framed = async (px, verb, quality, shape) => {
+    const { image } = await ask('engrave', { ...made.job, px }), c = document.createElement('canvas'), pic = document.createElement('canvas'), g = c.getContext('2d');
     put(pic, image);
-    const m = Math.round(image.width * 0.055), text = made.job.text, u = image.height / 100;
+    const m = shape ? Math.round(image.width * 0.055) : 0, text = made.job.text, u = image.height / 100, strip = (text ? 7 : 4.6) * u;
+    const [pw, ph] = shape || [image.width, image.height + strip];
     c.width = image.width + 2 * m; c.height = Math.round(c.width * ph / pw);
-    if (c.height < image.height + m + 9 * u) { c.height = Math.ceil(image.height + m + 9 * u); c.width = Math.round(c.height * pw / ph); }
+    if (shape && c.height < image.height + m + 9 * u) { c.height = Math.ceil(image.height + m + 9 * u); c.width = Math.round(c.height * pw / ph); }
     const left = (c.width - image.width) >> 1, base = m + image.height;
     g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(pic, left, m); g.fillStyle = '#1a1a1a'; g.textBaseline = 'top';
     if (text) { g.font = `600 ${2.6 * u}px "Instrument Sans", system-ui, sans-serif`; g.fillText(text, left + PAD * 4, base + 0.6 * u, image.width - PAD * 8); }
-    g.font = `${1.7 * u}px "Instrument Sans", system-ui, sans-serif`; g.fillText(`This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice. Photograph it with the Keepsay reader to hear it.`, left + PAD * 4, base + (text ? 4 : 1.6) * u, image.width - PAD * 8);
-    return new Promise((ok) => c.toBlob(ok, 'image/jpeg', 0.95));
-  });
+    g.font = `${1.7 * u}px "Instrument Sans", system-ui, sans-serif`; g.fillText(`This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice. ${verb} ${where} to hear it.`, left + PAD * 4, base + (text ? 4 : 1.6) * u, image.width - PAD * 8);
+    return new Promise((ok) => c.toBlob(ok, 'image/jpeg', quality));
+  };
+  save('saveLab', 'keepsay-print.jpg', () => framed(made.job.id === 4 ? 6 : 8, 'Photograph it', 0.95, PAPER[made.job.id]));
+  save('saveJpg', 'keepsay.jpg', () => framed(6, 'Open it', 0.92));
   save('savePdf', 'keepsay.pdf', async () => {
     const { image } = await fine(), n = image.width * image.height, rgb = new Uint8Array(n * 3), cell = made.inches / GRIDS[made.job.id].w;
     for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) rgb[i * 3 + k] = image.data[i * 4 + k];
     const px = image.width / (GRIDS[made.job.id].w + 2 * PAD);
     return makePDF({ rgb, width: image.width, height: image.height, inchesW: image.width / px * cell, inchesH: image.height / px * cell, lines: [
       `This picture holds ${made.r.seconds.toFixed(0)} seconds of a voice${/^[\x20-\xff‘’“”]+$/.test(made.job.text) ? ': ' + made.job.text : ''}. The strokes that draw it lean left or right, and the leans are the recording.`,
-      'To hear it, photograph the whole picture and open the photo with the Keepsay reader (keepsay-reader.html).',
+      `To hear it, photograph the picture and open the photo ${where}.`,
       'Print at 100% size. Keep the black border when you trim it.'] });
   });
   $('keep').addEventListener('click', async () => {
@@ -396,10 +410,10 @@ let found;
   const crisp = (f) => { pg.drawImage(f, (f.width - 256) / 2, (f.height - 256) / 2, 256, 256, 0, 0, 256, 256); const d = pg.getImageData(0, 0, 256, 256).data; let s = 0; for (let i = 1; i < d.length - 1032; i += 4) s += (d[i] - d[i + 4]) ** 2 + (d[i] - d[i + 1024]) ** 2; return s; };
   const pct = (v) => Math.round(v * 100) + '%';
   const report = (r) => {
-    found = r.ok ? r : null; btn.hidden = !r.ok; cv.hidden = false; $('viewHint').hidden = true; outline(r, 1);
+    found = r.ok ? r : null; btn.hidden = !r.ok; cv.hidden = false; $('viewHint').hidden = true; if (r.seen >= 0.03) outline(r, 1);
     assemble(r.part);
     const whole = !r.part || r.part.photos < 2 ? '' : `${r.part.photos} photos together. `;
-    say.textContent = !r.part || (r.seen < 0.03 && !r.ok) ? WHY[r.why] || WHY['no-frame']
+    say.textContent = !r.part || r.seen < 0.03 ? `${WHY[r.why] || WHY['no-frame']}${r.part ? ` That photo added nothing. The earlier ${r.part.photos === 1 ? 'one still counts' : 'ones still count'}.` : ''}`
       : !r.ok ? `${whole}That’s ${pct(r.part.share)} of the picture, not enough to hear it yet. Add a photo of another part.`
       : `${r.text ? `“${r.text}” ` : ''}${whole}${r.part.all ? spoke(r) : `${r.seconds.toFixed(1)} seconds of voice.`}${r.part.all ? '' : ` ${pct(r.part.share)} of the picture seen so far. Another photo would bring back more detail.`}`;
   };
@@ -426,25 +440,28 @@ let found;
   $('shot').addEventListener('change', (e) => { const files = [...e.target.files]; e.target.value = ''; open(files); });
   addEventListener('paste', (e) => { if ([...e.clipboardData.files].some((f) => f.type.startsWith('image/'))) { e.preventDefault(); $('read').scrollIntoView(); open(e.clipboardData.files); } });
   for (const t of ['dragover', 'drop']) $('view').addEventListener(t, (e) => { e.preventDefault(); if (t === 'drop') open(e.dataTransfer.files); });
-  let cam;
-  const halt = () => { cam?.getTracks().forEach((t) => t.stop()); cam = null; vid.hidden = true; $('cam').textContent = 'Use the camera'; };
+  let cam, watch = 0;
+  const halt = () => { watch++; cam?.getTracks().forEach((t) => t.stop()); cam = null; vid.hidden = true; $('cam').textContent = 'Use the camera'; };
   $('cam').addEventListener('click', async () => {
     if (cam) { halt(); say.textContent = ''; return; }
-    stop(); sound(); if (found?.part?.all) forget();
-    try { cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 3840 }, height: { ideal: 2160 } } }); } catch { $('cam').hidden = true; say.textContent = 'The live camera isn’t available here. Take a photo and choose it instead.'; return; }
-    vid.srcObject = cam; vid.hidden = false; cv.hidden = true; $('viewHint').hidden = true; $('cam').textContent = 'Stop the camera'; await vid.play();
+    halt(); stop(); sound(); if (found?.part?.all) forget();
+    const mine = watch; let got;
+    try { got = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 3840 }, height: { ideal: 2160 } } }); } catch (e) { const no = e.name === 'NotAllowedError'; $('cam').hidden = !no; say.textContent = no ? 'The camera wasn’t allowed. Press the button to try again, or take a photo and choose it.' : 'The live camera isn’t available here. Take a photo and choose it instead.'; return; }
+    if (watch !== mine) { got.getTracks().forEach((t) => t.stop()); return; } // changed their mind while it was starting
+    cam = got;
+    vid.srcObject = cam; vid.hidden = false; cv.hidden = true; $('viewHint').hidden = true; $('cam').textContent = 'Stop the camera'; await vid.play().catch(() => {});
     say.textContent = 'Fill the frame with the print. If it’s big, move slowly across it.';
-    while (cam) {
+    while (watch === mine) {
       // hands shake: watch for a third of a second and keep the sharpest frame
       let still = null, sharp = -1;
-      for (let i = 0; i < 6 && cam; i++) {
+      for (let i = 0; i < 6 && watch === mine; i++) {
         const f = await createImageBitmap(vid), v = crisp(f);
         if (v > sharp) { still?.close(); still = f; sharp = v; } else f.close();
         await new Promise((ok) => setTimeout(ok, 50));
       }
-      if (!cam) break;
+      if (watch !== mine) { still?.close(); break; }
       const r = await look(still, still.width, still.height, true); still.close();
-      if (!cam) break;
+      if (watch !== mine) break;
       if (r.ok && r.part.all) { halt(); report(r); btn.click(); break; }
       assemble(r.part);
       if (r.ok) { found = r; btn.hidden = false; }
@@ -459,7 +476,12 @@ let found;
       history.replaceState(null, '', './#read'); $('read').scrollIntoView(); open(files);
     });
   }
-  speaker(btn, say, async (note) => { const before = say.textContent; found.pcm ||= (await ask('speak', { codes: found.codes, layers: found.layers }, note)).pcm; say.textContent = before; return found.pcm; });
+  speaker(btn, say, async (note) => {
+    const r = found, before = say.textContent, live = watch;
+    r.pcm ||= (await ask('speak', { codes: r.codes, layers: r.layers }, note)).pcm;
+    if (found === r) say.textContent = before; else if (!found) say.textContent = '';
+    return found === r || (found && cam && watch === live) ? r.pcm : null; // a live camera keeps finding better versions of the same voice
+  });
 
   // a ready-made bad photo, so there is something to try without a printer
   const ex = $('again'); ex.hidden = false;

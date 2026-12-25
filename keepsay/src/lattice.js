@@ -3,7 +3,7 @@
 // which patch of which picture this is.
 
 /** In-place FFT, n a power of two. */
-function fft(re, im, n, at, step) {
+export function fft(re, im, n, at, step) {
   for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { const p = at + i * step, q = at + j * step; let t = re[p]; re[p] = re[q]; re[q] = t; t = im[p]; im[p] = im[q]; im[q] = t; } }
   for (let len = 2; len <= n; len <<= 1) {
     const h = len >> 1;
