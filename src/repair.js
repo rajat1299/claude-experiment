@@ -83,12 +83,54 @@ function stillOpen(old, now) {
   return { ...now, because: now.because ?? old.because, brief: now.brief && { ...now.brief, seen } };
 }
 
+/** History as it was before one repair: that repair and every later one are undone, and whatever happened since stays. */
+async function undoing(db, back, put) {
+  const revs = await db('SELECT change FROM _retcon_revisions WHERE rev >= ?', [back]);
+  if (!revs.length) throw new Error(`There is no repair ${back}.`);
+  if (revs.some(([c]) => load(c).patch)) throw new Error('One of these repairs changed code. Put the old code back with another patch instead.');
+  for (const [id, name, state, input] of await db('SELECT id,name,state,input FROM _retcon_log WHERE ended IS NULL AND rev >= ? ORDER BY pos', [back])) {
+    const [was] = await db('SELECT state,input FROM _retcon_log WHERE id=? AND rev < ? ORDER BY rev DESC LIMIT 1', [id, back]);
+    if (!was || was[0] === 'removed') { if (state !== 'removed') await put(id, { type: 'remove' }); continue; }
+    const last = state === 'removed' && (await db("SELECT input FROM _retcon_log WHERE id=? AND state != 'removed' ORDER BY rev DESC LIMIT 1", [id]))[0][0];
+    if (last === was[1]) await put(id, { type: 'restore' });
+    // An agent's steps are what they were by decision, so they are put back one by one. Code just runs again if it has to.
+    else if (name !== '@outside' && (state === 'removed' || input !== was[1] || name[0] === '@')) await put(id, { type: 'amend', input: load(was[1]), back: true });
+  }
+}
+
+/** The values that tell a changed answer apart from an unchanged one, and the ones a removed step was about. */
+function telling(seen) {
+  const out = new Set(), leaves = (v, to) => { if (v && typeof v === 'object') Object.values(v).forEach((x) => leaves(x, to)); else if (v != null && v !== '' && typeof v !== 'boolean') to.add(String(v).toLowerCase()); };
+  const said = ({ sql, params, payload }, to) => { leaves(params, to); leaves(payload, to); for (const [m] of (sql ?? '').matchAll(/'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b/g)) leaves(m.replace(/^'|'$/g, ''), to); };
+  for (const s of seen) {
+    if (!s.outcome && !('sawBefore' in s)) continue;
+    if (s.outcome || !Array.isArray(s.saw) || !Array.isArray(s.sawBefore)) { said(s.did, out); continue; }
+    const a = new Set(s.sawBefore.map(dump)), b = new Set(s.saw.map(dump)), common = new Set(), odd = new Set();
+    for (const r of [...s.sawBefore, ...s.saw]) leaves(r, a.has(dump(r)) && b.has(dump(r)) ? common : odd);
+    for (const v of odd) if (!common.has(v)) out.add(v);
+  }
+  return { out, said };
+}
+
+/** A guess for sorting only: does this decision mention, or touch, anything that is different now? */
+function related(brief, changes, drift) {
+  if (changes.some(([t, k]) => drift.rows.has(t + '\0' + k))) return true;
+  const { out, said } = telling(brief.seen), mine = new Set();
+  said(brief.decision.input, mine);
+  const text = [...mine].join(' ');
+  return [...out].some((v) => mine.has(v) || (v.length > 2 && !/^[\d.]+$/.test(v) && text.includes(v)));
+}
+
 async function resolve(db, change) {
   const jobs = new Map();
   const put = async (id, job) => {
-    if (!(await db('SELECT 1 FROM _retcon_log WHERE id=? AND ended IS NULL', [id])).length) throw new Error(`There is no action ${id}.`);
+    const [row] = await db('SELECT state FROM _retcon_log WHERE id=? AND ended IS NULL', [id]);
+    if (!row) throw new Error(`There is no action ${id}.`);
+    if (job.type === 'remove' && row[0] === 'removed') throw new Error(`Action ${id} is already taken out.`);
+    if (job.type === 'restore' && row[0] !== 'removed') throw new Error(`Action ${id} was not taken out, so there is nothing to put back.`);
     jobs.set(Number(id), job);
   };
+  if (change.back != null) await undoing(db, Number(change.back), put);
   for (const id of change.remove ?? []) await put(id, { type: 'remove' });
   for (const [id, input] of Object.entries(change.amend ?? {})) await put(id, { type: 'amend', input });
   for (const id of change.restore ?? []) await put(id, { type: 'restore' });
@@ -263,7 +305,8 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       if (job?.type === 'restore') { const prev = (await db(`SELECT input,ops,pins,effects,result,error FROM _retcon_log WHERE id=? AND state != 'removed' ORDER BY rev DESC LIMIT 1`, [a.id]))[0]; if (prev) { [old.input, old.ops, old.pins, old.effects, old.result] = prev.slice(0, 5).map(load); old.error = prev[5]; input = old.input; old.effectsWere = []; } }
 
       let verdict = null;
-      if (step && shaken && !job && a.name !== '@look') {
+      // Something that failed left nothing behind to reconsider.
+      if (step && shaken && !job && a.name !== '@look' && a.state === 'ok') {
         brief = { actor: a.actor, session: a.session, task: (await rc.meta('task:' + a.session)) ?? null, seen: context.get(a.session)?.slice() ?? [], decision: { action: a.id, step: a.name.slice(1), input } };
         because = shaken.because;
         if (rethink) {
@@ -304,6 +347,8 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       }
     }
 
+    const broke = (job?.type === 'amend' || job?.type === 'insert') && !job.back && now.state === 'failed' && (a.inserted || a.state !== 'failed');
+    if (broke && step) throw new Error(`The new version of action ${a.id} does not work: ${now.error}`);
     const wasEffects = job?.type === 'restore' ? [] : old.effects;
     drift.update(a.id, old.changes, now.changes);
     const after = (cs) => cs.map(([t, k, , x]) => [t, k, x]);
@@ -319,24 +364,37 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
 
     // An agent acts on what it was told. If this step now answers differently, everything it does next is in question.
     if (a.session) {
-      if (step && a.state !== 'removed') (context.get(a.session) ?? context.set(a.session, []).get(a.session)).push(now.state === 'removed' ? { did: input, outcome: 'This step was taken out of history.' } : { did: input, saw: now.error ? { error: now.error } : now.result, ...(same(old.result, now.result) && old.error === now.error ? {} : { sawBefore: old.error ? { error: old.error } : old.result }) });
+      if (step && a.state !== 'removed') (context.get(a.session) ?? context.set(a.session, []).get(a.session)).push(now.state === 'removed' ? { id: a.id, did: input, outcome: 'This step was taken out of history.', sawBefore: old.error ? { error: old.error } : old.result } : { id: a.id, did: input, saw: now.error ? { error: now.error } : now.result, ...(same(old.result, now.result) && old.error === now.error ? {} : { sawBefore: old.error ? { error: old.error } : old.result }) });
       if (now.state !== 'removed' && !(same(old.result, now.result) && (old.error ?? null) === (now.error ?? null)) && !unsettled.has(a.session)) unsettled.set(a.session, { action: a.id, because: because ?? { sql: input?.sql, params: input?.params, before: old.result, after: now.result, from: [a.id] } });
     }
 
     const row = { input, state: now.state, error: now.error, result: now.result, tables: now.rec.reads.save(), ops: now.rec.ops, changes: now.changes, pins: now.pins, effects: now.effects };
     const differs = a.inserted || !['input', 'result', 'ops', 'changes', 'effects', 'pins'].every((k) => same(row[k], old[k])) || now.state !== a.state || now.error !== old.error || outcome === 'held';
-    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? stillOpen(old.held, { reason, brief, because }) : asked ? null : old.held ?? null, wasEffects });
-    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
+    if (differs) updates.push({ a, row: { ...row, note: now.rec.said ?? old.note ?? null, code: old.code ?? null }, held: outcome === 'held' ? stillOpen(old.held, { reason, brief: brief && { ...brief, related: related(brief, old.changes, drift) }, because }) : asked ? null : old.held ?? null, wasEffects });
+    const entry = { id: a.id, pos: a.pos, ts: a.ts, actor: a.actor, session: a.session, name: a.name, outcome, state: now.state, error: now.error, broke, related: updates.at(-1)?.a === a ? updates.at(-1).held?.brief?.related : undefined, because, reason, note: { before: old.note ?? null, after: now.state === 'removed' ? null : now.rec.said ?? old.note ?? null }, input: old.input, newInput: same(input, old.input) ? undefined : input,
       rows: { before: old.changes.length, after: now.changes.length }, effects: { before: wasEffects, after: now.effects } };
     entries.push(entry);
     onStep?.(entry);
   }
 
+  // A question answers itself once everything the agent saw is back to what it saw the first time.
+  const byId = new Map(updates.map((u) => [u.a.id, u])), closes = [];
+  const settled = async (h) => {
+    for (const s of h.brief?.seen ?? [{}]) {
+      if (s.id == null) return false;
+      const u = byId.get(s.id)?.row, r = u ?? (([state, result, error]) => ({ state, result: load(result), error }))((await db('SELECT state,result,error FROM _retcon_log WHERE id=? AND ended IS NULL', [s.id]))[0]);
+      if (r.state === 'removed' || !same(r.error ? { error: r.error } : r.result, 'sawBefore' in s ? s.sawBefore : s.saw)) return false;
+    }
+    return true;
+  };
+  for (const u of updates) if (u.held && await settled(u.held)) { u.held = null; const e = entries.find((x) => x.id === u.a.id); if (e.outcome === 'held') { Object.assign(e, { outcome: 'stands', because: null, reason: null }); count.held--; } }
+  for (const [id, h] of await db('SELECT id, held FROM _retcon_log WHERE ended IS NULL AND held IS NOT NULL')) if (!byId.has(id) && await settled(load(h))) closes.push(id);
+
   const sent = new Map();
-  for (const { row, wasEffects } of updates) for (const { id } of [...wasEffects, ...row.effects]) if (!sent.has(id)) sent.set(id, load((await db('SELECT sent FROM _retcon_effects WHERE id=?', [id]))[0]?.[0] ?? null));
+  for (const { row, wasEffects } of updates) for (const { id } of [...wasEffects, ...row.effects]) if (!sent.has(id)) sent.set(id, (([s, late]) => ({ sent: load(s), late }))((await db('SELECT sent, held FROM _retcon_effects WHERE id=?', [id]))[0] ?? ['null', 1]));
   // On a server the copy is a transaction holding locks, so let go of it now.
   if (world.raw.locks) await world.raw.close();
-  return new Repair({ rc, change, world, head, line, reached, pending, changesOf, drift, entries, updates, count, memory, sent, options: { rethink, brute, onStep }, first });
+  return new Repair({ rc, change, world, head, line, reached, pending, changesOf, drift, entries, updates, closes, count, memory, sent, options: { rethink, brute, onStep }, first });
   } catch (e) { await world.raw.close(); throw e; }
 }
 
@@ -360,8 +418,9 @@ export class Repair {
       for (const id of new Set([...was.keys(), ...now.keys()])) {
         const o = was.get(id), n = now.get(id);
         if (o && n && same(o.payload, n.payload)) continue;
-        const sent = this.sent.get(id) ?? null;
-        const type = n ? (sent == null ? 'send' : same(sent, n.payload) ? null : 'correct') : sent == null ? 'cancel' : 'retract';
+        const { sent, late } = this.sent.get(id);
+        // Still waiting to go out: it simply goes out corrected.
+        const type = n ? (sent == null ? (late ? 'send' : 'waiting') : same(sent, n.payload) ? null : 'correct') : sent == null ? 'cancel' : 'retract';
         if (type) out.push({ id, action: a.id, actor: a.actor, kind: (n ?? o).kind, type, before: o?.payload ?? null, after: n?.payload ?? null });
       }
     }
@@ -373,6 +432,9 @@ export class Repair {
     for (const e of this.entries) by[e.outcome] = (by[e.outcome] ?? 0) + 1;
     return { actions: this.line.length, untouched: this.count.untouched, ...by, rows: this.drift.rows.size, outside: this.outside.length, asked: { rechecked: this.count.rechecked, rerun: this.count.rerun, rethought: this.count.rethought }, ms: Math.round(this.ms * 10) / 10 };
   }
+
+  /** Changed actions that worked before and would now fail. Usually a slip in the new input. */
+  get broken() { return this.entries.filter((e) => e.broke); }
 
   /** Ask the repaired world a question before committing to it. */
   async query(sql, params = []) {
@@ -467,6 +529,7 @@ export class Repair {
 
   async writeLog(rev, by, reason, summary) {
     const db = this.rc.db.bind(this.rc);
+    for (const id of this.closes) await db('UPDATE _retcon_log SET held=NULL WHERE id=? AND ended IS NULL', [id]);
     for (const { a, row, held, wasEffects } of this.updates) {
       if (!a.inserted) await db('UPDATE _retcon_log SET ended=? WHERE id=? AND rev=?', [rev, a.id, a.rev]);
       await db(`INSERT INTO _retcon_log(id,rev,pos,ts,actor,session,name,input,code,state,error,result,tables,ops,changes,pins,effects,note,held)

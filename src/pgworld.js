@@ -180,6 +180,13 @@ export class PgWorld {
   /** Triggers survive a schema change here, and look() renews them. */
   async uninstall() {}
 
+  async forget() {
+    const mine = async (sql) => (await this.raw.all(sql)).rows.map((r) => r[0]);
+    const functions = await mine("SELECT p.oid::regprocedure::text FROM pg_proc p WHERE p.pronamespace=current_schema()::regnamespace AND p.proname ~ '^_retcon_'"), tables = await mine("SELECT c.oid::regclass::text FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace AND c.relkind='r' AND c.relname ~ '^_retcon_'");
+    // Dropping the functions takes the triggers that call them along.
+    await this.raw.exec(`BEGIN; ${functions.map((f) => `DROP FUNCTION ${f} CASCADE;`).join(' ')} ${tables.map((t) => `DROP TABLE ${t} CASCADE;`).join(' ')} COMMIT`);
+  }
+
   // Transactions. The lock comes first because the snapshot is taken by the first statement after it.
   async begin(calm = []) {
     await this.raw.exec(`BEGIN ISOLATION LEVEL REPEATABLE READ; LOCK TABLE _retcon_meta IN EXCLUSIVE MODE; ${await this.calming(calm)} SET LOCAL retcon.mode = 'live'; SET LOCAL retcon.now = ''`);
@@ -374,5 +381,5 @@ export class PgWorld {
     return bag(a) === bag(b);
   }
 }
-PgWorld.WHY = "SELECT l.id, c.value::text FROM _retcon_log l, json_array_elements(l.changes::json) c WHERE l.ended IS NULL AND c.value->>0 = ? AND c.value->>1 = ? ORDER BY l.pos";
+PgWorld.WHY = "SELECT l.id, c.value::text FROM _retcon_log l, json_array_elements(l.changes::json) c WHERE l.ended IS NULL AND c.value->>0 = ? AND c.value->>1 = ? ORDER BY l.pos, l.rev";
 PgWorld.LOG = LOG;

@@ -104,8 +104,10 @@ export class Recorder {
 
   /** Something that leaves the building: an email, a payment. Written down with the action, delivered after it commits. */
   effect(kind, payload, { key } = {}) {
-    const n = this.effects.filter((e) => e.kind === kind).length;
-    const id = `${this.action.id}:${kind}:${key ?? n}`;
+    const id0 = `${this.action.id}:${kind}:`, taken = (k) => this.effects.some((e) => e.id === id0 + k);
+    // Without a key, a message is known by who it is for, so that dropping one person from a list does not shift everyone else's.
+    if (key == null) { const to = ['string', 'number'].includes(typeof payload?.to) ? payload.to : ''; key = to; for (let n = to === '' ? 0 : 2; key === '' || taken(key); n++) key = to === '' ? n : `${to} ${n}`; }
+    const id = id0 + key;
     if (this.effects.some((e) => e.id === id)) throw new Error(`Effect key "${key}" was used twice in one action.`);
     this.effects.push({ id, kind, payload: load(dump(payload)) });
     return id;

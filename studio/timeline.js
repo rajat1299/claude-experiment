@@ -36,7 +36,7 @@ export function timeline(box, { onPick }) {
       const stamp = new Date(a.ts).toLocaleString('en', { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false }), prev = i && new Date(actions[i - 1].ts).toLocaleString('en', { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
       if (stamp === prev || at(a) - last < 96) return;
       last = at(a);
-      const label = svg('text', { class: 'day', x: last, y: 14 }); label.textContent = stamp; root.append(label);
+      const late = last + 80 > w, label = svg('text', { class: 'day', x: late ? w : last, y: 14, ...(late && { 'text-anchor': 'end' }) }); label.textContent = stamp; root.append(label);
     });
     else if (span < 60 * day) for (let d = first - day; d <= t1; d += day) {
       const dx = x(Math.max(d, t0));
@@ -53,7 +53,7 @@ export function timeline(box, { onPick }) {
     actions.forEach((a, i) => {
       const look = marks[a.id] ? LOOK[marks[a.id]] ?? 'same' : data.after && a.ts >= start ? 'same' : '';
       const big = look === 'changed' || look === 'held' || look === 'gone' || a.id === data.wrong;
-      const c = svg('circle', { class: `stop ${a.id === data.wrong ? 'wrong' : look}`, cx: at(a), cy: y(a.actor), r: big ? (narrow ? 4.5 : 6) : narrow ? 3 : 4, tabindex: i === focus ? 0 : -1, role: 'button', 'aria-label': `${a.actor}, ${when(a.ts)}: ${a.note ?? a.name}${marks[a.id] ? ', ' + marks[a.id] : ''}` });
+      const c = svg('circle', { class: `stop ${a.id === data.wrong ? 'wrong' : look || (a.state === 'failed' ? 'failed' : '')}`, cx: at(a), cy: y(a.actor), r: big ? (narrow ? 4.5 : 6) : narrow ? 3 : 4, tabindex: i === focus ? 0 : -1, role: 'button', 'aria-label': `${a.actor}, ${when(a.ts)}: ${a.note ?? a.name}${marks[a.id] ? ', ' + marks[a.id] : a.state === 'failed' ? ', failed' : ''}` });
       c.style.transitionDelay = `${data.sweep && a.ts > start ? ((a.ts - start) / (t1 - start || 1)) * 900 : 0}ms`;
       c.append(svg('title')); c.lastChild.textContent = `${when(a.ts)}. ${a.note ?? a.name}`;
       const pick = () => { focus = i; onPick(a.id); };

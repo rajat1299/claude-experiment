@@ -16,10 +16,14 @@ export const svg = (tag, props = {}, ...kids) => {
   return n;
 };
 export const plural = (n, one, many = one + 's') => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
-export const when = (ts) => new Date(ts).toLocaleString('en', { weekday: 'long', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
+/** The demo is one week, so a weekday is enough. Real histories need the date, in the reader's own time. */
+export const dates = { full: false };
+export const when = (ts) => (dates.full ? new Date(ts).toLocaleString('en', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }) : new Date(ts).toLocaleString('en', { weekday: 'long', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' }));
+/** A message in words: to: crew, text: … */
+export const say = (p) => (p && typeof p === 'object' && !Array.isArray(p) ? Object.entries(p).map(([k, v]) => `${k}: ${show(v)}`).join(', ') : show(p));
 export const show = (v) => (v == null ? '—' : v instanceof Uint8Array ? `${v.length} bytes` : typeof v === 'object' ? JSON.stringify(v) : String(v));
 export const pause = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
 /** A small table from column names and rows. */
-export const grid = (cols, rows, max = 8) => el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, cols.map((c) => el('th', {}, c)))), el('tbody', {}, rows.slice(0, max).map((r) => el('tr', {}, r.map((v) => el('td', {}, show(v))))))),
+export const grid = (cols, rows, max = 8) => el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, cols.map((c) => el('th', {}, c)))), el('tbody', {}, rows.slice(0, max).map((r) => el('tr', {}, r.map((v) => el('td', {}, v instanceof Node ? v : show(v))))))),
   rows.length > max && el('p', { class: 'meta' }, `and ${rows.length - max} more`));

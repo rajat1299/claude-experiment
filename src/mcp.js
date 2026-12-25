@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { letters, question, report, sentence } from './words.js';
+import { letters, question, report, sentence, status } from './words.js';
 import { dump } from './codec.js';
 
 const obj = (properties, required = []) => ({ type: 'object', properties, required });
@@ -18,7 +18,7 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
       async ({ sql, params }) => { const rows = await me.look(sql, params); return dump(rows.slice(0, MAX)) + (rows.length > MAX ? `\n${rows.length - MAX} more rows not shown. Narrow the question if you need them.` : ''); }],
     change: [`Change the ${kind} database with one INSERT, UPDATE or DELETE statement.${now}`,
       obj({ sql: str('A single INSERT, UPDATE or DELETE statement'), params, why: str('In a few words, what you are doing and why. People read this in the history.') }, ['sql', 'why']),
-      async ({ sql, params, why }) => dump(await me.do(sql, params, { note: why }))],
+      async ({ sql, params, why }) => { const r = await me.do(sql, params, { note: why }); return dump({ action: rc.last, ...(Array.isArray(r) ? { rows: r } : r) }); }],
     send: ['Send something outside: an email, a refund, a purchase order. It is written down here and delivered by the application.',
       obj({ kind: str('For example "email" or "refund"'), payload: { type: 'object', description: 'Everything needed to deliver it, including who it is for' }, why: str('In a few words, why') }, ['kind', 'payload', 'why']),
       async ({ kind, payload, why }) => dump(await me.effect(kind, payload, { note: why }))],
@@ -30,11 +30,11 @@ export async function serve(rc, { actor, task, allowRepair, input = process.stdi
     open_questions: ['Decisions that have to be made again because what they relied on was corrected.', obj({}),
       async () => (await rc.held()).map((h) => `Action ${h.id}\n${question(h)}`).join('\n\n') || 'None.'],
     decide: ['Answer one open question.', obj({ action: { type: 'integer' }, verdict: { type: 'string', enum: ['keep', 'drop', 'replace'] }, input: { type: 'object', description: 'For replace: the new input, in the same shape as the original' }, reason: str('Why') }, ['action', 'verdict', 'reason']),
-      async ({ action, ...answer }) => { await rc.decide(action, { ...answer, by: actor }); return 'Decided.'; }],
+      async ({ action, ...answer }) => { await rc.decide(action, { ...answer, by: actor }); return `Decided. ${status(await rc.status())}`; }],
   };
   if (allowRepair) tools.repair = ['Make a what_if real. Later actions that relied on the change are redone or put up as open questions.',
     obj({ remove: { type: 'array', items: { type: 'integer' } }, amend: { type: 'object' }, reason: str('Why history is being corrected') }, ['reason']),
-    async ({ reason, ...change }) => { const p = await rc.plan(pick(change)); const text = report(p), done = await p.apply({ by: actor, reason }); const out = await rc.amends(); return `${text}\n\nApplied as repair ${done.rev}.${out.length ? `\n\nTo put right:\n${letters(out).join('\n')}` : ''}`; }];
+    async ({ reason, ...change }) => { const p = await rc.plan(pick(change)); if (p.broken.length) { await p.discard(); throw new Error(`Nothing was changed, because the new version of action ${p.broken[0].id} fails: ${p.broken[0].error}`); } const text = report(p), done = await p.apply({ by: actor, reason }); const out = await rc.amends(); return `${text}\n\nApplied as repair ${done.rev}. ${status(await rc.status())}${out.length ? `\n\nTo put right:\n${letters(out).join('\n')}` : ''}`; }];
 
   const methods = {
     initialize: ({ protocolVersion }) => ({ protocolVersion: protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'retcon', version: '0.1.0' },

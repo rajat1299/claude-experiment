@@ -82,6 +82,11 @@ export class World {
   /** Take the triggers off for a moment, because SQLite refuses some schema changes while they are there. */
   async uninstall() { for (const t of this.tables.keys()) for (const ev of 'iud') this.raw.exec(`DROP TRIGGER IF EXISTS ${q(`_retcon_${ev}_${t}`)}`); }
 
+  async forget() {
+    await this.uninstall();
+    for (const [name] of this.raw.all("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE '\\_retcon\\_%' ESCAPE '\\'").rows) this.raw.exec(`DROP TABLE ${q(name)}`);
+  }
+
   find(name) { const n = name.toLowerCase().replace(/^main\./, ''); return [...this.tables.values()].find((t) => t.name.toLowerCase() === n); }
 
   async fingerprint() { return String(hash(dump([...this.tables.values()].map((t) => t.sql)))); }
@@ -281,7 +286,7 @@ export class World {
     return out;
   }
 }
-World.WHY = "SELECT l.id, c.value FROM _retcon_log l, json_each(l.changes) c WHERE l.ended IS NULL AND c.value->>0 = ? AND c.value->>1 = ? ORDER BY l.pos";
+World.WHY = "SELECT l.id, c.value FROM _retcon_log l, json_each(l.changes) c WHERE l.ended IS NULL AND c.value->>0 = ? AND c.value->>1 = ? ORDER BY l.pos, l.rev";
 World.LOG = `
 CREATE TABLE IF NOT EXISTS _retcon_meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _retcon_log(

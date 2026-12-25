@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
@@ -16,9 +16,13 @@ const APP = `CREATE TABLE product(id TEXT PRIMARY KEY, price REAL, stock INTEGER
   CREATE TABLE refund(id INTEGER PRIMARY KEY, who TEXT, amount REAL, at TEXT);`;
 function existing() { const f = file(), db = new DatabaseSync(f); db.exec(APP); db.close(); return f; }
 
+const agents = [];
+after(() => agents.forEach((p) => p.kill())); // or a failed test would wait for them forever
+
 /** A tiny MCP client. */
 function agent(f, name, ...more) {
   const p = spawn(process.execPath, [CLI, 'mcp', f, '--as', name, ...more], { stdio: ['pipe', 'pipe', 'inherit'] });
+  agents.push(p);
   const waiting = new Map();
   let n = 0;
   createInterface({ input: p.stdout }).on('line', (l) => { const m = JSON.parse(l); waiting.get(m.id)?.(m); });
@@ -45,7 +49,7 @@ test('agents over MCP: a wrong price, a refund decided from it, and the question
   await pricing.use('change', { sql: "UPDATE product SET price=38.9 WHERE id='grinder'", why: 'New supplier list' });
   await support.use('look', { sql: "SELECT price FROM product WHERE id='grinder'" });
   const w = await support.use('change', { sql: "INSERT INTO refund(who,amount,at) VALUES('Dana', 350.10, :now)", why: 'Price match for Dana' });
-  assert.deepEqual([w.bad, JSON.parse(w.text)], [false, { changes: 1, id: 1 }]);
+  assert.deepEqual([w.bad, JSON.parse(w.text)], [false, { action: 3, changes: 1, id: 1 }]);
   await support.use('send', { kind: 'email', payload: { to: 'Dana', text: 'You get $350.10 back' }, why: 'Tell Dana' });
   await stock.use('look', { sql: "SELECT stock FROM product WHERE id='mug'" });
   await stock.use('change', { sql: "UPDATE product SET stock=stock+5 WHERE id='mug'", why: 'Delivery' });
@@ -143,7 +147,7 @@ test('a schema change starts a new stretch of history', async () => {
   assert.equal(rc.raw.all("SELECT price FROM product WHERE id='mug'").rows[0][0], 1);
   new DatabaseSync(f).exec('CREATE TABLE extra(id INTEGER PRIMARY KEY, x)'); // behind our back
   await rc.act('set', { price: 5 });
-  await assert.rejects(rc.plan({ remove: [2] }), /schema change/);
+  await assert.rejects(rc.plan({ remove: [3] }), /schema change/);
   await rc.close();
 });
 
@@ -177,4 +181,81 @@ test('an open question stays open, and keeps what the agent first saw, when anot
   await rc.decide(4, { verdict: 'keep' });
   assert.deepEqual(await rc.held(), []);
   await rc.close();
+});
+
+/** Two agents on a film shoot. The first one misreads a permit. */
+async function film() {
+  const f = file(), db = new DatabaseSync(f);
+  db.exec("CREATE TABLE location(id INTEGER PRIMARY KEY, name TEXT, day TEXT); CREATE TABLE shoot(id INTEGER PRIMARY KEY, location INT REFERENCES location(id), day TEXT); INSERT INTO location(name) VALUES('Harbour'),('Library')");
+  db.close();
+  await run('init', f);
+  const as = (who) => (cmd, ...x) => run(cmd, f, ...x, '--as', who, '--session', who);
+  const scout = as('Scout'), planner = as('Planner');
+  await scout('do', "UPDATE location SET day='16 June' WHERE id=1", '--why', 'Harbour permit');
+  await planner('look', 'SELECT * FROM location');
+  await planner('do', "INSERT INTO shoot(location,day) VALUES(1,'16 June')", '--why', 'Shoot the harbour');
+  await planner('do', "INSERT INTO shoot(location,day) VALUES(2,'1 July')", '--why', 'Shoot the library');
+  await planner('do', 'UPDATE nothere SET x=1');
+  await planner('send', 'email', '{"to":"crew","text":"Harbour on 16 June"}');
+  return { f, all: (sql) => { const d = new DatabaseSync(f); try { return d.prepare(sql).all().map((r) => Object.values(r)); } finally { d.close(); } } };
+}
+const RIGHT = `{"sql":"UPDATE location SET day='26 June' WHERE id=1"}`;
+
+test('after a repair: related questions first, honest letters, answers in the format that was asked for', async () => {
+  const { f, all } = await film();
+  assert.match((await run('letters', f)).out, /1 message\(s\) have not been sent yet/);
+  assert.match((await run('deliver', f, 'email', '--with', 'cat')).out, /1 sent/);
+  const bad = await run('amend', f, '1', '{"sql":"UPDATE location SET dya=1"}', '--apply');
+  assert.deepEqual([bad.code, /does not work/.test(bad.err), all('SELECT day FROM location WHERE id=1')], [1, true, [['16 June']]]);
+  assert.match((await run('amend', f, '1', RIGHT, '--apply')).out, /Still to do: 3 decisions/);
+  const q = (await run('questions', f)).out;
+  assert.ok(q.indexOf('#6') < q.indexOf('mention nothing') && q.indexOf('#4') > q.indexOf('mention nothing'), q);
+  assert.doesNotMatch(q, /#5/, 'a step that failed is not a decision');
+  assert.match((await run('letters', f)).out, /3 decision\(s\) are still open/);
+  assert.match((await run('decide', f, 'unrelated', 'keep')).out, /Decided #4.*2 decisions/);
+  assert.match((await run('decide', f, '3', `{"verdict":"replace","input":{"sql":"INSERT INTO shoot(location,day) VALUES(1,'26 June')"},"reason":"moved"}`)).out, /1 decision /);
+  await run('decide', f, '6', '{"kind":"email","payload":{"to":"crew","text":"Harbour on 26 June"}}');
+  assert.match((await run('letters', f)).out, /went out wrong.*16 June.*26 June/);
+  assert.deepEqual(all('SELECT day FROM shoot'), [['26 June'], ['1 July']]);
+
+  assert.match((await run('back', f, '1', '--apply')).out, /Nothing left to put right/);
+  assert.deepEqual([all('SELECT day FROM shoot'), all('SELECT day FROM location WHERE id=1')], [[['16 June'], ['1 July']], [['16 June']]]);
+});
+
+test('questions close by themselves when what the agent saw is back to what it was', async () => {
+  for (const [there, back] of [[['amend', '1', RIGHT], ['back', '1']], [['undo', '1'], ['restore', '1']]]) {
+    const { f, all } = await film(), was = all('SELECT * FROM shoot');
+    await run(there[0], f, ...there.slice(1), '--apply');
+    assert.match((await run('status', f)).out, /3 decisions/);
+    assert.match((await run(back[0], f, ...back.slice(1), '--apply')).out, /Nothing left to put right/);
+    assert.deepEqual(all('SELECT * FROM shoot'), was);
+  }
+});
+
+test('many programs at once wait for each other instead of failing', async () => {
+  const f = existing();
+  await run('init', f);
+  const all = await Promise.all(Array.from({ length: 8 }, (_, i) => run('do', f, "UPDATE product SET stock=stock+1 WHERE id='mug'", '--as', 'A' + i, '--session', 's' + i)));
+  assert.deepEqual(all.filter((r) => r.code), []);
+  assert.equal(new DatabaseSync(f).prepare("SELECT stock FROM product WHERE id='mug'").get().stock, 58);
+});
+
+test('messages without a key are known by who they are for', async () => {
+  const rc = await open(':memory:', { schema: "CREATE TABLE crew(who TEXT PRIMARY KEY, day INT); INSERT INTO crew VALUES('Ines',1),('Lena',1),('Marta',1)", handlers: {
+    drop: (c, { who }) => c.exec('DELETE FROM crew WHERE who=?', [who]).then(() => null),
+    async tell(c) { for (const { who, day } of await c.query('SELECT * FROM crew ORDER BY who')) c.effect('email', { to: who, day }); c.effect('log', 'told'); c.effect('log', 'told'); } } });
+  await rc.act('drop', { who: 'nobody' });
+  await rc.act('tell');
+  await rc.dispatch({ email: async () => {}, log: async () => {} });
+  await (await rc.plan({ amend: { 1: { who: 'Lena' } } })).apply();
+  assert.deepEqual((await rc.amends()).map((l) => [l.type, l.sent]), [['retract', { to: 'Lena', day: 1 }]]);
+  await rc.close();
+});
+
+test('forget leaves nothing behind', async () => {
+  const { f, all } = await film();
+  assert.match((await run('forget', f)).out, /Add --apply/);
+  await run('forget', f, '--apply');
+  assert.deepEqual(all("SELECT name FROM sqlite_schema WHERE name LIKE '%retcon%'"), []);
+  assert.equal(all('SELECT * FROM shoot').length, 2);
 });

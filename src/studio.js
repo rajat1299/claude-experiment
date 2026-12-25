@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { extname } from 'node:path';
-import { sentence } from './words.js';
+import { sentence, what } from './words.js';
 
 const FILES = { '/': 'studio/app.html', '/studio/app.js': 'studio/app.js', '/studio/dom.js': 'studio/dom.js', '/studio/timeline.js': 'studio/timeline.js', '/studio/inspect.js': 'studio/inspect.js', '/studio/style.css': 'studio/style.css', '/src/words.js': 'src/words.js' };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
@@ -11,12 +11,20 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 export async function studio(rc, { file, port = 0, quiet = false }) {
   const key = randomBytes(18).toString('base64url');
   let plan = null;
-  const show = (p) => ({ summary: p.summary, entries: p.entries.map((e) => ({ ...e, note: { before: sentence({ ...e, note: e.note.before }), after: e.note.after } })), rows: p.rows, outside: p.outside.filter((o) => o.type !== 'cancel'), from: p.line[0].ts });
+  const show = (p) => ({ summary: p.summary, entries: p.entries.map((e) => ({ ...e, note: { before: sentence({ ...e, note: e.note.before }), after: e.note.after } })), rows: p.rows, outside: p.outside.filter((o) => o.type !== 'cancel' && o.type !== 'waiting'), from: p.line[0].ts });
   const api = {
-    overview: async ({ before }) => ({ file, size: await rc.size(), actions: (await rc.history({ limit: 1500, before: before ?? Infinity })).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: await rc.amends(), held: await rc.held(), revisions: (await rc.revisions()).map(({ entries, ...r }) => ({ ...r, touched: entries.length })), code: Object.keys(rc.handlers).filter((n) => !n.startsWith('@')) }),
-    action: async ({ id }) => { const a = await rc.action(id); return a && { ...a, note: sentence(a), cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t)?.cols])) }; },
+    overview: async ({ before }) => ({ file, size: await rc.size(), actions: (await rc.history({ limit: 1500, before: before ?? Infinity })).map((a) => ({ ...a, note: sentence(a), input: undefined })), letters: await rc.amends(), held: await rc.held(), revisions: (await rc.revisions()).map(({ entries, ...r }) => ({ ...r, touched: entries.length, what: what(r.change) })), code: Object.keys(rc.handlers).filter((n) => !n.startsWith('@')) }),
+    async action({ id }) {
+      let a = await rc.action(id);
+      if (!a) return null;
+      const versions = a.rev ? await rc.versions(id) : [], repairs = a.rev ? await rc.revisions() : [];
+      const earlier = versions.slice(0, -1).flatMap((v, i) => (v.state === 'removed' || JSON.stringify(v.input) === JSON.stringify(versions[i + 1].input) ? [] : [{ input: v.input, rev: versions[i + 1].rev, reason: repairs.find((r) => r.rev === versions[i + 1].rev)?.reason }]));
+      // One that was taken out has nothing to show, so show what it did before that.
+      if (a.state === 'removed') a = { ...versions.findLast((v) => v.state !== 'removed'), state: 'removed' };
+      return { ...a, earlier, note: sentence(a), cols: Object.fromEntries(a.changes.map(([t]) => [t, rc.world.tables.get(t)?.cols])) };
+    },
     why: ({ table, key: k }) => rc.why(table, k),
-    async plan({ change: { remove, amend, restore, distrust } }) { await plan?.discard(); plan = null; plan = await rc.plan({ remove, amend, restore, distrust }); return show(plan); },
+    async plan({ change: { remove, amend, restore, distrust, back } }) { await plan?.discard(); plan = null; plan = await rc.plan({ remove, amend, restore, distrust, back }); return show(plan); },
     async apply({ reason }) { if (!plan) throw new Error('Nothing is planned.'); const p = plan; plan = null; return p.apply({ by: process.env.USER ?? null, reason: reason || null }); },
     discard: async () => { await plan?.discard(); plan = null; return {}; },
     settle: async ({ id, note }) => { await rc.settle(id, note || null); return {}; },

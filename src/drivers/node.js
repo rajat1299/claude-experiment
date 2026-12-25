@@ -6,8 +6,10 @@ import { World } from '../world.js';
 
 /** Raw access to SQLite through Node's built-in module. */
 export function openNode(path = ':memory:') {
-  const db = new DatabaseSync(path);
-  if (path !== ':memory:') db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000');
+  const db = new DatabaseSync(path, { timeout: 10000 });
+  // Switching to WAL does not wait its turn when others are busy, so only do it when needed. Without it things still work, just slower.
+  if (path !== ':memory:' && db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') try { db.exec('PRAGMA journal_mode=WAL'); } catch { /* someone else is on it */ }
+  db.exec('PRAGMA synchronous=NORMAL');
   const cache = new Map();
   const stmt = (sql) => {
     let s = cache.get(sql);

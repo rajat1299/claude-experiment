@@ -8,13 +8,13 @@ export function sentence(a) {
   const i = a.input ?? {};
   if (a.name === '@look' || a.name === '@do') return clip(i.sql ?? '');
   if (a.name === '@effect') return clip(`${i.kind}: ${JSON.stringify(i.payload)}`);
-  if (a.name === '@outside') return 'Changed outside Retcon';
+  if (a.name === '@outside') return a.changes?.length ? clip(`Changed outside Retcon: ${a.changes.map(([t, k]) => `${t} ${k}`).join(', ')}`) : 'Changed outside Retcon';
   return clip(`${a.name}${a.input == null ? '' : ' ' + JSON.stringify(a.input)}`);
 }
 
 export const outcomes = { removed: 'taken out', dropped: 'no longer done', changed: 'goes differently', inserted: 'added', held: 'needs a decision', stands: 'stands', adjusted: 'same decision, new values' };
 
-const seen = (r) => (r == null ? 'nothing' : r.error ? `error: ${r.error}` : r.v ? (r.v.length ? values(r.v.length === 1 ? Object.fromEntries(r.c.map((c, i) => [c, r.v[0][i]])) : r.v) : 'no rows') : Array.isArray(r) ? (r.length ? values(r.length === 1 ? r[0] : r) : 'no rows') : values(r));
+const seen = (r) => (r == null ? 'empty' : r.error ? `error: ${r.error}` : r.v ? (r.v.length ? values(r.v.length === 1 ? Object.fromEntries(r.c.map((c, i) => [c, r.v[0][i]])) : r.v) : 'no rows') : Array.isArray(r) ? (r.length ? values(r.length === 1 ? r[0] : r) : 'no rows') : values(r));
 
 const table = (r) => (r?.v ? r.v.map((v) => Object.fromEntries(r.c.map((c, i) => [c, v[i]]))) : Array.isArray(r) ? r : r?.rows ? r.rows : null);
 
@@ -30,7 +30,7 @@ export function contrast(before, after, max = 4) {
   for (const [k, r] of was) {
     const n = now.get(k);
     if (!n) out.push(`no longer there: ${row(r)}`);
-    else for (const c of Object.keys(r)) if (JSON.stringify(r[c]) !== JSON.stringify(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}, ` : ''}${c}: ${values(r[c] ?? 'nothing')} → ${values(n[c] ?? 'nothing')}`);
+    else for (const c of Object.keys(r)) if (JSON.stringify(r[c]) !== JSON.stringify(n[c])) out.push(`${keyed ? `${Object.keys(r)[0]} ${first(r).replaceAll('"', '')}, ` : ''}${c}: ${values(r[c] ?? 'empty')} → ${values(n[c] ?? 'empty')}`);
   }
   for (const [k, r] of now) if (!was.has(k)) out.push(`now also there: ${row(r)}`);
   if (!out.length) out.push('the same rows in another order');
@@ -41,23 +41,28 @@ export function contrast(before, after, max = 4) {
 export function report(plan, { rows = 20 } = {}) {
   const s = plan.summary, out = [];
   const same = s.untouched + (s.stands ?? 0) + (s.adjusted ?? 0);
-  out.push(`Looked at ${s.actions} actions from that point on. ${same} would have been decided the same.`);
+  out.push(`${s.actions} actions from that point on. ${same} not affected.`);
+  for (const e of plan.broken) out.push('', `The new version of #${e.id} fails: ${e.error}`);
   for (const [k, w] of [['removed', 'taken out'], ['inserted', 'added'], ['changed', 'would have gone differently'], ['dropped', 'would not have been done'], ['held', 'need a decision']]) if (s[k]) out.push(`  ${s[k]} ${w}`);
   const moved = plan.entries.filter((e) => ['changed', 'dropped', 'held', 'inserted'].includes(e.outcome));
+  // The ones that look connected to the change come first.
+  moved.sort((a, b) => (a.related === false) - (b.related === false));
   if (moved.length) out.push('', 'What goes differently');
   for (const e of moved.slice(0, rows)) {
     out.push(`  #${e.id} ${e.actor ?? ''}: ${sentence({ ...e, note: e.note.before })}`);
     if (e.note.after && e.note.after !== e.note.before) out.push(`      now: ${clip(e.note.after)}`);
     if (e.because) out.push(...contrast(e.because.before, e.because.after).map((l) => '      ' + l));
+    if (e.newInput?.sql && e.newInput.sql !== e.input?.sql) out.push(`      now: ${clip(e.newInput.sql, 200)}`);
     if (e.reason) out.push(`      ${e.reason}`);
   }
   if (moved.length > rows) out.push(`  and ${moved.length - rows} more`);
   const d = plan.rows;
   out.push('', d.length ? `Rows that end up different today (${d.length})` : 'No row ends up different today.');
-  for (const r of d.slice(0, rows)) out.push(`  ${r.table} ${r.key}: ${!r.before ? 'appears ' + values(r.after) : !r.after ? 'goes away' : r.columns.map((c) => `${c} ${values(r.before[c])} → ${values(r.after[c])}`).join(', ')}`);
+  for (const r of d.slice(0, rows)) out.push(`  ${r.table} ${r.key}: ${!r.before ? 'appears ' + values(r.after) : !r.after ? 'goes away' : r.columns.map((c) => `${c} ${values(r.before[c] ?? 'empty')} → ${values(r.after[c] ?? 'empty')}`).join(', ')}`);
   if (d.length > rows) out.push(`  and ${d.length - rows} more`);
-  const o = plan.outside.filter((x) => x.type !== 'cancel');
+  const o = plan.outside.filter((x) => x.type !== 'cancel' && x.type !== 'waiting'), soon = plan.outside.length - o.length;
   if (o.length) out.push('', `Already out in the world and now wrong (${o.length})`, ...letters(o).slice(0, rows * 2));
+  if (soon) out.push('', `${soon} message(s) had not been sent yet. They will go out corrected, or not at all.`);
   return out.join('\n');
 }
 
@@ -65,6 +70,23 @@ export const letters = (list) => list.map((o) => {
   const before = o.before ?? o.sent, after = o.after ?? o.want;
   return `  ${{ retract: 'should not have gone out', correct: 'went out wrong', send: 'never went out' }[o.type]}: ${o.kind} ${values(before ?? after)}${o.type === 'correct' ? ` → ${values(after)}` : ''}  [${o.id}]`;
 });
+
+/** What a repair was asked to do. */
+export const what = (c) => [c.remove && `took out ${c.remove.map((x) => '#' + x).join(', ')}`, c.amend && `changed ${Object.keys(c.amend).map((x) => '#' + x).join(', ')}`, c.restore && `put back ${c.restore.map((x) => '#' + x).join(', ')}`,
+  c.distrust && `took out everything by ${c.distrust.actor ?? c.distrust.session}${c.distrust.since ? ` since #${c.distrust.since}` : ''}`, c.back != null && `undid repair ${c.back} and later`, c.insert && `added ${c.insert.length}`, c.patch && `new code for ${Object.keys(c.patch).join(', ')}`].filter(Boolean).join(', ');
+
+/** What is left to do. Never says that all is well while something is open. */
+export function status(s) {
+  const n = (k, one, many = one + 's') => `${k} ${k === 1 ? one : many}`;
+  const todo = [s.open && `${n(s.open, 'decision')} to make again`, s.correct && `${n(s.correct, 'message')} to put right`].filter(Boolean);
+  return (todo.length ? `Still to do: ${todo.join(', ')}.` : 'Nothing left to put right.') + (s.waiting ? ` ${n(s.waiting, 'message is', 'messages are')} waiting to be sent.` : '');
+}
+
+/** What is different for an open question, in a few lines. */
+export function news(h, max = 5) {
+  if (!h.brief) return h.because ? contrast(h.because.before, h.because.after, max) : [h.reason];
+  return h.brief.seen.flatMap((s) => (s.outcome ? [`an earlier step was taken out: ${sentence({ name: s.did.sql ? '@do' : '@effect', input: s.did })}`] : 'sawBefore' in s ? contrast(s.sawBefore, s.saw, max) : []));
+}
 
 /** What to ask an agent whose view of the world has changed. Works as a prompt for any model. */
 export function question(h) {

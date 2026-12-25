@@ -160,8 +160,8 @@ export class Retcon {
     if (before !== Infinity) { w.push('pos < ?'); p.push(before); }
     if (actor) { w.push('actor = ?'); p.push(actor); }
     if (session) { w.push('session = ?'); p.push(session); }
-    return (await this.db(`SELECT id,rev,pos,ts,actor,session,name,input,state,error,note FROM _retcon_log WHERE ${w.join(' AND ')} ORDER BY pos DESC LIMIT ?`, [...p, limit]))
-      .map(([id, rev, pos, ts, actor, session, name, input, state, error, note]) => ({ id, rev, pos, ts, actor, session, name, input: load(input), state, error, note })).reverse();
+    return (await this.db(`SELECT id,rev,pos,ts,actor,session,name,input,state,error,note, CASE WHEN name='@outside' THEN changes END, rev > 0 AND input IS DISTINCT FROM (SELECT o.input FROM _retcon_log o WHERE o.id=l.id ORDER BY o.rev LIMIT 1) FROM _retcon_log l WHERE ${w.join(' AND ')} ORDER BY pos DESC LIMIT ?`, [...p, limit]))
+      .map(([id, rev, pos, ts, actor, session, name, input, state, error, note, changes, amended]) => ({ id, rev, pos, ts, actor, session, name, input: load(input), state, error, note, ...(changes && { changes: load(changes) }), ...(amended && { amended: true }) })).reverse();
   }
 
   /** One action in full: what it was asked, what it saw, what it changed, what it sent. */
@@ -170,13 +170,17 @@ export class Retcon {
     return rows.length ? unpack(cols, rows[0]) : null;
   }
 
-  async versions(id) { return Promise.all((await this.db('SELECT rev FROM _retcon_log WHERE id=? ORDER BY rev', [id])).map(([rev]) => this.action(id, rev))); }
+  /** Every version of an action, oldest first. `rev` is the repair that made it. */
+  async versions(id) { const out = []; for (const [rev] of await this.db('SELECT rev FROM _retcon_log WHERE id=? ORDER BY rev', [id])) out.push(await this.action(id, rev)); return out; }
 
   /** Every action that shaped one row, oldest first. */
   async why(table, key) {
     // ponytail: scans the log. Add a (table, key, action) index if this gets slow on long histories.
-    return (await this.db(this.raw.World.WHY, [table, String(key)]))
-      .map(([id, c]) => { const [, , before, after] = load(c); return { action: id, before: this.world.named(table, before), after: this.world.named(table, after) }; });
+    const named = ([id, c]) => { const [, , before, after] = load(c); return { action: id, before: this.world.named(table, before), after: this.world.named(table, after) }; };
+    const now = (await this.db(this.raw.World.WHY, [table, String(key)])).map(named);
+    const gone = new Set((await this.db("SELECT id FROM _retcon_log WHERE ended IS NULL AND state='removed'")).map(([id]) => id)), past = new Map();
+    if (gone.size) for (const r of (await this.db(this.raw.World.WHY.replace('l.ended IS NULL', 'l.ended IS NOT NULL'), [table, String(key)])).map(named)) if (gone.has(r.action)) past.set(r.action, { ...r, removed: true });
+    return [...now, ...past.values()].sort((a, b) => a.action - b.action);
   }
 
   /** Work out what the world would be if history were different. Changes nothing. See README for the shape of `change`. */
@@ -213,6 +217,12 @@ export class Retcon {
       .map(([rev, ts, by, reason, change, stats, entries]) => ({ rev, ts, by, reason, change: load(change), stats: load(stats), entries: load(entries) }));
   }
 
+  /** What is left to do, in numbers. */
+  async status() {
+    const n = async (sql) => (await this.db('SELECT count(*) FROM ' + sql))[0][0];
+    return { open: await n('_retcon_log WHERE ended IS NULL AND held IS NOT NULL'), correct: (await this.amends()).length, waiting: await n('_retcon_effects WHERE want IS NOT NULL AND sent IS NULL AND held = 0'), sent: await n('_retcon_effects WHERE sent IS NOT NULL') };
+  }
+
   /** Effects waiting for a first delivery. */
   outbox() { return this.effectRows('want IS NOT NULL AND sent IS NULL AND held = 0'); }
 
@@ -246,6 +256,9 @@ export class Retcon {
   async size() { return (await this.db('SELECT count(*) FROM _retcon_log WHERE ended IS NULL'))[0][0]; }
 
   codeOf(name, fn) { return codeOf(name, fn); }
+
+  /** Stop watching, and delete everything that was written down. The app's own tables are left as they are. */
+  forget() { return this.exclusive(() => this.world.forget()); }
 
   async close() { await this.raw.close(); }
 }
