@@ -104,11 +104,11 @@ function drawGrid() {
 const ORDER = Array.from({ length: 104 }, (_, i) => (i % 13) * 8 + ((Math.floor(i / 13) * 3 + (i % 13)) % 8));
 async function shakeAll() {
   const mine = ++round, group = 'g' + mine; team.drop('g' + (mine - 1)); outs = []; showMap(); keep.set(room); fixesWait();
-  for (const b of $('grid').querySelectorAll('button')) b.className = b.classList.contains('on') ? 'on' : ''; tally();
+  for (const b of $('grid').querySelectorAll('button')) b.className = b.classList.contains('on') ? 'on' : ''; tally(); strapSay();
   const beds = room.things.some((t) => KINDS[t.kind].bed); if (!beds) { $('score').innerHTML = '<small>Put a bed in the room to see who gets hit.</small>'; $('beds').innerHTML = ''; return; }
   try {
     await Promise.all(ORDER.map((k) => team.ask(task(room, k), { group }).then((o) => { if (mine !== round) return; outs.push(o); $('grid').querySelector(`[data-k="${k}"]`).classList.add(isBad(o) ? 'bad' : o.people.some(touched) ? 'some' : 'ok'); tally(); if (mapOn && outs.length % 13 === 0 && !playing) showMap(); })));
-    if (mine === round) { showMap(); await findFixes(mine, group); }
+    if (mine === round) { showMap(); strapSay(); await findFixes(mine, group); }
   } catch (e) { if (!(e instanceof Dropped) && mine === round) { console.error(e); $('score').innerHTML = '<small></small>'; $('score').firstChild.textContent = e.message; } }
 }
 function tally() {
@@ -117,6 +117,13 @@ function tally() {
   $('beds').innerHTML = beds.map((t) => {
     const mine = (f) => outs.filter((o) => o.people.some((p) => p.bed === t.id && f(p))).length, m = mine(hurt), l = outs.filter((o) => { const ps = o.people.filter((p) => p.bed === t.id); return !ps.some(hurt) && ps.some(touched); }).length;
     return `<div><strong>${KINDS[t.kind].name}</strong> <span><b class="${m ? '' : 'fine'}">${m ? `badly hit in ${m}` : all < 104 ? 'not badly hit so far' : 'never badly hit'}</b>${l ? `, something lands less hard in ${l}` : m ? '' : ', nothing lands in it'}</span></div>`; }).join('');
+}
+
+/** How hard the straps were pulled over all 104 shakes, in kilos hanging from each one. */
+function strapSay() {
+  const l = room.things.filter((t) => t.strap && !KINDS[t.kind].wall).map((t) => { const s = outs.flatMap((o) => o.straps.filter((q) => q.thing === t.id)), torn = outs.filter((o) => o.straps.some((q) => q.thing === t.id && q.broke)).length; return { t, torn, kg: Math.max(10, Math.ceil(Math.max(0, ...s.map((q) => q.pull)) / 98.1) * 10) }; });
+  $('hold').hidden = !l.length || outs.length < 104; $('holdList').textContent = '';
+  for (const { t, torn, kg } of l) { const li = document.createElement('li'); li.textContent = torn ? `${KINDS[t.kind].name}: two straps aren’t always enough. One tore out in ${torn} of the 104 shakes, at a pull of 100 kg. Use four, or take some weight out.` : `${KINDS[t.kind].name}: up to ${kg} kg on each of two straps.`; $('holdList').append(li); }
 }
 
 // ---- the change that helps ----
