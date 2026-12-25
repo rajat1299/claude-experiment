@@ -13,6 +13,10 @@ def damage(p, rng, kind, amount):
         u = x / W if c % 2 else 1 - x / W; v = y / H if c > 1 else 1 - y / H
         edge = 2 - np.sqrt(2 * amount) + .02 * noise(rng, H, W, 25)
         gone = u + v > edge; p[gone] = np.nan
+    elif kind in ('side', 'trim'):  # a whole side ripped off, or every side trimmed away
+        y, x = np.mgrid[0:H, 0:W]; e = .015 * noise(rng, H, W, 25); c = rng.integers(4)
+        d = [x / W, 1 - x / W, y / H, 1 - y / H]
+        p[(d[c] + e < amount) if kind == 'side' else (np.minimum.reduce(d) + e < amount)] = np.nan
     elif kind == 'stain':  # coffee: darkens and softens, does not erase cleanly
         r = np.sqrt(amount * W * H / np.pi); cx, cy = rng.uniform(.3, .7, 2) * (W, H)
         y, x = np.mgrid[0:H, 0:W]; d = np.hypot(x - cx, y - cy) / r + .06 * noise(rng, H, W, 12)
@@ -35,8 +39,8 @@ def damage(p, rng, kind, amount):
         p = 1 - (1 - p) * (1 - amount)
     return p
 
-def shoot(p, seed=0, cell=8.0, pxcell=10, tilt=15, roll=5, bend=0.0, blur=.8, motion=0, grain=.015, jpeg=88, light=.3, glare=0, lens=.02, kind='', amount=0, spread=.10, fill=1.12):
-    """cell: camera pixels per stroke cell. blur in camera pixels. bend: bulge as a share of width."""
+def shoot(p, seed=0, cell=8.0, pxcell=10, tilt=15, roll=5, bend=0.0, blur=.8, motion=0, grain=.015, jpeg=88, light=.3, glare=0, lens=.02, kind='', amount=0, spread=.10, fill=1.12, crop=1):
+    """cell: camera pixels per stroke cell. blur in camera pixels. bend: bulge as a share of width. crop: keep only this share of the view."""
     rng = np.random.default_rng(int(seed)); p = p.astype('f4') / 255
     p = cv2.GaussianBlur(p, (0, 0), spread * pxcell)          # ink creeps
     p = np.clip((p - .5) * 1.15 + .45, 0, 1) * .84 + .07 + .012 * rng.normal(0, 1, p.shape)
@@ -72,6 +76,7 @@ def shoot(p, seed=0, cell=8.0, pxcell=10, tilt=15, roll=5, bend=0.0, blur=.8, mo
     if motion: k = np.zeros((25, 25), 'f4'); a = rng.uniform(0, np.pi); cv2.line(k, tuple((12 - motion / 2 * np.array([np.cos(a), np.sin(a)])).round().astype(int).tolist()), tuple((12 + motion / 2 * np.array([np.cos(a), np.sin(a)])).round().astype(int).tolist()), 1); out = cv2.filter2D(out, -1, k / k.sum())
     out = out + grain * rng.normal(0, 1, out.shape) * np.sqrt(np.clip(out, .05, 1)); out = out + .5 * (out - cv2.GaussianBlur(out.astype('f4'), (0, 0), 1.2))  # phones sharpen
     out = (np.clip(out, 0, 1) ** .8 * 255).astype('u1')
+    if crop < 1: a, b = (rng.uniform(.35, .65, 2) * ow * (1 - crop)).astype(int); out = out[b:b + int(oh * crop), a:a + int(ow * crop)]
     return cv2.imdecode(cv2.imencode('.jpg', out, [1, int(jpeg)])[1], 0)
 
 if __name__ == '__main__':

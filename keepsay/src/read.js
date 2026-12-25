@@ -1,6 +1,7 @@
 // Find an engraved picture in a photograph and read the lean of every stroke.
 import { GRIDS, gridMap, decode } from './layout.js';
 import { PAD, MARGIN } from './engrave.js';
+import { pitch } from './lattice.js';
 
 // ---------- small geometry ----------
 export function homography(src, dst) {
@@ -561,27 +562,119 @@ function identify(img, { corners, sides }) {
   return best;
 }
 
-/**
- * img: {data: grey 0..255, width, height}. Returns what was found, always with a
- * plain `why` when the voice cannot be read.
- */
-export function read(img, opts = {}) {
-  const tex = texture(img);
-  if (tex.size >= 12) img = level(img, tex);
-  const frames = opts.corners ? [{ corners: opts.corners, score: 1 }] : findFrames(img, 6, tex);
-  if (!frames.length) return { ok: false, why: 'no-frame' };
-  let best = null;
-  for (const f of frames) {
-    const id = identify(img, traceSides(img, f.corners));
-    if (id && (!best || id.z > best.z)) best = id;
-    if (id && id.z > 5) break;
+// ---------- without the frame ----------
+const flatMap = (H) => { const v0 = new Float32Array(4), row = (cy) => ({ v: 0, l0: 0, l1: 0, r0: 0, r1: 0 }), col = () => ({ u: 0, t0: 0, t1: 0, b0: 0, b1: 0 }); return { H, rowAt: () => v0, colAt: () => v0, row, col }; };
+const knownOf = (id) => Int8Array.from(gridMap(id).pilot, (p) => (p < 0 ? 0 : p ? 1 : -1));
+
+/** Weighted least squares map from page to photo; `flat` leaves out perspective. */
+function fitMap(pts, flat) {
+  let mx = 0, my = 0, mu = 0, mv = 0, n = 0;
+  for (const [x, y, u, v] of pts) { mx += x; my += y; mu += u; mv += v; n++; }
+  mx /= n; my /= n; mu /= n; mv /= n;
+  const K = 100, m = flat ? 6 : 8;
+  let q = [1, 0, 0, 0, 1, 0, 0, 0];
+  for (let it = 0; it < 6; it++) {
+    const A = Array.from({ length: m }, () => new Float64Array(m + 1));
+    for (const [x0, y0, u0, v0, w0] of pts) {
+      const x = (x0 - mx) / K, y = (y0 - my) / K, u = (u0 - mu) / K, v = (v0 - mv) / K, d = q[6] * x + q[7] * y + 1;
+      const ex = ((q[0] * x + q[1] * y + q[2]) / d - u) * K, ey = ((q[3] * x + q[4] * y + q[5]) / d - v) * K;
+      const w = it ? w0 / (d * d) / (1 + (ex * ex + ey * ey) / (it < 3 ? 100 : 16)) : w0;
+      for (const [r, b] of [[[x, y, 1, 0, 0, 0, -u * x, -u * y], u], [[0, 0, 0, x, y, 1, -v * x, -v * y], v]]) for (let i = 0; i < m; i++) { for (let j = 0; j < m; j++) A[i][j] += w * r[i] * r[j]; A[i][m] += w * r[i] * b; }
+    }
+    for (let i = 0; i < m; i++) A[i][i] += 1e-9 * n;
+    for (let c = 0; c < m; c++) {
+      let p = c; for (let r = c + 1; r < m; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+      [A[c], A[p]] = [A[p], A[c]];
+      if (Math.abs(A[c][c]) < 1e-14) return null;
+      for (let r = 0; r < m; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let k = c; k <= m; k++) A[r][k] -= f * A[c][k]; }
+    }
+    q = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => (i < m ? A[i][m] / A[i][i] : 0));
   }
-  if (!best || best.z < 3.8) return { ok: false, why: 'no-strokes', corners: best?.corners || frames[0].corners, z: best?.z };
-  const { corners, grid, rot, map } = best, { w, h } = grid;
+  // undo the shift and scale
+  const [a, b, c, d, e, f, g, h] = q, L = [[a * K + mu * g, b * K + mu * h, c * K + mu], [d * K + mv * g, e * K + mv * h, f * K + mv], [g, h, 1]];
+  const M = L.map(([p, r, t]) => [p / K, r / K, t - (p * mx + r * my) / K]);
+  return M.flat().map((z) => z / M[2][2]);
+}
+
+/** Which picture, and where in it, is this patch of strokes? */
+function place(img, p) {
+  const S = 36, k = 6, { a, b } = p;
+  // x + y and x - y of the strokes, from the two frequencies
+  let s = [a.fx, a.fy], d = [b.fx, b.fy], ps = a.ph / (2 * Math.PI) + 0.5, pd = b.ph / (2 * Math.PI) + 0.5;
+  if (s[0] * d[1] - s[1] * d[0] > 0) { d = [-d[0], -d[1]]; pd = -pd; } // keep left and right the right way round
+  const X = [(s[0] + d[0]) / 2, (s[1] + d[1]) / 2, (ps + pd) / 2], Y = [(s[0] - d[0]) / 2, (s[1] - d[1]) / 2, (ps - pd) / 2];
+  const det = X[0] * Y[1] - X[1] * Y[0], o = PAD - MARGIN;
+  // stroke position (cell 0 of the patch at its corner) to photo
+  const to = (ox, oy) => { const m = [Y[1] / det, -X[1] / det, 0, -Y[0] / det, X[0] / det, 0, 0, 0, 1], x0 = X[2] + ox, y0 = Y[2] + oy; m[2] = p.cx - m[0] * x0 - m[1] * y0; m[5] = p.cy - m[3] * x0 - m[4] * y0; return m; };
+  const L = to(S / 2 + o, S / 2 + o), F = flatten(img, flatMap(L), S, S, k);
+  const pick = (h) => Float32Array.from({ length: S * S }, (_, i) => F.m[((Math.floor(i / S) + F.pad) * k + 3 + h) * F.W + (i % S + F.pad) * k + 3 + h]);
+  const sum = (v) => v.reduce((t, x) => t + Math.abs(x), 0), v0 = pick(0), v3 = pick(3), half = sum(v3) > sum(v0) ? 0.5 : 0;
+  let v = half ? v3 : v0, best = { z: 0 };
+  for (let rot = 0; rot < 4; rot++) {
+    if (rot) { const t = new Float32Array(S * S); for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) t[x * S + S - 1 - y] = -v[y * S + x]; v = t; } // a quarter turn clockwise
+    const n = S / 4;
+    for (let ry = 0; ry < 4; ry++) for (let rx = 0; rx < 4; rx++) {
+      const q = new Float32Array(n * n); let e = 0;
+      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const z = v[(j * 4 + ry) * S + i * 4 + rx]; q[j * n + i] = z; e += z * z; }
+      const norm = 1 / Math.sqrt(e + 0.01);
+      for (const grid of GRIDS) {
+        const { pilot } = gridMap(grid.id), gw = grid.w >> 2, gh = grid.h >> 2;
+        let P = grids4.get(grid.id);
+        if (!P) grids4.set(grid.id, (P = Int8Array.from({ length: gw * gh }, (_, i) => (pilot[(Math.floor(i / gw) * 4 + 2) * grid.w + (i % gw) * 4 + 2] ? 1 : -1))));
+        for (let gy = -3; gy <= gh - n + 3; gy++) for (let gx = -3; gx <= gw - n + 3; gx++) {
+          let t = 0;
+          for (let j = Math.max(0, -gy); j < n && gy + j < gh; j++) { let c = (gy + j) * gw + gx, r = j * n; for (let i = Math.max(0, -gx), i1 = Math.min(n, gw - gx); i < i1; i++) t += P[c + i] * q[r + i]; }
+          t *= norm;
+          if (t > best.z) best = { z: t, grid, rot, ox: gx * 4 + 2 - rx, oy: gy * 4 + 2 - ry };
+        }
+      }
+    }
+  }
+  if (!best.grid) return null;
+  // page position → patch position (turned back) → photo
+  const { rot, ox, oy } = best, turn = [([x, y]) => [x, y], ([x, y]) => [y, S - x], ([x, y]) => [S - x, S - y], ([x, y]) => [S - y, x]][rot];
+  const pts = [];
+  for (const y of [0, S / 2, S]) for (const x of [0, S / 2, S]) { const [a1, b1] = turn([x, y]), [u, w] = apply(L, a1 + o + half, b1 + o + half); pts.push([ox + x + o, oy + y + o, u, w, 1]); }
+  return { ...best, H: fitMap(pts, true) };
+}
+const grids4 = new Map();
+
+/** Start from one recognised patch and follow the strokes out to the rest of the picture. */
+function locate(img, tex) {
+  const spots = [], { on, bw, bh, B } = tex, n = 128;
+  for (let y = 1; y < bh - 1; y += 3) for (let x = 1; x < bw - 1; x += 3) { let c = 0; for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) c += on[(y + j) * bw + x + i]; if (c === 9) spots.push([(x + 0.5) * B, (y + 0.5) * B]); }
+  const step = Math.max(1, Math.floor(spots.length / 24)), P = [];
+  for (let i = step >> 1; i < spots.length; i += step) { const p = pitch(img, ...spots[i], n); if (p) P.push(p); }
+  P.sort((a, b) => b.score - a.score);
+  let seed = null;
+  for (const p of P.slice(0, 5)) { const s = place(img, p); if (s && (!seed || s.z > seed.z)) seed = s; if (seed?.z > 6.8) break; }
+  if (!seed || seed.z < 5.6) return null;
+  const { grid } = seed, { w, h } = grid, known = knownOf(grid.id), o = PAD - MARGIN;
+  let H = seed.H, had = 0;
+  for (let it = 0; it < 9; it++) {
+    const F = flatten(img, flatMap(H), w, h, 6), T = track(F, w, h, known);
+    if (!T) return null;
+    const pts = [];
+    let far = 0;
+    T.B.forEach((b, i) => {
+      if (b.p < 0.3) return;
+      const x = (i % T.nx) * STEP + STEP / 2 + 0.5 + o, y = Math.floor(i / T.nx) * STEP + STEP / 2 + 0.5 + o;
+      pts.push([x, y, ...apply(H, x + b.dx / 6, y + b.dy / 6), b.p]); far = Math.max(far, Math.abs(b.dx), Math.abs(b.dy));
+    });
+    if (pts.length < 4) return null;
+    const next = fitMap(pts, pts.length < 14);
+    if (!next) return null;
+    H = next;
+    if (it > 1 && pts.length <= had * 1.03 && pts.length >= 14) break;
+    had = Math.max(had, pts.length);
+  }
+  return { grid, rot: seed.rot, map: flatMap(H), corners: [[0, 0], [w + 2 * o, 0], [w + 2 * o, h + 2 * o], [0, h + 2 * o]].map((c) => apply(H, ...c)), z: seed.z, blocks: had };
+}
+
+/** Read every stroke from a rough position, unbending the paper in up to three passes. */
+function settle(img, { corners, grid, rot, map }) {
+  const { w, h } = grid, known = knownOf(grid.id);
   const cellPx = Math.sqrt(Math.abs(corners.reduce((s, p, i) => { const n = corners[(i + 1) % 4]; return s + p[0] * n[1] - n[0] * p[1]; }, 0)) / 2 / ((w + 6) * (h + 6)));
-  const { pilot } = gridMap(grid.id);
-  const known = new Int8Array(w * h);
-  for (let i = 0; i < w * h; i++) known[i] = pilot[i] < 0 ? 0 : pilot[i] ? 1 : -1;
   const k = cellPx > 6.5 && w * h < 150000 ? 8 : 6;
   let out = null, warp = null;
   for (let pass = 0; pass < 3; pass++) {
@@ -594,9 +687,35 @@ export function read(img, opts = {}) {
     if (d && d.layers && d.groups.every(Boolean)) break;
     warp = toWarp(F, T, warp);
   }
-  if (!out) return { ok: false, why: 'blurry', corners, cellPx, grid };
+  if (!out) return { ok: false, why: 'blurry', corners, cellPx, grid, seen: 0 };
   const { C, d, T } = out;
   const info = { corners, cellPx, grid, rot, seen: C.seen, llr: C.llr, trust: C, bend: T };
   if (!d || !d.layers) return { ok: false, why: C.seen < 0.45 ? 'too-damaged' : 'blurry', ...info, seconds: d?.seconds };
   return { ok: true, ...info, ...d };
+}
+
+/**
+ * img: {data: grey 0..255, width, height}. Returns what was found, always with a
+ * plain `why` when the voice cannot be read.
+ */
+export function read(img, opts = {}) {
+  const tex = texture(img);
+  if (tex.size >= 12) img = level(img, tex);
+  let r = { ok: false, why: 'no-frame', seen: 0 };
+  if (opts.how !== 'strokes') {
+    const frames = opts.corners ? [{ corners: opts.corners, score: 1 }] : findFrames(img, 6, tex);
+    let best = null;
+    for (const f of frames) {
+      const id = identify(img, traceSides(img, f.corners));
+      if (id && (!best || id.z > best.z)) best = id;
+      if (id && id.z > 5) break;
+    }
+    if (best && best.z >= 3.8) r = settle(img, best);
+    else if (frames.length) r = { ok: false, why: 'no-strokes', corners: best?.corners || frames[0].corners, z: best?.z, seen: 0 };
+    if (r.ok && r.groups.every(Boolean)) return r;
+  }
+  // the border did not get us everything: go by the strokes themselves
+  if (tex.size < 12 || opts.how === 'frame') return r;
+  const at = locate(img, tex), s = at && settle(img, at);
+  return s && (s.ok ? (s.layers || 0) > (r.layers || 0) : !r.ok && s.seen >= r.seen) ? { ...s, by: 'strokes' } : r;
 }
