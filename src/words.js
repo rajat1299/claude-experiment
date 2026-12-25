@@ -171,7 +171,7 @@ const written = (did) => (did.sql || did.steps ? spoken(did) : json(did.payload 
 
 /** What is different for an open question, in a few lines. */
 export function news(h, max = 5) {
-  return [...(h.brief?.about ? [`where it says: …${h.brief.about}`] : []), ...changed(h, max), ...kept(h.brief, 3).map((l) => 'if it stands, ' + l)];
+  return [...new Set([...(h.brief?.about ? [`where it says: …${h.brief.about}`] : []), ...changed(h, max), ...kept(h.brief, 3).map((l) => 'if it stands, ' + l)])];
 }
 function changed(h, max) {
   if (!h.brief) return h.because ? contrast(h.because.before, h.because.after, max) : [h.reason];
@@ -202,7 +202,7 @@ export function question(h, command) {
 }
 
 export const stamp = (ts) => new Date(ts).toISOString().slice(0, 16).replace('T', ' ');
-export const rowDiff = (before, after) => (!before ? `created ${clip(json(after), 200)}` : !after ? `deleted ${clip(json(before), 200)}` : Object.keys(after).filter((c) => before[c] !== after[c]).map((c) => `${c} ${before[c] ?? 'empty'} → ${after[c] ?? 'empty'}`).join(', '));
+export const rowDiff = (before, after) => (!before ? `created ${clip(json(after), 200)}` : !after ? `deleted ${clip(json(before), 200)}` : Object.keys(after).filter((c) => before[c] !== after[c]).map((c) => `${c} ${change(before[c], after[c])}`).join(', '));
 
 /** Everything about one action. */
 export async function story(rc, a) {
@@ -223,11 +223,14 @@ export const moment = (s) => Date.parse(`${s.slice(0, 23).replace(' ', 'T').repl
 export const near = (a, b) => same(a, b) || (typeof a === 'string' && typeof b === 'string' && MOMENT.test(a) && MOMENT.test(b) && Math.abs(moment(a) - moment(b)) <= 2000);
 const MOMENT = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d/;
 
+/** Failures of the same kind are told once. [first, how many] */
+const alikes = (failed) => [...Map.groupBy(failed, (x) => `${x.actor} ${x.error}`).values()].map((l) => [l[0], l.length]);
+
 /** What came of making a history from a log. */
 export function rebuilt({ done, failed, skipped, differs, close, unknown, missing, rc }, file, now) {
   const few = (list, line, most = 5) => list.slice(0, most).map((x) => `\n  ${line(x)}`).join('') + (list.length > most ? `\n  and ${list.length - most} more` : '');
   return [`Made ${file}. ${done} step${done === 1 ? '' : 's'} from the log ${done === 1 ? 'was' : 'were'} done again, and ${done === 1 ? 'is' : 'are'} its history now.`,
-    failed.length && `${failed.length} went another way than in the log, so what follows may not be right:${few(failed, (x) => `${x.at ? stamp(x.at) + ' ' : ''}${x.actor}: ${clip(x.sql ?? x.steps?.map((s) => s.sql).join('; ') ?? json(x.payload), 120)}\n    ${x.error ?? 'It failed then, and works now.'}`)}`,
+    failed.length && `${failed.length} went another way than in the log, so what follows may not be right:${few(alikes(failed), ([x, n]) => `${x.at ? stamp(x.at) + ' ' : ''}${x.actor}${n > 1 ? `, and ${n - 1} more like it` : ''}: ${clip(x.sql ?? x.steps?.map((s) => s.sql).join('; ') ?? json(x.payload), 120)}\n    ${x.error ?? 'It failed then, and works now.'}`)}`,
     skipped.size && `Left out, because it changes no rows or cannot be done again: ${[...skipped].map(([k, n]) => `${k} (${n})`).join(', ')}.`,
     missing?.length && `${now} also has ${missing.join(', ')}, which the backup did not have and the log does not make. ${file} is without.`,
     unknown?.length && `Not compared: ${unknown.join(', ')}.`,
@@ -236,12 +239,15 @@ export function rebuilt({ done, failed, skipped, differs, close, unknown, missin
 }
 
 /** What of a corrected copy goes into the database it came from. */
-export function transferred({ changes, left }, world, { file, onto, applied, open }) {
+export function transferred({ changes, left: all }, world, { file, onto, applied, open, marked }) {
   const row = (t, before, after) => rowDiff(world.named(t, before), world.named(t, after)), list = (l, line) => l.slice(0, 40).map((x) => `\n  ${line(x)}`).join('') + (l.length > 40 ? `\n  and ${l.length - 40} more` : '');
+  const left = all.filter((x) => !x.deed), deeds = all.filter((x) => x.deed);
   return [changes.length ? `${changes.length} row${changes.length > 1 ? 's' : ''} ${applied ? `corrected in ${onto}` : `would be corrected in ${onto}`}:${list(changes, ([t, k, a, b]) => `${t} ${k}: ${row(t, a, b)}`)}` : `Nothing ${left.length ? 'else ' : ''}to correct in ${onto}.`,
     left.length && `${left.length} ${left.length > 1 ? 'are' : 'is'} left alone, for you to look at:${list(left, (x) => `${x.table} ${x.key}: ${x.why}. In the copy: ${x.was || x.want ? row(x.table, x.was, x.want) : ''}`)}`,
+    deeds.length && `${deeds.length} in ${[...new Set(deeds.map((x) => x.table))].join(', ')} say${deeds.length > 1 ? '' : 's'} what was really done, so ${deeds.length > 1 ? 'they stay' : 'it stays'} as ${deeds.length > 1 ? 'they are' : 'it is'}. What to put right about ${deeds.length > 1 ? 'them' : 'it'}: retcon letters ${file}`,
     open && `${open} decision(s) are still open in ${file}.`,
+    changes.length && !marked && `Is there a table among them that says what was really done, like messages that were sent or doses that were given? Mark it first, and it stays as it is and goes on the list of letters: retcon happened ${file} ${changes[0][0]}`,
     'What was done there since the copy was made, because of what is wrong now, is not on this list. For that, make the copy again with the log up to today.',
     !applied && changes.length && 'This is only what would happen. Add --apply to make it real.',
-    applied && `Messages that were wrong are still to be put right: retcon letters ${file}`].filter(Boolean).join('\n');
+    applied && !deeds.length && `Messages that were wrong are still to be put right: retcon letters ${file}`].filter(Boolean).join('\n');
 }

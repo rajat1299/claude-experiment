@@ -74,6 +74,8 @@ retcon log new.db                       # find the mistake, and go on as usual
 
 It copies the backup, does everything in the log again, and writes down this time what each step read. Then it compares the outcome with your database as it is today. What the log does not explain is listed, and goes into the history as one last step by `not in the log`, so that nothing gets lost. Neither the backup nor your database is touched.
 
+At [a radio station](examples/radio/README.md) an agent that had never seen Retcon did this from the server's own log in under three minutes, while the station stayed on air. It also found a song that had been chosen for somebody else only because the right one was taken.
+
 When you are happy with `new.db`, bring the corrections over. Your programs can keep running:
 
 ```sh
@@ -268,3 +270,4 @@ What Retcon adds is the agent's side of it: a past decision, by code, a person o
 | `src/cli.js`, `src/mcp.js`, `src/studio.js` | the other ways in |
 | `index.html`, `studio/` | the demo page and Studio |
 | `examples/rescue` | the recorded rescue |
+| `examples/radio` | a repair with only a backup and PostgreSQL's log |

@@ -27,7 +27,11 @@ Start
                                          and for a message that was sent {…, "kind": "email", "payload": {…}}
                                          Several: --log a --log b. --database shop if a log is about more than one,
                                          --since if it begins before the backup was made
+                                         --agents Planner,Cook if an agent opens a new connection for each statement (as with
+                                         psql): everything under that name is one conversation then, so that what it looked at
+                                         counts for what it did next. Without it, each connection is a conversation of its own
   retcon transfer new.db --onto app.db   bring what was corrected in such a copy into the database that has been in use since.
+                                         Tables marked with happened are left as they are.
                                          Only shows what it would do, until you add --apply
   retcon shorten app.db --before 2026-12-01       delete the older part of history, which can then no longer be repaired
   retcon forget app.db --apply           stop watching, and delete everything Retcon wrote down
@@ -92,7 +96,7 @@ Options
   --json           for scripts`;
 
 const OPTIONS = { allowPositionals: true, options: {
-    from: { type: 'string' }, onto: { type: 'string' }, log: { type: 'string', multiple: true }, now: { type: 'string' }, database: { type: 'string' },
+    from: { type: 'string' }, onto: { type: 'string' }, agents: { type: 'string' }, log: { type: 'string', multiple: true }, now: { type: 'string' }, database: { type: 'string' },
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
   by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, not: { type: 'boolean' }, also: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
@@ -252,9 +256,11 @@ const commands = {
     const done = new Map();
     for (const x of h) done.set(x.id, await rc.action(x.id));
     const show = (x) => `#${x.id}  ${x.actor}: ${sentence(done.get(x.id))}`, far = h.filter((x) => x.brief?.related === false), near = h.filter((x) => !far.includes(x));
+    // Whoever said which conversation this is has said that it is one.
+    const free = far.filter((x) => x.session !== x.actor && !x.session?.startsWith(x.actor + '/'));
     print(h, [...near.map((x) => [show(x), ...news(x).map((l) => '      ' + l)].join('\n')),
-      far.length && `\nThese came after the change but do not mention what is different. If they do not rest on it either, keep them all: retcon decide ${file} unrelated keep\n${far.map(show).join('\n')}`,
-      far.length > 4 && `\nIs ${[...new Set(far.map((x) => x.actor))].join(' or ')} an ordinary program, where one transaction has nothing to do with the next? Say so with --programs ${[...new Set(far.map((x) => x.actor))].join(',')} and it is never asked about these again.`,
+      far.length && `\nThese came after the change but do not mention what is different.${near.length ? ' Leave them until the ones above are answered: this list is worked out again after each answer.' : ''} Then read them once: a choice can rest on something without mentioning it, like a room that was only taken because another was full. To keep all that are left: retcon decide ${file} unrelated keep\n${far.map(show).join('\n')}`,
+      free.length > 4 && `\nIs ${[...new Set(free.map((x) => x.actor))].join(' or ')} an ordinary program, where one transaction has nothing to do with the next? Say so with --programs ${[...new Set(free.map((x) => x.actor))].join(',')} and it is never asked about these again.`,
       `\nAnswer with: retcon decide ${file} ${near[0]?.id ?? far[0].id}${code} keep, or drop, or a new input. Everything about one: retcon questions ${file} ${near[0]?.id ?? far[0].id}`].filter(Boolean).join('\n'));
   },
   async decide(rc) {
@@ -295,7 +301,7 @@ const commands = {
     const { transfer } = await import('./rebuild.js'), open = (await rc.held()).length;
     if (open && o.apply) throw new Error(`${open} decision(s) are still open here. Answer them first: retcon questions ${file}`);
     const t = await transfer(rc, o.onto.startsWith('env:') ? process.env[o.onto.slice(4)] ?? '' : o.onto);
-    try { const r = o.apply ? await t.apply() : t; print({ changes: r.changes, left: r.left, applied: !!o.apply }, transferred(r, t.world, { file, onto: o.onto, applied: !!o.apply, open })); } finally { await t.close(); }
+    try { const r = o.apply ? await t.apply() : t; print({ changes: r.changes, left: r.left, applied: !!o.apply }, transferred(r, t.world, { file, onto: o.onto, applied: !!o.apply, open, marked: (await rc.happened()).length > 0 })); } finally { await t.close(); }
   },
   async mcp(rc) { const { serve } = await import('./mcp.js'); await serve(rc, { actor: o.as ?? 'agent', task: o.task ?? null, allowRepair: !!o['allow-repair'] }); return true; },
   async studio(rc) { const { studio } = await import('./studio.js'); await studio(rc, { file, port: Number(o.port ?? 0) }); return true; },
@@ -319,7 +325,7 @@ try {
     if (!o.from || !o.log) throw new Error(`Say what to make it from: retcon rebuild ${file} --from backup --log log [--now the database as it is today]`);
     const { readLog, rebuild } = await import('./rebuild.js'), at = (s) => (s?.startsWith('env:') ? process.env[s.slice(4)] ?? '' : s);
     const database = o.database ?? (o.now && /^postgres/.test(at(o.now)) ? decodeURIComponent(new URL(at(o.now)).pathname.slice(1)) : null);
-    const r = await rebuild(where, { from: at(o.from), now: at(o.now), log: o.log.flatMap((f) => readLog(readFileSync(f, 'utf8'), { database })).filter((x) => !o.since || x.at == null || x.at >= date(o.since)) });
+    const r = await rebuild(where, { from: at(o.from), now: at(o.now), log: o.log.flatMap((f) => readLog(readFileSync(f, 'utf8'), { database, agents: (o.agents ?? '').split(',').filter(Boolean) })).filter((x) => !o.since || x.at == null || x.at >= date(o.since)) });
     print({ done: r.done, failed: r.failed, skipped: Object.fromEntries(r.skipped), differs: r.differs, unknown: r.unknown }, rebuilt(r, file, o.now));
     await r.rc.close();
   } else if (cmd === 'demo') {

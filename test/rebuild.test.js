@@ -109,7 +109,7 @@ test('Postgres: keys that the database made up are found again', { skip: !PG && 
   try {
     await admin.exec(`CREATE DATABASE ${name('old')} TEMPLATE template0`);
     const old = await openPg(url('old'));
-    await old.exec("CREATE TABLE guest(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), no serial, name text, diet text, at timestamptz DEFAULT now()); CREATE TABLE seat(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), guest uuid REFERENCES guest, place int); CREATE TABLE loose(x int); INSERT INTO guest(name) VALUES('Old one')");
+    await old.exec("CREATE TABLE guest(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), no serial, name text, diet text, at timestamptz DEFAULT now()); CREATE TABLE seat(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), guest uuid REFERENCES guest, place int); CREATE TABLE loose(x int); CREATE TABLE heard(at timestamptz PRIMARY KEY DEFAULT now(), n int); INSERT INTO guest(name) VALUES('Old one')");
     await old.close();
     await admin.exec(`CREATE DATABASE ${name('now')} TEMPLATE ${name('old')}`);
     const now = await openPg(url('now')), log = [], run = async (sql, params = []) => { log.push({ at: Date.now(), actor: 'Host', session: 'h', sql, params }); return (await now.all(sql, params)).rows[0]?.[0]; };
@@ -117,16 +117,20 @@ test('Postgres: keys that the database made up are found again', { skip: !PG && 
     const a = await add('Ana', 'none'), b = await add('Bo', 'nuts'), b2 = await add('Bo', 'nuts'), c = await add('Cy', 'fish');
     await run('BEGIN'); await run('INSERT INTO seat(guest,place) VALUES($1,1),($2,2)', [a, b]); await run('INSERT INTO loose VALUES(1)'); await run("UPDATE guest SET diet='no nuts' WHERE id=$1", [b]); await run('COMMIT');
     await run('SELECT diet FROM guest WHERE id=$1', [b2]);
+    // The time is the key, the look before it cannot be taken again, and a look at no table is of no interest.
+    await run('BEGIN'); await run('SELECT name FROM guest ORDER BY random() LIMIT 1'); await run('INSERT INTO heard(n) VALUES(92)'); await run('COMMIT');
+    await run('SELECT now()');
     await run('INSERT INTO seat(guest,place) VALUES($1,3)', [b2]);
     await run("UPDATE guest SET name='Cyrus', diet=NULL WHERE id=$1", [c]);
     await run('DELETE FROM seat WHERE guest=$1', [a]);
     const r = await rebuild(url('new'), { from: url('old'), log, now: url('now') });
-    assert.deepEqual([r.failed, r.differs, r.unknown, [...r.skipped.values()]], [[], [], [], [1]]);
-    assert.deepEqual((await r.rc.history()).map((x) => x.name), ['@do', '@do', '@do', '@do', '@tx', '@look', '@do', '@do', '@do']);
+    assert.deepEqual([r.failed, r.differs, r.unknown, [...r.skipped.values()]], [[], [], [], [1, 1, 1]]);
+    assert.deepEqual((await r.rc.history()).map((x) => x.name), ['@do', '@do', '@do', '@do', '@tx', '@look', '@tx', '@do', '@do', '@do']);
     // Whatever the host decided after that, in the same conversation.
     await (await r.rc.plan({ amend: { 3: { diet: 'soup' } } })).apply();
-    assert.deepEqual((await r.rc.held()).map((h) => h.id), [5, 7, 8, 9]);
+    assert.deepEqual((await r.rc.held()).map((h) => h.id), [5, 7, 8, 9, 10]);
     await r.rc.decide(5, { verdict: 'keep' }); for (const h of await r.rc.held()) await r.rc.decide(h.id, { verdict: 'keep' });
+    await r.rc.happened(['heard']);
     // The live database goes on, and gets the correction.
     await now.exec("INSERT INTO guest(name) VALUES('Dee')");
     await now.exec(`UPDATE guest SET name='Bea' WHERE id='${b2}'`);

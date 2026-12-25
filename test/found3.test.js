@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/index.js';
-import { fields } from '../src/fields.js';
+import { corrected, fields } from '../src/fields.js';
 import { contrast, question, report } from '../src/words.js';
 
 const make = (schema) => { let t = 1.7e12; return open(':memory:', { schema, clock: () => (t += 1000) }); };
@@ -129,6 +129,8 @@ test('a decision that wrote about the corrected row is related, though its state
 
 test('a few words of a long text can be corrected, and what differs in it is shown', async () => {
   const rc = await make('CREATE TABLE letter(id INTEGER PRIMARY KEY, who TEXT, body TEXT)'), s = await rc.session({ actor: 'S' });
+  // PostgreSQL's other way to write a text.
+  assert.equal(corrected({ id: 1, name: '@do', input: { sql: "INSERT INTO m(w) VALUES($$That's Marisol$$)" } }, { Marisol: 'Tomé' }).sql, "INSERT INTO m(w) VALUES('That''s Tomé')");
   const body = "Dear Oslo, for the move your figurehead, which is made of bare wood, will be wrapped in soft blankets. It's going to stand in the hall, and we'll keep the light below 300 lux for you.";
   await s.do('INSERT INTO letter VALUES(1, ?, ?)', ['Oslo', body]);
   await s.do(`INSERT INTO letter VALUES(2, 'Bergen', '${body.replaceAll("'", "''")}'), (3, 'Hald', 'Your portrait goes to the hall')`);

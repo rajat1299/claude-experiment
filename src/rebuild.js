@@ -65,7 +65,7 @@ const pick = (x, ...names) => { for (const n of names) if (x[n] != null) return 
  * Read a log: PostgreSQL's own, or JSON (a list, or one object on each line) with `sql`, and if known `at`, `actor`, `session`,
  * `task`, `note` and `params`. A message that was sent has `kind` and `payload` in place of `sql`.
  */
-export function readLog(text, { database = null } = {}) {
+export function readLog(text, { database = null, agents = [] } = {}) {
   const pg = postgresLog(text);
   if (!pg) {
     let list;
@@ -89,7 +89,9 @@ export function readLog(text, { database = null } = {}) {
     if (!m || /^execute fetch from/.test(m[1])) continue;
     const params = given(x.detail ?? '');
     // With a simple query, several statements can come in one message. They are one transaction then.
-    const all = m[1] === 'statement' ? statements(m[2]) : [m[2]], more = all.length > 1 && !all.some((s) => CONTROL.test(s)), e = (sql) => ({ at: when(x.at), actor: x.who || 'unknown', session: String(x.talk ?? ''), task: null, note: null, sql, params });
+    const all = m[1] === 'statement' ? statements(m[2]) : [m[2]], more = all.length > 1 && !all.some((s) => CONTROL.test(s)), who = x.who || 'unknown', cut = who.indexOf('/'), actor = cut > 0 ? who.slice(0, cut) : who;
+    // Like behind retcon serve, Planner/monday is one conversation over as many connections as it takes. So is everything an agent does.
+    const e = (sql) => ({ at: when(x.at), actor, session: cut > 0 ? who : agents.includes(actor) || agents.includes('*') ? actor : String(x.talk ?? ''), line: String(x.talk ?? ''), task: null, note: null, sql, params });
     for (const s of [...(more ? ['BEGIN'] : []), ...all, ...(more ? ['COMMIT'] : [])]) out.push(e(s));
     last.set(x.talk, out.at(more ? -2 : -1));
   }
@@ -115,7 +117,7 @@ function* entries(log) {
   const open = new Map();
   for (const x of log) {
     if (x.kind) { yield x; continue; }
-    const kind = kindOf(x.sql), key = x.session ?? x.actor, tx = open.get(key);
+    const kind = kindOf(x.sql), key = x.line ?? x.session ?? x.actor, tx = open.get(key);
     if (kind === 'begin') open.set(key, tx ?? { ...x, steps: [] });
     else if (kind === 'commit' || kind === 'rollback') {
       open.delete(key);
@@ -185,14 +187,16 @@ class Keys {
 
   /** The values that each inserted row should get, by table, in order. */
   async find(steps, x) {
-    const { rc, free, first, used, whose } = this, { raw, world } = rc, pins = {}, made = (n) => world.tables.get(n)?.made ?? [], inserted = [];
+    const { rc, free, first, used, whose } = this, { raw, world } = rc, pins = {}, open = (n) => { const t = world.tables.get(n); return t && t.made.length + t.stamps.length > 0; }, inserted = [];
     const ins = steps.filter((s) => /\binsert\b/i.test(s.sql ?? '')), reach = [];
     for (const s of ins) reach.push(...(await look(rc, s.sql)).writes);
-    if (!reach.some((n) => made(n).length)) return undefined;
+    if (!reach.some(open)) return undefined;
     // Try it, see which rows come, and take it back. A sequence does not go back by itself.
     const { rows: seqs } = await raw.all('SELECT format(\'%I.%I\', schemaname, sequencename), start_value::text, last_value::text FROM pg_sequences');
     await raw.exec('BEGIN');
+    let now;
     try {
+      now = (await raw.all("SELECT (now() AT TIME ZONE 'UTC')::text")).rows[0][0];
       for (const s of steps) {
         const rows = [], t = s.numbers && world.find(insertParts(s.sql).table);
         for (const [c, seq] of t?.made ?? []) if (seq && s.numbers[c]) await raw.all('SELECT setval($1::regclass, $2::bigint, false)', [seq, s.numbers[c][0]]);
@@ -207,9 +211,9 @@ class Keys {
       const mine = s.sql && world.find(insertParts(s.sql)?.table ?? '')?.name === name;
       for (const [c, seq] of t.made) if (seq) numbers[c] = mine ? s.numbers?.[c]?.shift() ?? null : null; else random.push(c);
       (pins[name] ??= []).push(pin);
-      if (!t.made.length) continue;
+      if (!open(name)) continue;
       if (this.other && !free.has(name)) { const here = new Set((await world.grab(t)).map((r) => world.keyOf(t, r))); free.set(name, (await this.other.grab(t).catch(() => [])).filter((r) => !here.has(world.keyOf(t, r)))); }
-      const list = free.get(name) ?? [], times = new Set(t.stamps.filter((_, i) => i % 2 === 0)), at = x.at ?? null;
+      const list = free.get(name) ?? [], times = new Set(t.stamps.filter((c, i) => i % 2 === 0 && img[t.cols.indexOf(c)]?.startsWith(now))), at = x.at ?? null;
       /** 0 if somebody spoke of it before it was there, and more if this one spoke of it first. */
       const spoken = (k) => { const m = first.get(String(k).toLowerCase()); return !m ? 0 : m.i <= s.i ? -100 : m.session === x.session ? 2 : 0; };
       const soon = (v) => { const gap = at == null ? NaN : Math.abs(moment(v) - at); return gap < 5 ? 3 : gap < 2000 ? 1 : 0; };
@@ -223,6 +227,9 @@ class Keys {
         for (const [k, m] of first) if (!known.has(k) && !used.has(k) && m.i > s.i && m.session === x.session && m.sql.toLowerCase().includes((t.rel ?? t.name).toLowerCase()) && rest + 1 > most) { best = null; most = rest + 1; pin[random[0]] = k; break; }
       }
       if (best) list.splice(list.indexOf(best), 1);
+      // That row also knows to the last digit when it was.
+      const when = best && t.cols.findIndex((c, i) => times.has(c) && soon(best[i]));
+      if (when >= 0 && best) pins.$now ??= /[+-]\d\d(:\d\d)?$/.test(best[when]) ? best[when] : `${best[when]}+00`;
       for (const c of random) { if (best) pin[c] = best[t.cols.indexOf(c)]; if (pin[c]) used.add(String(pin[c]).toLowerCase()); }
       for (const [c, n] of Object.entries(numbers)) { const v = best?.[t.cols.indexOf(c)] ?? n; if (v != null) pin[c] = v; }
     }
@@ -260,12 +267,17 @@ async function again(rc, { log, now, onStep }) {
       else {
         // A table that cannot be watched is no reason to leave out the rest of a transaction.
         const steps = [], infos = [];
+        let idle = 0;
         for (const y of x.steps ?? [{ sql: x.sql, params: x.params, i: x.i, numbers: x.numbers }]) {
           const info = y.sql && await look(rc, y.sql), no = /^Retcon (?:cannot watch|is not watching) \S+/.exec(info?.error ?? '')?.[0];
           if (no) { skip(`what goes to ${no.split(' ').at(-1).replace(/,$/, '')}, which Retcon cannot watch`); continue; }
+          const looked = info && !info.writes.length && (info.error ? /^\s*(select|table|values)\b/i.test(y.sql) : !info.opaque);
+          if (looked && (y.fails || x.fails)) continue;
+          if (looked && !info.error && !info.tables.length) { idle++; continue; }
+          if (looked && /different answer/.test(info.error)) { skip('looks with random() or the like, which nobody can take again'); continue; }
           steps.push(y); infos.push(info);
         }
-        if (!steps.some((y) => y.sql && !SETTING.test(y.sql))) continue;
+        if (!steps.some((y) => y.sql && !SETTING.test(y.sql))) { if (idle) skip('looks at none of your tables'); continue; }
         const pins = await keys?.find(steps, x);
         for (const y of steps) { delete y.i; delete y.numbers; }
         if (x.steps) await rc.act('@tx', { steps }, { ...opts, pins });
@@ -333,10 +345,13 @@ export async function transfer(rc, onto) {
     await world.loadSchema();
     const plan = await rc.plan({ back: 1 }), rows = [...plan.drift.rows.values()].map((d) => ({ table: d.table, key: d.key, was: d.now, want: d.old }));
     await plan.discard();
+    // What was done in the world cannot be done over by writing something else down.
+    const deeds = new Set(await rc.happened());
     const work = async () => {
       const changes = [], left = [];
       for (const { table, key, was, want } of rows) {
         const t = world.tables.get(table), mine = rc.world.tables.get(table), no = (why, more) => left.push({ table, key, why, was, want, ...more });
+        if (deeds.has(table)) { no('it says what was really done', { deed: true }); continue; }
         if (!t || !same(t.cols, mine.cols)) { no('this table is not the same there'); continue; }
         const live = await world.row(table, want ?? was);
         if (!live && !want) continue;

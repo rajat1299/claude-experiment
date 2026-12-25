@@ -185,7 +185,7 @@ function related(brief, changes, drift, cols, mentions = false) {
   const inText = (v, cols) => /\d\d/.test(v) && [...cols].some((c) => c && !/id$/i.test(c)) && [...mine.keys()].some((t) => t !== v && new RegExp(`(?<![\\d.,-])${v}(?![\\d]|[.,]\\d)`).test(t));
   const hits = [...out].filter(([v, cols]) => (small(v) ? inText(v, cols) || named.some((f) => String(f.value) === v && [...cols].some((c) => alike(c, f.name.toLowerCase()))) : mine.has(v) || (v.length > 2 && !/^[\d.]+$/.test(v) && text.includes(v))));
   // A long statement is shown by its beginning only, so say where in it the matter comes up.
-  const all = spoken(input).replace(/\s+/g, ' '), at = hits.map(([v]) => [small(v) ? all.search(new RegExp(`\\b${v}\\b`)) : all.toLowerCase().indexOf(v), v.length]).filter(([i]) => i >= 0).sort((a, b) => a[0] - b[0])[0];
+  const all = spoken(input).replace(/\s+/g, ' '), at = hits.map(([v]) => [small(v) ? all.search(new RegExp(`\\b${v}\\b`)) : all.toLowerCase().indexOf(v), v.length]).filter(([i]) => i >= 0).sort((a, b) => b[1] - a[1] || a[0] - b[0])[0];
   if (at?.[0] > 100) brief.about = clip(all.slice(Math.max(0, at[0] - 20)), at[1] + 60);
   return hits.length > 0;
 }
@@ -571,7 +571,7 @@ async function attempt(rc, change, { rethink = null, brute = false, answer = fal
           if (handlers[a.name]) { now = await execute(a, old, job, input); now.by = rc.codeOf(a.name, handlers[a.name]); count.rerun++; if (job?.type !== 'patch' && !patch[a.name] && old.code && old.code !== rc.codeOf(a.name, handlers[a.name])) reason ??= 'The code for this action has changed since it first ran.'; }
           else if (job?.type === 'insert' || job?.type === 'amend') throw new Error(`No handler named "${a.name}", so this action cannot be run. At the command line, give the file that exports it: --code file.js`);
           else { now = await repeat(a, old, job); outcome = 'held'; count.held++; reason = 'No code is registered for this action, so it was repeated as it was.'; }
-          if (verdict?.verdict === 'hold') { if (step && a.name !== '@effect') brief.kept = instead(old, now); outcome = 'held'; count.held++; reason = suspect ? 'It had written the wrong thing itself, and this mentions it. Nobody has asked it again yet.' : 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
+          if (verdict?.verdict === 'hold') { if (step && a.name !== '@effect') brief.kept = instead(old, now); outcome = 'held'; count.held++; reason = suspect ? 'An earlier step of the same conversation was corrected, and this has some of the same in it. It may well be right. Nobody has asked it again yet.' : 'The agent saw something different before deciding this. Nobody has asked it again yet.'; }
         }
       }
     }

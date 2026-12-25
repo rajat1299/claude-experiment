@@ -32,7 +32,8 @@ function slot(input, w) {
   if (w.length === 2 && /^[:@$]$/.test(a.t)) return b.t === 'now' ? null : put(b.t in Object(params) ? b.t : a.t + b.t);
   const minus = a?.t === '-' && w.length === 2, x = minus ? b : a;
   if (w.length !== (minus ? 2 : 1)) return null;
-  const value = /^e'/i.test(x.t) ? unescape(x.t.slice(2, -1)) : /^'/.test(x.t) ? x.t.slice(1, -1).replaceAll("''", "'") : /^\d/.test(x.t) ? (/^\d+$/.test(x.t) && !Number.isSafeInteger(Number(x.t)) ? BigInt((minus ? '-' : '') + x.t) : (minus ? -1 : 1) * Number(x.t)) : x.low === 'null' ? null : x.low === 'true' ? true : x.low === 'false' ? false : undefined;
+  // $$That's all$$ and $q$the same$q$ are texts as well.
+  const value = /^\$\w*\$/.test(x.t) ? x.t.replace(/^\$\w*\$|\$\w*\$$/g, '') : /^e'/i.test(x.t) ? unescape(x.t.slice(2, -1)) : /^'/.test(x.t) ? x.t.slice(1, -1).replaceAll("''", "'") : /^\d/.test(x.t) ? (/^\d+$/.test(x.t) && !Number.isSafeInteger(Number(x.t)) ? BigInt((minus ? '-' : '') + x.t) : (minus ? -1 : 1) * Number(x.t)) : x.low === 'null' ? null : x.low === 'true' ? true : x.low === 'false' ? false : undefined;
   // Written back to front, so that places further on in the text stay right.
   return value === undefined ? null : { value, at: a.at, set: (v) => (now) => { now.sql = now.sql.slice(0, a.at) + literal(v) + now.sql.slice(w.at(-1).end); } };
 }
@@ -97,7 +98,7 @@ function inStatement(input, cols) {
   // Any other value in the text has no name but itself: 'soy' in a list of VALUES, say.
   const taken = new Set(out.map((x) => x.at)), bareOnes = new Map();
   for (const [i, x] of w.entries()) {
-    if (!/^(e?'|\d)/i.test(x.t) || /^[$?.]$/.test(w[i - 1]?.t) || (w[i - 1]?.end === x.at && /^[a-z]$/i.test(w[i - 1].t))) continue;
+    if (!/^(e?'|\d|\$\w*\$)/i.test(x.t) || /^[$?.]$/.test(w[i - 1]?.t) || (w[i - 1]?.end === x.at && /^[a-z]$/i.test(w[i - 1].t))) continue;
     const f = slot(input, [x]);
     if (f && !taken.has(f.at) && !taken.has(f.at - 1)) (bareOnes.get(x.t) ?? bareOnes.set(x.t, []).get(x.t)).push(f);
   }
