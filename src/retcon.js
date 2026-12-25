@@ -442,8 +442,8 @@ export class Retcon {
   }
 
   /** What was really done, as it was written down at the time, where history now says something else. Same shape as a message. */
-  async deeds() {
-    const tables = new Set(await this.happened()), out = [];
+  async deeds(names = null) {
+    const tables = new Set(names ?? await this.happened()), out = [];
     if (!tables.size) return out;
     // What one action made of a row: all of a new one, and of an older one only what it changed.
     const did = (changes) => new Map(changes.filter(([t]) => tables.has(t)).map(([t, key, before, after]) => {

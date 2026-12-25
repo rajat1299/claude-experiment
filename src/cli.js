@@ -122,7 +122,7 @@ async function change(rc, what) {
   if (o.apply) {
     if (broken.length) { await plan.discard(); throw new Error(`Nothing was changed, because the new version of action ${broken[0].id} fails: ${broken[0].error}`); }
     const text = report(plan, { rows: LIMIT, done: true }), done = await plan.apply({ by: o.by ?? process.env.USER ?? null, reason: o.reason ?? null }), s = await rc.status();
-    print({ applied: done, rows, outside, status: s }, `${text}\n${rest}${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev} --apply\n${status(s)}${hints(s)}${await deeds(rc, rows)}`);
+    print({ applied: done, rows, outside, status: s }, `${text}\n${rest}${lost}\nDone. This is repair ${done.rev}. To undo it: retcon back ${file} ${done.rev} --apply\n${status(s)}${hints(s)}${s.open ? '' : await deeds(rc)}`);
   } else {
     print({ summary, rows, outside, entries: plan.entries }, `${report(plan, { rows: LIMIT })}\n${rest}${lost}\nNothing has been changed. Add --apply to make it real.`);
     await plan.discard();
@@ -133,7 +133,11 @@ const forgotten = (rc, name, was, now) => leftovers(name, was, now, columnsOf(rc
 const code = o.code ? ` --code ${o.code}` : '';
 const hints = (s) => (s.open ? `\n  retcon questions ${file}${code}` : '') + (s.correct || s.done ? `\n  retcon letters ${file}` : '') + ((s.open || s.correct) && file.includes(':…@') ? '\n(… stands for your password)' : '');
 /** Six agents out of six said it by themselves: the record now says 210 mg, but the dog was given 30. */
-const deeds = async (rc, rows) => (rows.length && !(await rc.happened()).length ? `\n\nIf some of these rows say what was done in the world (a dose given, a walk taken), they now say what should have been done.\nName those tables once, and the difference is on the list of things to put right: retcon happened ${file} ${rows[0].table}` : '');
+async function deeds(rc) {
+  if ((await rc.happened()).length) return '';
+  const t = [...new Set((await rc.deeds([...rc.world.tables.keys()])).map((x) => x.kind))];
+  return t.length ? `\n\nThe rows that were corrected (in ${t.join(', ')}) now say what should have been. Do some of them say what was really done, like a dose given or a walk taken?\nThen name those tables, and what was done differently is on this list as well: retcon happened ${file} ${t.at(-1)}` : '';
+}
 const byCode = (plan) => (plan.entries.some((e) => /^No code is registered/.test(e.reason ?? '')) ? '\nSome of these actions were done by code. Add --code with the file that exports it, and they run again instead of waiting for you.' : '');
 
 /** One step of an agent that works from a shell. */
@@ -204,7 +208,7 @@ const commands = {
       for (const { id: key, action, kind, row, type, sent, want } of await rc.amends()) { await shell(o.with, json({ id: key, action, kind, row, type, sent, want }), { RETCON_ID: key }); await rc.settle(key, o.note); n++; }
       return print({ settled: n }, `${n} dealt with.`);
     }
-    const l = await rc.amends(); const s = await rc.status(); print(l, `${l.length ? letters(l, true).join('\n') : (await rc.happened()).length ? 'Nothing to put right.' : `None of the ${s.sent} message(s) sent so far need correcting.`}${s.open ? `\n${s.open} decision(s) are still open and may add to this: retcon questions ${file}` : ''}${s.waiting ? `\n${s.waiting} message(s) have not been sent yet: retcon outbox ${file}` : ''}`);
+    const l = await rc.amends(); const s = await rc.status(); print(l, `${l.length ? letters(l, true).join('\n') : (await rc.happened()).length ? 'Nothing to put right.' : `None of the ${s.sent} message(s) sent so far need correcting.`}${s.open ? `\n${s.open} decision(s) are still open and may add to this: retcon questions ${file}` : ''}${s.waiting ? `\n${s.waiting} message(s) have not been sent yet: retcon outbox ${file}` : ''}${await deeds(rc)}`);
   },
   async happened(rc) {
     const all = await rc.happened(rest, { not: !!o.not }), n = (await rc.deeds()).length;

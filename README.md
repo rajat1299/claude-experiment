@@ -20,6 +20,8 @@ In [the recorded rescue](examples/rescue), ten real agents took 86 actions betwe
 
 **It has been tried on agents that did not know about it.** Five Claude agents ran a school kitchen with plain `psql`, and one child's allergy had been read wrongly before they began. [What happened, and what Retcon made of it](examples/kitchen/README.md). Then six agents [moved a museum](examples/museum/README.md), four of them at the same time, and one word was wrong from the start. And when a [choir](examples/choir/README.md) had planned its tour around the wrong day, another agent found the mistake and put it right with the help text as its only manual.
 
+**You may not need it.** We gave ten agents the same repair, half of them with Retcon and half with a backup and an audit log, at [an animal shelter](examples/shelter/README.md) where everybody follows fixed rules. It was a draw, and Retcon was slower: where decisions follow rules, a good agent writes a small program and runs the week again. Retcon is for decisions that nobody can run again, because a person or a model weighed something up.
+
 The [demo page](https://claude.ai/artifact/4vtpgCs3729H2HtMNzK9PR) runs all of this in your browser. On your own machine you need Node 22.16 or newer. SQLite is built in, so there is nothing else to install.
 
 ```sh
@@ -118,6 +120,12 @@ retcon amend app.db 2 '{"species": "merlin"}' --ask ./ask-my-model.sh --apply
 ```sh
 retcon deliver app.db email --with ./send-email.sh                 # one message on stdin each time
 retcon letters app.db --with ./say-sorry.sh                        # what was sent and what should have been, on stdin
+```
+
+**What was really done.** Some rows say what was done in the world: a dose given, a walk taken. A repair makes them say what should have been done, but it was done all the same. Name such tables once, before or after a repair, and `retcon letters` lists what was done differently as well:
+
+```sh
+retcon happened app.db dose walk
 ```
 
 **Shortening.** `retcon shorten app.db --before 2026-12-01` deletes the record of what happened before then. Your own tables are not touched, and everything after it can still be repaired. It stops early at anything that is still open: a question, a message to put right, or the reason why something you took out might be decided differently if you put it back.
