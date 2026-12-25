@@ -7,7 +7,7 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { same } from './codec.js';
+import { dump, same } from './codec.js';
 import { open, openNode, openPg } from './index.js';
 import { SETTING } from './recorder.js';
 import { TOKEN, insertParts, words } from './sql.js';
@@ -316,4 +316,55 @@ async function compare(world, now) {
     }
   } finally { await raw.close(); if (dir) rmSync(dir, { recursive: true, force: true }); }
   return out;
+}
+
+/**
+ * Bring what was corrected in this copy into the database it is a copy of, which has gone on in the meantime. Only what a repair
+ * made different is touched, value by value, and only where the other database still says what it said when the copy was made.
+ * Resolves to { changes: [table, key, before, after], left: [{ table, key, why, … }], apply() }.
+ */
+export async function transfer(rc, onto) {
+  const raw = isPg(onto) ? await openPg(onto) : (() => { if (!existsSync(onto)) throw new Error(`There is no file at ${onto}.`); return openNode(onto); })();
+  const pg = raw.dialect === 'postgres', world = new raw.World(raw), close = () => raw.close();
+  try {
+    if ((pg ? 'postgres' : undefined) !== rc.raw.dialect) throw new Error('Both databases have to be of the same kind.');
+    if ((await raw.all(pg ? "SELECT 1 FROM pg_class WHERE relname='_retcon_meta'" : "SELECT 1 FROM sqlite_schema WHERE name='_retcon_meta'")).rows.length) throw new Error('That database has a history of its own. Repair it there.');
+    if (!(await rc.revisions()).length) throw new Error('Nothing has been corrected in this copy yet, so there is nothing to bring over.');
+    await world.loadSchema();
+    const plan = await rc.plan({ back: 1 }), rows = [...plan.drift.rows.values()].map((d) => ({ table: d.table, key: d.key, was: d.now, want: d.old }));
+    await plan.discard();
+    const work = async () => {
+      const changes = [], left = [];
+      for (const { table, key, was, want } of rows) {
+        const t = world.tables.get(table), mine = rc.world.tables.get(table), no = (why, more) => left.push({ table, key, why, was, want, ...more });
+        if (!t || !same(t.cols, mine.cols)) { no('this table is not the same there'); continue; }
+        const live = await world.row(table, want ?? was);
+        if (!live && !want) continue;
+        if (!live) { if (was) no('it is gone there'); else changes.push([table, key, null, want]); continue; }
+        if (!was && want) { if (!live.every((v, i) => near(v, want[i]))) no('there is another row with this key by now', { live }); continue; }
+        if (!want) { if (live.every((v, i) => near(v, was[i]))) changes.push([table, key, live, null]); else no('it should not be there, but has been changed since', { live }); continue; }
+        const clash = [], next = live.map((v, i) => (same(was[i], want[i]) || same(v, want[i]) ? v : near(v, was[i]) ? want[i] : (clash.push(t.cols[i]), v)));
+        if (clash.length) no(`${clash.join(', ')} ${clash.length > 1 ? 'have' : 'has'} been changed since`, { live });
+        else if (!same(next, live)) changes.push([table, key, live, next]);
+      }
+      return { changes, left };
+    };
+    const apply = async () => {
+      let done;
+      const go = async () => {
+        done = await work();
+        const names = new Set(done.changes.map((c) => c[0])), known = new Set((await world.brokenLinks(names)).map(dump));
+        await world.force(done.changes, { open: true, watched: false });
+        await world.together?.(done.changes);
+        const bad = (await world.brokenLinks(names)).find((b) => !known.has(dump(b)));
+        if (bad) throw new Error(`This would leave a row of ${bad.table} pointing at nothing in ${bad.parent}. Nothing was changed.`);
+        // Numbers that were handed out in the copy are taken now.
+        if (pg) for (const n of names) for (const [c, seq] of world.tables.get(n).made) if (seq) await raw.all(`SELECT setval($1::regclass, greatest((SELECT last_value FROM ${seq}), (SELECT max(${q(c)}) FROM ${world.tables.get(n).full})))`, [seq]);
+      };
+      if (!pg) await world.rewrite(go);
+      else { await raw.exec('BEGIN ISOLATION LEVEL REPEATABLE READ'); try { await go(); await raw.exec('COMMIT'); } catch (e) { await raw.exec('ROLLBACK'); throw e; } }
+      return done;
+    };
+    return { ...await work(), world, apply, close };
+  } catch (e) { await close(); throw e; }
 }

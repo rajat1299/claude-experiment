@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { open, openPg } from '../src/index.js';
-import { given, readLog, rebuild, statements } from '../src/rebuild.js';
-import { rebuilt } from '../src/words.js';
+import { open, openNode, openPg } from '../src/index.js';
+import { given, readLog, rebuild, statements, transfer } from '../src/rebuild.js';
+import { rebuilt, transferred } from '../src/words.js';
 import { byTheRules, schema, state, week } from '../examples/shelter/week.js';
 
 const folder = (t) => { const dir = mkdtempSync(join(tmpdir(), 'retcon-test-')); t.after(() => rmSync(dir, { recursive: true, force: true })); return (n) => join(dir, n); };
@@ -28,6 +28,21 @@ test('a week at the shelter without Retcon, from Monday\'s backup and a log: cor
   await (await r.rc.plan({ amend: { 1: { weight_kg: 42 } } }, { rethink: (b) => { asked++; return byTheRules(b, true); } })).apply();
   assert.deepEqual([...await state(r.rc)].sort(), [...await state(right)].sort());
   assert.equal(asked, 34);
+  // Meanwhile the shelter went on. What was corrected goes there value by value, and what somebody has changed since is left to people.
+  await live.close();
+  const on = openNode(at('live.db'));
+  await on.exec("DROP TABLE _retcon_meta; UPDATE diet SET grams=500 WHERE animal='Juno'; UPDATE animal SET allergy='fish' WHERE name='Juno'; INSERT INTO volunteer VALUES('New', 5)");
+  for (const [name] of on.all("SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE '%retcon%'").rows) on.exec(`DROP TRIGGER "${name}"`);
+  await on.close();
+  const over = await transfer(r.rc, at('live.db'));
+  assert.deepEqual(over.left.map((x) => [x.table, x.why]), [['diet', 'grams has been changed since']]);
+  assert.deepEqual((await over.apply()).changes.length, over.changes.length);
+  assert.match(transferred({ ...over, changes: over.changes }, over.world, { file: 'new.db', onto: 'app.db', applied: true }), /diet Juno: grams has been changed since. In the copy: grams 120 → 880/);
+  assert.deepEqual(over.world.raw.all("SELECT weight_kg, allergy, grams, pen FROM animal JOIN diet ON animal=name JOIN stay USING(animal) WHERE name='Juno'").rows, [[42, 'fish', 500, 'L4']]);
+  await over.close();
+  const again = await transfer(r.rc, at('live.db'));
+  assert.deepEqual([again.changes, again.left.length], [[], 1]);
+  await again.close();
   // The messages had gone out, so those that are wrong now are to be put right.
   assert.equal((await r.rc.amends()).filter((x) => x.type !== 'send').length, 12);
   await r.rc.close();
@@ -111,6 +126,14 @@ test('Postgres: keys that the database made up are found again', { skip: !PG && 
     // Whatever the host decided after that, in the same conversation.
     await (await r.rc.plan({ amend: { 3: { diet: 'soup' } } })).apply();
     assert.deepEqual((await r.rc.held()).map((h) => h.id), [5, 7, 8, 9]);
+    await r.rc.decide(5, { verdict: 'keep' }); for (const h of await r.rc.held()) await r.rc.decide(h.id, { verdict: 'keep' });
+    // The live database goes on, and gets the correction.
+    await now.exec("INSERT INTO guest(name) VALUES('Dee')");
+    await now.exec(`UPDATE guest SET name='Bea' WHERE id='${b2}'`);
+    const over = await transfer(r.rc, url('now'));
+    assert.deepEqual((await over.apply()).left, []);
+    assert.deepEqual((await now.all('SELECT name, diet FROM guest ORDER BY no')).rows, [['Old one', null], ['Ana', 'none'], ['Bo', 'no nuts'], ['Bea', 'soup'], ['Cyrus', null], ['Dee', null]]);
+    await over.close();
     await r.rc.close(); await now.close();
   } finally { for (const n of ['new', 'now', 'old']) await admin.exec(`DROP DATABASE IF EXISTS ${name(n)} WITH (FORCE)`); await admin.close(); }
 });

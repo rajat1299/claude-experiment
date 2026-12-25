@@ -467,7 +467,7 @@ export class World {
   calming() { return ''; }
 
   /** Force each changed row to its "after" image, in a transaction of its own unless one is open. The app's triggers stay quiet, because the images already include what they did. */
-  async force(changes, { open = false } = {}) {
+  async force(changes, { open = false, watched = true } = {}) {
     if (!changes.length) return;
     if (!open) return this.rewrite(() => this.force(changes, { open: true }));
     const { raw } = this;
@@ -490,7 +490,7 @@ export class World {
       if (place.has(c)) raw.all(t.put ??= `INSERT INTO ${q(name)}(_rowid_,${t.cols.map(q).join(',')}) VALUES(?,${marks})`, [place.get(c), ...values]);
       else raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${marks})`, values);
     }
-    for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)}`);
+    if (watched) for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)}`);
     for (const t of this.triggers) raw.exec(t.sql);
   }
 

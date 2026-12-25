@@ -234,3 +234,14 @@ export function rebuilt({ done, failed, skipped, differs, close, unknown, missin
     differs && (differs.length ? `The log does not explain ${differs.length === 1 ? 'one row as it is' : `${differs.length} rows as they are`} in ${now} today. ${differs.length === 1 ? 'It is' : 'They are'} set to that in one last step, by “not in the log”. A repair does not know what that depends on:${few(differs, ([t, k, a, b]) => `${t} ${k}: ${a && b ? rowDiff(rc.world.named(t, a), rc.world.named(t, b.map((v, i) => (near(a[i], v) ? a[i] : v)))) : a ? 'is gone today' : 'is there today'}`, 10)}` : `Every row is what it is in ${now} today, so the log explains all of it.${close ? ` (In ${close} of them a time is off by a moment.)` : ''}`),
     differs ? `Now correct the mistake in ${file}. ${now} has not been touched.` : 'With --now app.db you would see whether it comes to what your database says today.'].filter(Boolean).join('\n');
 }
+
+/** What of a corrected copy goes into the database it came from. */
+export function transferred({ changes, left }, world, { file, onto, applied, open }) {
+  const row = (t, before, after) => rowDiff(world.named(t, before), world.named(t, after)), list = (l, line) => l.slice(0, 40).map((x) => `\n  ${line(x)}`).join('') + (l.length > 40 ? `\n  and ${l.length - 40} more` : '');
+  return [changes.length ? `${changes.length} row${changes.length > 1 ? 's' : ''} ${applied ? `corrected in ${onto}` : `would be corrected in ${onto}`}:${list(changes, ([t, k, a, b]) => `${t} ${k}: ${row(t, a, b)}`)}` : `Nothing ${left.length ? 'else ' : ''}to correct in ${onto}.`,
+    left.length && `${left.length} ${left.length > 1 ? 'are' : 'is'} left alone, for you to look at:${list(left, (x) => `${x.table} ${x.key}: ${x.why}. In the copy: ${x.was || x.want ? row(x.table, x.was, x.want) : ''}`)}`,
+    open && `${open} decision(s) are still open in ${file}.`,
+    'What was done there since the copy was made, because of what is wrong now, is not on this list. For that, make the copy again with the log up to today.',
+    !applied && changes.length && 'This is only what would happen. Add --apply to make it real.',
+    applied && `Messages that were wrong are still to be put right: retcon letters ${file}`].filter(Boolean).join('\n');
+}

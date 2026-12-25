@@ -72,7 +72,15 @@ retcon rebuild new.db --from backup.db --log log.jsonl --now app.db
 retcon log new.db                       # find the mistake, and go on as usual
 ```
 
-It copies the backup, does everything in the log again, and writes down this time what each step read. Then it compares the outcome with your database as it is today. What the log does not explain is listed, and goes into the history as one last step by `not in the log`, so that nothing gets lost. Neither the backup nor your database is touched. When you are happy with `new.db`, stop your programs and put it in the old one's place.
+It copies the backup, does everything in the log again, and writes down this time what each step read. Then it compares the outcome with your database as it is today. What the log does not explain is listed, and goes into the history as one last step by `not in the log`, so that nothing gets lost. Neither the backup nor your database is touched.
+
+When you are happy with `new.db`, bring the corrections over. Your programs can keep running:
+
+```sh
+retcon transfer new.db --onto app.db            # shows what it would do. --apply makes it real
+```
+
+Only values that a repair changed are touched, and only where your database still says what it said when the copy was made. Whatever somebody has changed since is listed and left alone. What was decided in the meantime because of the mistake is not found this way: make the copy again with the log up to today if a lot has happened. On PostgreSQL this needs the permission described above.
 
 PostgreSQL can write such a log itself: `ALTER SYSTEM SET log_statement = 'all'`, in any of its three formats. It names the programs too if `log_line_prefix` has `app=%a`, or in the csv and json formats always. Restore the backup next to your database and give addresses instead of files. Keys that the database made up at random (`gen_random_uuid()`) come out differently when an `INSERT` is done again, so Retcon looks for the row in today's database by everything else in it, and gives it the key it has there. That is a guess, and it can take one row for another when the rest of the row has been changed since. Those then show up in the comparison. In our random tests, made to be hard on this (four programs, 160 transactions within a few hundred milliseconds), half of the runs came out exact and the others had one to twelve rows of about sixty mixed up. Serial numbers are counted along, and were always right. For anything else, write JSON, one object on each line: `{"at": "2026-12-24T18:30", "actor": "Planner", "session": "p1", "sql": "…", "params": []}`, and `{…, "kind": "email", "payload": {…}}` for a message that was sent.
 

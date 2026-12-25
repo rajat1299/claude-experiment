@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { open, reopen } from './index.js';
 import { dump, json } from './codec.js';
 import { columnsOf, leftovers } from './fields.js';
-import { clip, letters, mark, news, question, rebuilt, report, rowDiff, sentence, stamp, status, story, tables, what } from './words.js';
+import { clip, letters, mark, news, question, rebuilt, report, rowDiff, sentence, stamp, status, story, tables, transferred, what } from './words.js';
 
 process.removeAllListeners('warning');
 process.on('warning', (w) => { if (!/SQLite is an experimental/.test(w.message)) console.error(w.message); });
@@ -27,6 +27,8 @@ Start
                                          and for a message that was sent {…, "kind": "email", "payload": {…}}
                                          Several: --log a --log b. --database shop if a log is about more than one,
                                          --since if it begins before the backup was made
+  retcon transfer new.db --onto app.db   bring what was corrected in such a copy into the database that has been in use since.
+                                         Only shows what it would do, until you add --apply
   retcon shorten app.db --before 2026-12-01       delete the older part of history, which can then no longer be repaired
   retcon forget app.db --apply           stop watching, and delete everything Retcon wrote down
 
@@ -90,7 +92,7 @@ Options
   --json           for scripts`;
 
 const OPTIONS = { allowPositionals: true, options: {
-    from: { type: 'string' }, log: { type: 'string', multiple: true }, now: { type: 'string' }, database: { type: 'string' },
+    from: { type: 'string' }, onto: { type: 'string' }, log: { type: 'string', multiple: true }, now: { type: 'string' }, database: { type: 'string' },
     with: { type: 'string' }, version: { type: 'boolean' },  actor: { type: 'string' }, session: { type: 'string' }, since: { type: 'string' }, before: { type: 'string' }, limit: { type: 'string' }, apply: { type: 'boolean' }, code: { type: 'string' }, ask: { type: 'string' },
   by: { type: 'string' }, reason: { type: 'string' }, note: { type: 'string' }, find: { type: 'string' }, preview: { type: 'boolean' }, not: { type: 'boolean' }, also: { type: 'string' }, json: { type: 'boolean' }, as: { type: 'string' }, task: { type: 'string' }, 'allow-repair': { type: 'boolean' }, 'only-related': { type: 'boolean' }, looks: { type: 'boolean' }, port: { type: 'string' }, programs: { type: 'string' }, why: { type: 'string' }, params: { type: 'string' }, help: { type: 'boolean', short: 'h' } } };
 let parsed;
@@ -287,6 +289,13 @@ const commands = {
     }
     const s = await rc.status(), more = (await rc.held()).filter((h) => !before.some((b) => b.id === h.id)).length;
     print({ decided: done, settledByOthers: gone, repairs: revs, status: s }, [...texts, `Decided ${done.length > 8 ? done.length : done.map((n) => '#' + n).join(', ')}.${gone.length ? ` ${gone.map((n) => '#' + n).join(', ')} no longer needed an answer after that.` : ''}${more ? ` That puts ${more} more decision(s) in question.` : ''}${revs.length ? ` To undo it: retcon back ${file} ${revs[0]} --apply` : ''}`, ...notes, status(s) + hints(s)].join('\n'));
+  },
+  async transfer(rc) {
+    if (!o.onto) throw new Error(`Into which database? retcon transfer ${file} --onto app.db`);
+    const { transfer } = await import('./rebuild.js'), open = (await rc.held()).length;
+    if (open && o.apply) throw new Error(`${open} decision(s) are still open here. Answer them first: retcon questions ${file}`);
+    const t = await transfer(rc, o.onto.startsWith('env:') ? process.env[o.onto.slice(4)] ?? '' : o.onto);
+    try { const r = o.apply ? await t.apply() : t; print({ changes: r.changes, left: r.left, applied: !!o.apply }, transferred(r, t.world, { file, onto: o.onto, applied: !!o.apply, open })); } finally { await t.close(); }
   },
   async mcp(rc) { const { serve } = await import('./mcp.js'); await serve(rc, { actor: o.as ?? 'agent', task: o.task ?? null, allowRepair: !!o['allow-repair'] }); return true; },
   async studio(rc) { const { studio } = await import('./studio.js'); await studio(rc, { file, port: Number(o.port ?? 0) }); return true; },
