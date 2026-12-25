@@ -1,5 +1,6 @@
 import { dump, hash, load, objects, rng, same } from './codec.js';
 import { Reads } from './reads.js';
+import { insertParts, nameAt, words } from './sql.js';
 
 /**
  * Runs one action and writes down everything it saw and did.
@@ -44,11 +45,17 @@ export class Recorder {
   attempt(op, run) {
     const go = async () => {
       this.ops.push(op);
-      const sql = this.width ? asThen(op.sql, this.world, this.width) : op.sql, reach = (t) => this.reads.whole(t);
+      let { sql } = op;
+      const reach = (t) => this.reads.whole(t);
       let info = null, net = null;
       this.reached = [];
       try {
-        info = await this.world.inspect(sql);
+        try { info = await this.world.inspect(sql); } catch (e) {
+          // A statement from before a column was added may not fit any more. Then say it with the columns of that time.
+          const then = this.width && /columns? but|values? for|target columns|more expressions/.test(e.message) ? asThen(sql, this.world, this.width) : sql;
+          if (then === sql) throw e;
+          info = await this.world.inspect(sql = then).catch(() => { throw e; });
+        }
         this.reached = info.tables;
         this.guard?.(info);
         if (op.k === 'q' && info.writes.length) throw new Error('query() is for reading. Use exec() to change data.');
@@ -72,12 +79,12 @@ export class Recorder {
 
   exec(sql, params = []) {
     return this.attempt({ k: 'x', sql, p: params }, async (how) => {
-      const { r, net } = await this.world.run(how.sql, params, this, how);
-      for (const [id, c] of net) {
-        const prev = this.net.get(id);
-        this.net.set(id, prev ? [c[0], c[1], prev[2], c[3]] : c);
-      }
-      return { r, net };
+      const add = (net) => { for (const [id, c] of net) { const prev = this.net.get(id); this.net.set(id, prev ? [c[0], c[1], prev[2], c[3]] : c); } };
+      try {
+        const out = await this.world.run(how.sql, params, this, how);
+        add(out.net);
+        return out;
+      } catch (e) { if (e.net) add(e.net); throw e; }
     });
   }
 
@@ -136,13 +143,18 @@ function narrow(r, cols) {
   return at.includes(-1) ? r : { ...r, c: cols, v: r.v.map((row) => at.map((i) => row[i])) };
 }
 
-/** INSERT INTO t VALUES(…) meant the columns t had when it was written. PostgreSQL reads it that way by itself, SQLite refuses. */
+/** INSERT INTO t VALUES(…) and SELECT * FROM t meant the columns t had when they were written. */
 function asThen(sql, world, width) {
-  const m = /^((?:\s|--[^\n]*\n|\/\*[^]*?\*\/)*(?:insert(?:\s+or\s+\w+)?|replace)\s+into\s+)((?:"[^"]+"|\w+)(?:\s*\.\s*(?:"[^"]+"|\w+))?)(?=\s*(?:values|select|with)\b)/i.exec(sql);
-  const t = m && world.find(m[2].replace(/"|\s/g, '')), n = t && width(t.name);
-  if (!n || n >= t.cols.length) return sql;
-  const cols = t.cols.slice(0, n).filter((c) => c !== 'rowid' || t.auto !== 'rowid');
-  return `${m[1]}${m[2]}(${cols.map((c) => `"${c.replaceAll('"', '""')}"`).join(',')})${sql.slice(m[0].length)}`;
+  const had = (name) => { const t = name && world.find(name), n = t && width(t.name); return t && t.cols.slice(0, n ?? t.cols.length).filter((c) => t.auto !== 'rowid' || c !== 'rowid').map((c) => `"${c.replaceAll('"', '""')}"`).join(','); };
+  const p = insertParts(sql), cols = p && !p.cols && had(p.table);
+  if (!p) return sql;
+  let { body } = p;
+  const w = words(body);
+  for (let i = w.length - 1; i > 0; i--) if (w[i].t === '*' && w[i - 1].low === 'select' && w[i + 1]?.low === 'from') {
+    const [name, next] = nameAt(w, i + 2), all = !/^(,|join|inner|left|cross|natural)$/.test(w[next]?.low ?? '') && had(name);
+    if (all) body = body.slice(0, w[i].at) + all + body.slice(w[i].end);
+  }
+  return `${p.head}${cols ? `(${cols})` : p.cols ? `(${p.cols.map((c) => `"${c}"`).join(',')})` : ''} ${body} ${p.tail}`;
 }
 
 export const memoOf = (ops) => {

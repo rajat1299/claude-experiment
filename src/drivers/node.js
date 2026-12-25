@@ -16,16 +16,19 @@ export function openNode(path = ':memory:') {
     if (!s) {
       s = db.prepare(sql);
       s.setReturnArrays(true);
+      s.setReadBigInts(true);
       if (cache.size > 2000) cache.clear();
       cache.set(sql, s);
     }
     return s;
   };
   const raw = {
-    path, World,
+    path, World, int: BigInt,
     all(sql, params = []) {
       const s = stmt(sql);
       const rows = Array.isArray(params) ? s.all(...params) : s.all(params);
+      // Only what does not fit in a number stays a BigInt.
+      for (const r of rows) for (let i = 0; i < r.length; i++) if (typeof r[i] === 'bigint' && r[i] <= Number.MAX_SAFE_INTEGER && r[i] >= Number.MIN_SAFE_INTEGER) r[i] = Number(r[i]);
       return { cols: s.columns().map((c) => c.name), rows };
     },
     exec: (sql) => db.exec(sql),

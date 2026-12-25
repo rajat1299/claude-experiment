@@ -17,6 +17,7 @@ export function about(sql, params = []) {
   const t = [...sql.matchAll(TOKEN)].map((m) => m[0]).filter((x) => !/^(\s|--|\/\*)/.test(x)), low = t.map((x) => x.toLowerCase());
   if (low.some((x) => TOO_CLEVER.test(x)) || low.filter((x) => x === 'select').length > (low[0] === 'select' ? 1 : 0)) return null;
   if (low.some((x, k) => x === 'in' && t[k + 1] !== '(')) return null; // SQLite: x IN other_table
+  if (t.some((x, k) => x === '?' && /^\d/.test(t[k + 1]))) return null; // ?2 changes what the next ? means
   let i;
   if (low[0] === 'select' || low[0] === 'delete') { i = low.indexOf('from') + 1; if (!i) return low[0] === 'select' ? { table: null, where: [] } : null; } else if (low[0] === 'update') i = 1;
   else if (low[0] === 'insert' && low[1] === 'into') i = 2; else return null;
@@ -67,15 +68,15 @@ export function about(sql, params = []) {
   return { table, where };
 }
 
-/** Could the database consider these two equal? Ignores case, padding and punctuation inside numbers and ids, and compares numbers as numbers. */
+/** Could the database consider these two equal? Ignores case, padding and the punctuation of uuids, and compares numbers as numbers. */
 function maybeEqual(a, b) {
   if (a == null || b == null) return false;
   if (/^(object|boolean)$/.test(typeof a) || typeof b === 'boolean') return true;
-  const [x, y] = [a, b].map((v) => String(v).trim().toLowerCase().replace(/[-_{}]/g, '')); // 1_000, {a-uuid}
-  return x === y || (x !== '' && y !== '' && Number(x) === Number(y));
+  const [x, y] = [a, b].map((v) => String(v).trim().toLowerCase()), n = (v) => (v === '' ? NaN : Number(v.replaceAll('_', ''))), id = (v) => v.replace(/[-{}]/g, '');
+  return x === y || n(x) === n(y) || id(x) === id(y);
 }
 
-const place = (t, col) => t.cols.findIndex((x) => x.toLowerCase() === col.toLowerCase());
+const place = (t, col) => { const i = t.cols.indexOf(col), like = t.cols.filter((x) => x.toLowerCase() === col.toLowerCase()); return like.length > 1 ? -1 : i >= 0 ? i : t.cols.indexOf(like[0]); };
 
 /** Everything one action depended on, table by table: the whole table, or only rows that meet one of a few conditions. */
 export class Reads {
@@ -85,7 +86,7 @@ export class Reads {
     let m = this.tables.get(t.name);
     if (m === null) return;
     // Leaving a condition out only makes the net wider.
-    const cond = conditions.filter(([i]) => i >= 0 && t.plain(i));
+    const cond = conditions.filter(([i, v]) => i >= 0 && v !== undefined && t.plain(i));
     if (!cond.length) return this.whole(t.name);
     if (!m) this.tables.set(t.name, m = new Map());
     m.set(dump(cond), cond);
@@ -97,6 +98,8 @@ export class Reads {
     const a = info.deep || !net ? null : about(sql, params), t = a?.table && world.find(a.table);
     if (!a || (a.table ? !t || !info.tables.includes(t.name) : info.tables.length)) { for (const n of info.tables) this.whole(n); return; }
     if (!t) return;
+    // A table that ignores or replaces what does not fit makes every write depend on what is already there.
+    if (/\bon\s+conflict\b/i.test(t.sql ?? '') && info.writes.length) return this.whole(t.name);
     // Tables reached only to check foreign keys are covered by changes(). Any other table was read by the statement itself.
     const linked = (n) => !info.planned && info.writes.length && world.links.some((l) => (l.child === n && l.parent === t.name) || (l.parent === n && l.child === t.name));
     for (const n of info.planned ?? info.tables) if (n !== t.name && !linked(n)) this.whole(n);
@@ -108,8 +111,8 @@ export class Reads {
   changes(world, list) {
     for (const [name, , before, after] of list) {
       if (!before && !after) continue; // came and went within one statement
-      const t = world.tables.get(name), moved = (cols) => !before || !after || cols.some((i) => dump(before[i]) !== dump(after[i]));
-      this.rows(t, t.key.map((i) => [i, (before ?? after)[i]]));
+      const t = world.tables.get(name), moved = (cols) => !before || !after || cols.some((i) => i < 0 || dump(before[i]) !== dump(after[i]));
+      if (t.key.some((i) => (before ?? after)[i] == null)) this.whole(name); else this.rows(t, t.key.map((i) => [i, (before ?? after)[i]]));
       if (after) for (const u of t.unique) if (!u) this.whole(name); else if (moved(u)) this.rows(t, u.map((i) => [i, after[i]]));
       for (const l of world.links) {
         const mine = (l.child === name ? l.from : l.to).map((c) => place(t, c));

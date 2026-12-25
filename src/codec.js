@@ -1,6 +1,14 @@
 // Values cross three borders: SQLite, JSON in the log, and JS equality. This file is the only place that knows how.
 
+/** SQLite tells 9 from 9.0, JavaScript does not. In a column without a type the difference is kept, so a real that looks whole travels as this. */
+export class Real {
+  constructor(v) { this.v = v; }
+  valueOf() { return this.v; }
+}
+
 const enc = (_, v) => {
+  if (v instanceof Real) return { $r: v.v };
+  if (v?.type === 'Buffer' && Array.isArray(v.data)) v = Uint8Array.from(v.data); // what a Buffer has already made of itself by now
   if (typeof v === 'bigint') return { $i: String(v) };
   if (v instanceof Uint8Array) return { $b: btoa(Array.from(v, (c) => String.fromCharCode(c)).join('')) };
   if (typeof v === 'number' && !Number.isFinite(v)) return { $f: String(v) };
@@ -10,6 +18,7 @@ const dec = (_, v) => {
   if (v && typeof v === 'object') {
     if (typeof v.$i === 'string') return BigInt(v.$i);
     if (typeof v.$b === 'string') return Uint8Array.from(atob(v.$b), (c) => c.charCodeAt(0));
+    if (typeof v.$r === 'number') return new Real(v.$r);
     if (typeof v.$f === 'string') return Number(v.$f);
   }
   return v;

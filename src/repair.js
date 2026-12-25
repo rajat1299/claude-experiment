@@ -159,7 +159,8 @@ async function resolve(db, change) {
   return { jobs, inserts, patch };
 }
 
-const clockOf = (rec) => (rec.pins.$now ? { $now: rec.pins.$now } : {});
+/** The ids of an action that fails now are kept, in case a later repair makes it work again. */
+const clockOf = (rec, old) => ({ ...old.pins, ...(rec.pins.$now ? { $now: rec.pins.$now } : {}) });
 const MOVED = new Error('History kept moving while the repair was being applied. Try again.');
 const headOf = async (db) => (await db('SELECT count(*), max(pos), (SELECT count(*) FROM _retcon_revisions) FROM _retcon_log'))[0];
 
@@ -191,7 +192,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
   try {
   const db = async (sql, params) => (await world.raw.own(sql, params)).rows;
   const { jobs, inserts, patch } = await resolve(db, change);
-  if (!jobs.size && !inserts.length) throw new Error('Nothing in history matches this change.');
+  if (!jobs.size && !inserts.length) throw new Error(change.back == null ? 'Nothing in history matches this change.' : 'Everything is already as it was before that repair.');
   let first = Math.min(...inserts.map((i) => i.pos));
   for (const id of jobs.keys()) first = Math.min(first, (await db('SELECT pos FROM _retcon_log WHERE id=? AND ended IS NULL', [id]))[0][0]);
   const floor = Number(await rc.meta('floor'));
@@ -224,7 +225,7 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     // First try with only the tables it used last time; if it reaches further, bring everything up to date and start over.
     for (const wide of [false, true]) {
       if (wide) await pending.flush(); else await pending.flush(a.tables);
-      const rec = new Recorder(world, a, { pins: old.pins, freshId: ids.fresh, width: world.raw.dialect === 'postgres' ? null : (t) => rc.widthAt(t, a.pos) });
+      const rec = new Recorder(world, a, { pins: old.pins, freshId: ids.fresh, width: (t) => rc.widthAt(t, a.pos) });
       const saved = ids.save();
       let reachedPast = false;
       rec.guard = ({ tables, opaque }) => { if (opaque ? pending.tables.size : pending.has(tables)) { reachedPast = true; throw new Error('retcon: table not ready'); } };
@@ -234,7 +235,16 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
       if (rec.again) throw rec.again;
       if (reachedPast) { await world.undo(); ids.back(saved); continue; }
       if (rec.ask) throw Object.assign(new Error('waiting for an answer'), { question: rec.ask });
-      if (out.keep) await world.keep(); else { await world.undo(); if (out.undoIds) ids.back(saved); }
+      if (out.keep) {
+        // Checks that were put off until the end of the action come now.
+        try { await world.settle(rec); await world.keep(); } catch (e) {
+          if (e.again) throw e;
+          await world.undo();
+          ids.back(saved);
+          return { rec, ...out, keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec, old) };
+        }
+        out.changes &&= rec.changes;
+      } else { await world.undo(); ids.back(saved); }
       return { rec, ...out };
     }
   };
@@ -246,14 +256,14 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     try {
       const result = load(dump((await fn(rec.ctx, input)) ?? null));
       return { keep: true, state: 'ok', result, error: null, changes: rec.changes, effects: rec.effects, pins: rec.pins };
-    } catch (e) { return { keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec) }; }
+    } catch (e) { return { keep: false, state: 'failed', result: null, error: e.message, changes: [], effects: [], pins: clockOf(rec, old) }; }
   });
 
   /** No code to run: repeat the same statements on the new facts, and flag it. */
   const repeat = (a, old, job) => run(a, old, job, async (rec) => {
     await rec.recheck(old.ops, { compare: false });
     const failed = rec.ops.find((o) => o.e && !old.ops.some((p) => p.sql === o.sql && p.e));
-    if (failed) return { keep: false, state: 'failed', result: null, error: failed.e, changes: [], effects: old.effects, pins: clockOf(rec) };
+    if (failed) return { keep: false, state: 'failed', result: null, error: failed.e, changes: [], effects: old.effects, pins: clockOf(rec, old) };
     return { keep: true, state: old.error ? 'failed' : 'ok', result: old.result, error: old.error, changes: rec.changes, effects: old.effects, pins: rec.pins };
   });
 
@@ -262,20 +272,25 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
     await pending.flush(a.tables);
     let clash = null;
     const out = [];
-    for (const [table, key, before, after] of old.changes) {
-      const d = drift.rows.get(table + '\0' + key);
-      const now = d ? d.now : before;
-      if (!d) { out.push([table, key, before, after]); continue; }
+    // What that person did is what was written down first, not what an earlier repair could keep of it.
+    const did = a.rev ? fit(load((await db('SELECT changes FROM _retcon_log WHERE id=? ORDER BY rev LIMIT 1', [a.id]))[0][0])) : old.changes;
+    for (const [table, key, before, after] of did) {
+      const now = await world.row(table, before ?? after);
       if (!after) { if (now) out.push([table, key, now, null]); continue; }
       if (!before) { if (now) clash = 'A row with this key exists now.'; out.push([table, key, now, after]); continue; }
       if (!now) { clash = 'The row that was edited no longer exists.'; continue; }
-      const cols = world.tables.get(table).cols;
+      const { cols } = world.tables.get(table);
       const merged = now.map((v, i) => { if (same(before[i], after[i])) return v; if (!same(now[i], before[i])) clash = `${table}.${cols[i]} was set by hand on top of a value that has since changed.`; return after[i]; });
       out.push([table, key, now, merged]);
     }
-    await world.force(out);
+    // Something else may have a unique value now that it did not have then. Keep what fits, and ask about the rest.
+    const put = async (list) => { try { await world.force(list); return true; } catch (e) { if (e.again) throw e; return false; } };
+    if (out.length && !(await put(out))) {
+      clash = 'It does not fit with what is there now.';
+      for (const c of out.splice(0)) if (await put([c])) out.push(c);
+    }
     const reads = new Reads();
-    reads.changes(world, out);
+    reads.changes(world, [...did, ...out]);
     return { rec: { reads, ops: [] }, state: 'ok', result: null, error: null, changes: out.filter(([, , b, c]) => !same(b, c)), effects: [], pins: {}, clash };
   };
 
@@ -334,9 +349,9 @@ async function attempt(rc, change, { rethink = null, brute = false, memory, onSt
           let diff = null;
           now = await run(a, old, job, async (rec) => {
             diff = await rec.recheck(old.ops);
-            if (diff) return { keep: false, undoIds: true };
+            if (diff) return { keep: false };
             const failed = a.state === 'failed';
-            return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec) : rec.pins };
+            return { keep: !failed, state: a.state, result: old.result, error: old.error, changes: failed ? [] : rec.changes, effects: old.effects, pins: failed ? clockOf(rec, old) : rec.pins };
           });
           if (diff) { because = { sql: diff.sql, params: diff.params, before: diff.before, after: diff.after, from: drift.sources(diff) }; now = null; } else count.rechecked++;
         }

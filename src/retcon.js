@@ -38,6 +38,7 @@ export class Retcon {
     this.world = new this.raw.World(this.raw);
     await this.world.loadSchema();
     if (await this.meta('installed') !== await this.world.fingerprint()) await this.install();
+    else if (await this.world.renumbered?.()) await this.cut();
     this.added = JSON.parse(await this.meta('added') ?? '{}');
     this.schemaVersion = await this.world.version();
   }
@@ -46,12 +47,17 @@ export class Retcon {
   async install() {
     const { world } = this, shape = await world.shape(), was = JSON.parse(await this.meta('shape') ?? 'null');
     if (!was || !(await this.grown(was, shape))) {
-      await this.meta('floor', (await this.db('SELECT coalesce(max(pos),0) FROM _retcon_log'))[0][0]);
-      await this.meta('added', '{}');
+      await this.cut();
     }
     await world.installCapture();
     await this.meta('shape', JSON.stringify(shape));
     await this.meta('installed', await world.fingerprint());
+  }
+
+  /** What came before can still be read, but no longer repaired. */
+  async cut() {
+    await this.meta('floor', (await this.db('SELECT coalesce(max(pos),0) FROM _retcon_log'))[0][0]);
+    await this.meta('added', '{}');
   }
 
   /** If the schema only gained things, write down what the new columns hold as one more change from outside, and say yes. */

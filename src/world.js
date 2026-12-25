@@ -1,9 +1,34 @@
-import { dump, hash } from './codec.js';
-import { onlyOne } from './sql.js';
+import { Real, dump, hash, load } from './codec.js';
+import { insertParts, onlyOne } from './sql.js';
 
 const q = (n) => '"' + String(n).replaceAll('"', '""') + '"';
 const DATES = 'datetime|date|time|julianday|unixepoch|strftime|timediff';
 const CLOCK = new RegExp(`\\bcurrent_(timestamp|date|time)\\b|\\b(${DATES})\\s*\\([^)]*'now'|\\brandom(blob)?\\s*\\(|\\b(${DATES})\\s*\\(\\s*\\)|\\bstrftime\\s*\\(\\s*'[^']*'\\s*\\)`, 'i');
+const DATED = new RegExp(`\\b(${DATES})\\s*\\(`, 'i');
+const COUNTS = /\b(total_)?changes\s*\(\s*\)/i;
+const affinity = (type) => (/int/i.test(type) ? 'int' : /char|clob|text/i.test(type) ? 'text' : !type || /blob/i.test(type) ? 'any' : /real|floa|doub/i.test(type) ? 'real' : 'number');
+const NAMES = /^(rowid|_rowid_|oid)$/i;
+
+/**
+ * Where a row's changes began and ended. SQLite runs the newest trigger first, so when the app's triggers change the same
+ * row again the changes can be written down in any order. But each starts from what another one left, except the first.
+ */
+function ends(list) {
+  if (list.length === 1) return list[0];
+  const left = new Map();
+  for (const [from, to] of list) for (const [img, d] of [[from, 1], [to, -1]]) { const k = dump(img), x = left.get(k); if (x) x.n += d; else left.set(k, { img, n: d }); }
+  const all = [...left.values()], first = all.find((x) => x.n > 0), last = all.find((x) => x.n < 0);
+  return first && last ? [first.img, last.img] : [list[0][0], list[0][0]];
+}
+
+/** The same INSERT with the ids written in: a list with one id, or null, for each row. */
+function withIds({ head, cols, kind, body, tail }, t, at, want) {
+  if (kind === 'default') return `${head}(${q(t.auto)}) VALUES(${want[0]}) ${tail}`;
+  const names = (cols ?? t.cols.filter((c) => t.auto !== 'rowid' || c !== 'rowid')).map(q), own = names.map((_, i) => '_r' + i);
+  const id = `json_extract('${JSON.stringify(want)}','$['||(row_number() OVER ()-1)||']')`;
+  const values = at < 0 ? [id, ...own] : own.map((c, i) => (i === at ? `coalesce(${c},${id})` : c));
+  return `${head}(${(at < 0 ? [q(t.auto), ...names] : names).join(',')}) SELECT ${values.join(',')} FROM (WITH _r(${own.join(',')}) AS (${body}) SELECT * FROM _r) WHERE 1 ${tail}`;
+}
 
 /**
  * A SQLite database that knows, for every statement, which tables it touches and which rows it changed.
@@ -35,9 +60,15 @@ export class World {
       const withoutRowid = /without\s+rowid[\s,a-z]*$/i.test(sql);
       const alias = pk.length === 1 && /^integer$/i.test(pk[0][2]) && !withoutRowid ? pk[0][1] : null;
       // With no primary key the hidden rowid is the row's identity, so it travels as an extra column.
-      const images = pk.length ? cols : ['rowid', ...cols];
+      const images = pk.length ? cols : ['rowid', ...cols], types = [...(pk.length ? [] : ['integer']), ...info.map((c) => c[2])];
+      const indexes = raw.all(`PRAGMA index_list(${q(name)})`).rows, own = indexes.find((i) => i[3] === 'pk');
+      // Keys that the table itself takes for the same must be the same to us: Dana and DANA, if it does not mind case.
+      const collations = own ? raw.all(`PRAGMA index_xinfo(${q(own[1])})`).rows.filter((c) => c[5]).map((c) => c[4]) : [];
       this.tables.set(name, {
-        name, cols: images, sql, types: [...(pk.length ? [] : ['rowid']), ...info.map((c) => c[2])],
+        name, cols: images, sql, types, collations,
+        // Columns where 9 and 9.0 are kept apart.
+        loose: types.flatMap((x, i) => (affinity(x) === 'any' ? [i] : [])),
+        texts: types.map((x) => affinity(x) === 'text'),
         // For columns added later: [may it be empty, its default].
         fills: [...(pk.length ? [] : [null]), ...info.map((c) => [!c[3], c[4]])],
         key: pk.length ? pk.map((c) => cols.indexOf(c[1])) : [0],
@@ -46,7 +77,7 @@ export class World {
         placed: pk.length > 0 && !alias && !withoutRowid,
         plain: () => true,
         // What must be unique, as column places. null: a partial or computed index, which could depend on anything.
-        unique: [...(pk.length ? [pk.map((c) => images.indexOf(c[1]))] : []), ...raw.all(`PRAGMA index_list(${q(name)})`).rows.filter((i) => i[2] && i[3] !== 'pk').map((i) => {
+        unique: [...(pk.length ? [pk.map((c) => images.indexOf(c[1]))] : []), ...indexes.filter((i) => i[2] && i !== own).map((i) => {
           const at = raw.all(`PRAGMA index_info(${q(i[1])})`).rows.map((c) => (c[2] == null ? -1 : images.indexOf(c[2])));
           return i[4] || at.includes(-1) ? null : at;
         })],
@@ -74,7 +105,8 @@ export class World {
       const trig = (ev) => q(`_retcon_${ev}_${t.name}`);
       this.raw.exec(`
         CREATE TABLE IF NOT EXISTS ${shadow}(seq INTEGER PRIMARY KEY, op TEXT, ${[...o, ...n].join(',')});
-        DROP TRIGGER IF EXISTS ${trig('i')}; DROP TRIGGER IF EXISTS ${trig('u')}; DROP TRIGGER IF EXISTS ${trig('d')};
+        DROP TRIGGER IF EXISTS ${trig('p')}; DROP TRIGGER IF EXISTS ${trig('i')}; DROP TRIGGER IF EXISTS ${trig('u')}; DROP TRIGGER IF EXISTS ${trig('d')};
+        ${this.clashes(t).length ? `CREATE TRIGGER ${trig('p')} BEFORE INSERT ON ${q(t.name)} BEGIN INSERT INTO ${shadow}(op,${o.join(',')}) SELECT 'p',${t.cols.map(q).join(',')} FROM ${q(t.name)} WHERE ${this.clashes(t).join(' OR ')}; END;` : ''}
         CREATE TRIGGER ${trig('i')} AFTER INSERT ON ${q(t.name)} BEGIN INSERT INTO ${shadow}(op,${n.join(',')}) VALUES('i',${side('NEW')}); END;
         CREATE TRIGGER ${trig('u')} AFTER UPDATE ON ${q(t.name)} BEGIN INSERT INTO ${shadow}(op,${[...o, ...n].join(',')}) VALUES('u',${side('OLD')},${side('NEW')}); END;
         CREATE TRIGGER ${trig('d')} AFTER DELETE ON ${q(t.name)} BEGIN INSERT INTO ${shadow}(op,${o.join(',')}) VALUES('d',${side('OLD')}); END;`);
@@ -82,13 +114,29 @@ export class World {
     await this.loadSchema();
   }
 
+  /** How an inserted row can be in the way of one that is there. Other programs' INSERT OR REPLACE removes that one without telling any trigger, so it is written down just in case. */
+  clashes(t) { return t.unique.filter(Boolean).map((u) => '(' + u.map((i) => `${q(t.cols[i])} = NEW.${q(t.cols[i])}`).join(' AND ') + ')'); }
+
   /** Take the triggers off for a moment, because SQLite refuses some schema changes while they are there. */
-  async uninstall() { for (const t of this.tables.keys()) for (const ev of 'iud') this.raw.exec(`DROP TRIGGER IF EXISTS ${q(`_retcon_${ev}_${t}`)}`); }
+  async uninstall() { for (const t of this.tables.keys()) for (const ev of 'piud') this.raw.exec(`DROP TRIGGER IF EXISTS ${q(`_retcon_${ev}_${t}`)}`); }
 
   async forget() {
     await this.uninstall();
     for (const [name] of this.raw.all("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE '\\_retcon\\_%' ESCAPE '\\'").rows) this.raw.exec(`DROP TABLE ${q(name)}`);
   }
+
+  /** Rows as images. */
+  grab(t, rest = '', params = []) {
+    const w = t.cols.length, { rows } = this.raw.all(`SELECT ${[...t.cols.map(q), ...t.loose.map((i) => `typeof(${q(t.cols[i])})`)].join(',')} FROM ${q(t.name)} ${rest}`, params);
+    return t.loose.length ? rows.map((row) => { t.loose.forEach((i, k) => { if (row[w + k] === 'real' && Number.isInteger(row[i])) row[i] = new Real(row[i]); }); return row.slice(0, w); }) : rows;
+  }
+  /** The row with the same key as this one, as it is now. */
+  async row(name, img) { const t = this.tables.get(name); return this.grab(t, this.where(t, img), this.bind(t, img))[0] ?? null; }
+  /** Rows without a full key can only be told apart by everything in them. */
+  where(t, img) { const whole = t.key.some((i) => img[i] == null), at = (whole ? t.cols.map((_, i) => i) : t.key).map((i) => `${q(t.cols[i])} IS ?`).join(' AND '); return whole ? `WHERE rowid = (SELECT rowid FROM ${q(t.name)} WHERE ${at} LIMIT 1)` : `WHERE ${at}`; }
+  bind(t, img) { return this.exact(t.key.some((i) => img[i] == null) ? img : t.key.map((i) => img[i])); }
+  /** Whole numbers go in as whole numbers. */
+  exact(img) { const { int } = this.raw; return img.map((v) => (v instanceof Real ? v.v : int && Number.isInteger(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER ? int(v) : v)); }
 
   find(name) { const n = name.toLowerCase().replace(/^main\./, ''); return [...this.tables.values()].find((t) => t.name.toLowerCase() === n); }
 
@@ -98,27 +146,52 @@ export class World {
     return { tables: Object.fromEntries([...this.tables.values()].map((t) => [t.name, { cols: t.cols, types: t.types, key: t.key }])), code };
   }
   /** Is every change to these tables still being caught? Rebuilding a table loses its triggers. */
-  async capturing(names) { return names.every((n) => 'iud'.split('').every((ev) => this.raw.all('SELECT 1 FROM sqlite_schema WHERE type=\'trigger\' AND name=? AND tbl_name=?', [`_retcon_${ev}_${n}`, n]).rows.length)); }
+  async capturing(names) { return names.every((n) => (this.clashes(this.tables.get(n)).length ? 'piud' : 'iud').split('').every((ev) => this.raw.all('SELECT 1 FROM sqlite_schema WHERE type=\'trigger\' AND name=? AND tbl_name=?', [`_retcon_${ev}_${n}`, n]).rows.length)); }
   /** The value an added column has in rows from before it was added. Undefined if there is no single one. */
-  async fill(t, i) { const [free, d] = t.fills[i]; return d == null ? (free ? null : undefined) : this.raw.all(`SELECT ${d}`).rows[0][0]; }
+  async fill(t, i) { const [free, d] = t.fills[i];
+    if (d == null) return free ? null : undefined;
+    // Ask a table, because the type of the column has a say in it.
+    this.raw.exec(`CREATE TEMP TABLE _retcon_fill(id INTEGER PRIMARY KEY, x ${t.types[i]} DEFAULT ${/^\w+$|^'|^-?[\d.]+$/.test(d) ? d : `(${d})`}); INSERT INTO _retcon_fill(id) VALUES(1)`);
+    try { return this.grab({ name: '_retcon_fill', cols: ['x'], loose: affinity(t.types[i]) === 'any' ? [0] : [] })[0][0]; } finally { this.raw.exec('DROP TABLE temp._retcon_fill'); }
+  }
   /** Rows of a table where some of these columns hold something else than their fill. */
-  async filled(t, from, fills) { return this.raw.all(`SELECT ${t.cols.map(q).join(',')} FROM ${q(t.name)} WHERE ${fills.map((_, k) => `${q(t.cols[from + k])} IS NOT ?`).join(' OR ')}`, fills).rows; }
+  async filled(t, from, fills) { return this.grab(t, `WHERE ${fills.map((_, k) => `${q(t.cols[from + k])} IS NOT ?`).join(' OR ')}`, fills.map((v) => v?.valueOf() ?? null)); }
 
-  async fingerprint() { return String(hash(dump([...this.tables.values()].map((t) => t.sql)))); }
+  async fingerprint() { return String(hash(dump([[...this.tables.values()].map((t) => t.sql), (await this.shape()).code]))); }
   async version() { return this.raw.all('PRAGMA schema_version').rows[0][0]; }
 
-  async begin() { this.raw.exec('BEGIN IMMEDIATE'); }
-  async commit() { this.raw.exec('COMMIT'); }
-  async rollback() { this.raw.exec('ROLLBACK'); }
+  /** VACUUM gives rows without a primary key new numbers, and those numbers are how history knows them. */
+  async renumbered() {
+    const last = new Map(), mine = [...this.tables.values()].filter((t) => t.auto === 'rowid').map((t) => t.name);
+    if (!mine.length) return false;
+    const floor = Number(this.raw.all("SELECT value FROM _retcon_meta WHERE key='floor'").rows[0]?.[0] ?? 0);
+    for (const [c] of this.raw.all(`SELECT changes FROM _retcon_log WHERE ended IS NULL AND pos > ? AND EXISTS (SELECT 1 FROM json_each(changes) WHERE value->>0 IN (${mine.map(() => '?').join(',')})) ORDER BY pos`, [floor, ...mine]).rows) for (const [t, k, , after] of load(c)) if (mine.includes(t)) last.set(t + '\0' + k, [t, after]);
+    // Rows that somebody has edited since are different for that reason.
+    for (const t of mine) for (const r of this.raw.all(`SELECT o0, n0 FROM ${q('_retcon_c_' + t)}`).rows) for (const n of r) last.delete(t + '\0' + n);
+    for (const [t, img] of last.values()) if (img && !dump(await this.row(t, img))?.startsWith(dump(img).slice(0, -1))) return true;
+    return false;
+  }
+
+  async begin() { this.raw.exec('BEGIN IMMEDIATE'); this.open = true; }
+  async commit() { this.raw.exec('COMMIT'); this.open = false; }
+  async rollback() { this.open = false; try { this.raw.exec('ROLLBACK'); } catch (e) { if (!/no transaction/.test(e.message)) throw e; } }
   async step() { this.raw.exec('SAVEPOINT step'); }
+  async settle() { /* deferred checks happen when the step is kept */ }
   async keep() { this.raw.exec('RELEASE step'); }
-  async undo() { this.raw.exec('ROLLBACK TO step; RELEASE step'); }
+  async undo() {
+    try { this.raw.exec('ROLLBACK TO step; RELEASE step'); } catch (e) {
+      // A trigger with RAISE(ROLLBACK) has already undone everything, this step included.
+      if (!/no such savepoint/.test(e.message)) throw e;
+      if (this.open) this.raw.exec('BEGIN IMMEDIATE');
+    }
+  }
 
   /** Which tables a statement can read or write, from SQLite's own compiled program. Covers views, triggers and cascades. */
   async inspect(sql) {
     let hit = this.touched.get(sql);
     if (hit) return hit;
     onlyOne(sql);
+    if (COUNTS.test(sql)) throw new Error('changes() also counts what Retcon writes down. Use the number of changes that exec() reports.');
     const clock = CLOCK.exec(sql);
     if (clock) throw new Error(`${clock[0]} gives a different answer on replay. Pass ctx.now() or ctx.random() as a parameter instead.`);
     const reads = new Set(), writes = new Set();
@@ -137,27 +210,49 @@ export class World {
     return hit;
   }
 
-  keyOf(t, img) { return t.key.length === 1 && typeof img[t.key[0]] !== 'object' ? String(img[t.key[0]]) : dump(t.key.map((i) => img[i])); }
+  keyOf(t, img) {
+    if (t.key.some((i) => img[i] == null)) return '?' + dump(img);
+    const [first, ...more] = t.key.map((i, k) => {
+      const v = img[i];
+      return typeof v !== 'string' ? v : t.collations[k] === 'NOCASE' ? v.replace(/[A-Z]+/g, (x) => x.toLowerCase()) : t.collations[k] === 'RTRIM' ? v.replace(/ +$/, '') : v;
+    });
+    if (more.length) return dump([first, ...more]);
+    // In a column without a type, 1 and '1' are two keys.
+    return typeof first === 'object' || (typeof first === 'string' && !t.texts[t.key[0]] && first.trim() !== '' && !Number.isNaN(Number(first))) ? dump(first) : String(first);
+  }
 
   /** Collect and clear captured changes, reduced to one [table, key, before, after] per row. `inserted` keeps raw insert order. */
   async drain(tables, net = new Map(), inserted = null) {
     for (const name of tables) {
-      const t = this.tables.get(name), shadow = q('_retcon_c_' + name);
-      const { rows } = this.raw.all(`SELECT * FROM ${shadow} ORDER BY seq`);
-      if (!rows.length) continue;
-      const w = (rows[0].length - 2) / 2; // narrower than the table right after a column was added
-      this.raw.all(`DELETE FROM ${shadow}`);
-      const put = (img, before, after) => {
+      const t = this.tables.get(name), shadow = '_retcon_c_' + name;
+      if (!this.raw.all(`SELECT 1 FROM ${q(shadow)} LIMIT 1`).rows.length) continue;
+      // Narrower than the table right after a column was added.
+      const w = t.width ??= (this.raw.all(`PRAGMA table_info(${q(shadow)})`).rows.length - 2) / 2, side = (x) => Array.from({ length: w }, (_, i) => x + i);
+      const rows = this.grab({ name: shadow, cols: ['seq', 'op', ...side('o'), ...side('n')], loose: t.loose.filter((i) => i < w).flatMap((i) => [2 + i, 2 + w + i]) }, 'ORDER BY seq');
+      this.raw.all(`DELETE FROM ${q(shadow)}`);
+      const steps = new Map(), maybe = [];
+      const go = (img, from, to) => {
         const key = this.keyOf(t, img), id = name + '\0' + key, prev = net.get(id);
-        net.set(id, prev ? [name, key, prev[2], after] : [name, key, before, after]);
+        let s = steps.get(id);
+        if (!s) steps.set(id, s = { key, list: prev ? [[prev[2], prev[3]]] : [] });
+        s.list.push([from, to]);
       };
-      for (const r of rows) {
-        const o = r.slice(2, 2 + w), n = r.slice(2 + w);
-        if (r[1] === 'i') { put(n, null, n); inserted?.push([name, n]); }
-        else if (r[1] === 'd') put(o, o, null);
-        else if (this.keyOf(t, o) === this.keyOf(t, n)) put(o, o, n);
-        else { put(o, o, null); put(n, null, n); }
+      for (const x of rows) {
+        const o = x.slice(2, 2 + w), n = x.slice(2 + w);
+        if (x[1] === 'p') maybe.push(o);
+        else if (x[1] === 'i') { go(n, null, n); inserted?.push([name, n]); } else if (x[1] === 'd') go(o, o, null);
+        else if (this.keyOf(t, o) === this.keyOf(t, n)) go(o, o, n);
+        else { go(o, o, null); go(n, null, n); }
       }
+      // A row that was in the way and is gone without a word was replaced by a program that does not tell triggers about that.
+      const told = new Set();
+      for (const o of maybe) {
+        const it = dump(o), s = steps.get(name + '\0' + this.keyOf(t, o));
+        if (told.has(it) || s?.list.some(([from]) => from && dump(from) === it) || dump(await this.row(name, [...o, ...Array(t.cols.length - w).fill(null)]))?.startsWith(it.slice(0, -1))) continue;
+        told.add(it);
+        go(o, o, null);
+      }
+      for (const [id, { key, list }] of steps) net.set(id, [name, key, ...ends(list)]);
     }
     return net;
   }
@@ -185,29 +280,62 @@ export class World {
 
   async prepare() { /* ids are pinned statement by statement, and the clock is refused */ }
 
-  async read(sql, params) { return this.raw.all(sql, params); }
+  async read(sql, params) { this.moment(sql, params); return this.raw.all(sql, params); }
+
+  /** The clock can also come in as a value: datetime(?) with 'now'. */
+  moment(sql, params) {
+    if (DATED.test(sql) && Object.values(params ?? []).some((v) => typeof v === 'string' && /^\s*now\s*$/i.test(v))) throw new Error("'now' gives a different answer on replay. Pass ctx.now() or ctx.random() as a parameter instead.");
+  }
 
   /** Run a statement that writes. Returns what it reported and which rows it changed. */
   async run(sql, params, rec, { info }) {
     const { raw } = this, { writes } = info;
-    const inserts = /\b(insert|replace)\b/i.test(sql) || this.triggers.length;
-    const tops = new Map((inserts ? writes.filter((t) => this.tables.get(t).auto) : []).map((t) => [t, this.top(t)]));
-    const { cols, rows } = raw.all(sql, params);
-    const n = raw.all('SELECT changes()').rows[0][0];
-    const inserted = [], net = await this.drain(writes, new Map(), inserted);
-    const moved = this.pin(rec, tops, inserted);
-    if (moved.size) await this.drain(writes, net);
-    const r = { n };
-    const target = /\binto\s+["'`[]?([\w ]+?)["'`\]]?\s*(\(|values|select|default|as\b|with\b)/i.exec(sql)?.[1];
-    const mine = inserted.filter(([t]) => t.toLowerCase() === target?.toLowerCase());
-    if (mine.length) {
-      const t = this.tables.get(mine[0][0]);
-      if (t.auto) { const id = mine.at(-1)[1][t.key[0]]; r.id = moved.get(t.name + '\0' + id) ?? id; }
+    this.moment(sql, params);
+    const inserts = /\b(insert|replace)\b/i.test(sql), parts = inserts ? insertParts(sql, params) : null, t = parts && this.find(parts.table);
+    const tops = new Map((inserts || this.triggers.length ? writes.filter((x) => this.tables.get(x).auto) : []).map((x) => [x, this.top(x)]));
+    const at = !t?.auto ? -1 : parts.cols ? parts.cols.findIndex((c) => c.toLowerCase() === t.auto.toLowerCase() || NAMES.test(c)) : t.auto === 'rowid' ? -1 : t.cols.indexOf(t.auto);
+    const left = t?.auto && parts.kind !== 'default' ? parts.auto(at) : [true]; // for each row, or for all: is the id left to the database?
+    const free = (k) => left[parts?.kind === 'values' ? k : 0] ?? true;
+    if (rec.freshId) raw.exec('SAVEPOINT insertion');
+    let out, plan;
+    const go = async (text) => {
+      const given = raw.all(text, params), n = raw.all('SELECT changes()').rows[0][0], inserted = [];
+      const net = await this.drain(writes, new Map(), inserted);
+      return { ...given, n, inserted, net };
+    };
+    try {
+      out = await go(sql);
+      plan = this.pin(rec, tops, out.inserted, t?.name, free);
+      const mine = out.inserted.filter(([x]) => x === t?.name);
+      if (plan.moves.some((m) => m[0] === t?.name) && (parts.kind !== 'values' || mine.length === left.length) && !parts.picky) {
+        // The id is known beforehand, so do it over with that id written in. Then triggers, RETURNING and everything after see the right one.
+        raw.exec('ROLLBACK TO insertion');
+        const want = mine.map((_, k) => plan.want.get(k) ?? null);
+        out = await go(withIds(parts, t, at, want));
+        plan = this.pin(rec, tops, out.inserted, t.name, free, plan);
+      }
+    } catch (e) {
+      // OR FAIL keeps the rows that came before the one that failed.
+      e.net = await this.drain(writes);
+      throw e;
+    } finally { if (rec.freshId) try { raw.exec('RELEASE insertion'); } catch { /* RAISE(ROLLBACK) took it along */ } }
+    for (const [name, list] of plan.pins) (rec.pins[name] ??= []).push(...list);
+    const { net, inserted, cols, rows } = out, moved = new Map(plan.moves.map(([name, from, to]) => [name + '\0' + from, to]));
+    if (moved.size) {
+      // The app's own triggers have nothing to do with this.
+      for (const x of this.triggers) raw.exec(`DROP TRIGGER ${q(x.name)}`);
+      // Through negative numbers first, so ids that trade places do not collide.
+      for (const [name, from] of plan.moves) this.move(name, from, -from - 1);
+      for (const [name, from, to] of plan.moves) this.move(name, -from - 1, to);
+      for (const x of this.triggers) raw.exec(x.sql);
+      await this.drain(writes, net);
     }
+    const r = { n: out.n }, mine = inserted.filter(([x]) => x === t?.name);
+    if (mine.length && t.auto) { const id = mine.at(-1)[1][t.key[0]]; r.id = moved.get(t.name + '\0' + id) ?? id; }
     if (cols.length) {
-      const at = mine.length ? cols.findIndex((c) => c.toLowerCase() === this.tables.get(mine[0][0]).auto?.toLowerCase()) : -1;
+      const c = mine.length ? cols.findIndex((x) => x.toLowerCase() === t.auto?.toLowerCase()) : -1;
       r.c = cols;
-      r.v = at < 0 ? rows : rows.map((row) => row.with(at, moved.get(mine[0][0] + '\0' + row[at]) ?? row[at]));
+      r.v = c < 0 ? rows : rows.map((row) => row.with(c, moved.get(t.name + '\0' + row[c]) ?? row[c]));
     }
     return { r, net };
   }
@@ -215,35 +343,43 @@ export class World {
   /**
    * SQLite hands out ids by counting, so removing one insert would renumber everything after it, and "order 57"
    * in a customer's inbox would point at someone else's order. The k-th automatic id an action was given is its to keep.
+   * Returns the ids each table's rows should have, and the rows that have another one now.
    */
-  pin(rec, tops, inserted) {
-    const moves = [];
-    const next = new Map(tops);
+  pin(rec, tops, inserted, target, free, before = null) {
+    const moves = [], pins = new Map(), want = new Map(), next = new Map(tops);
+    let k = -1;
     for (const [name, img] of inserted) {
       if (!tops.has(name)) continue;
       const t = this.tables.get(name), raw = img[t.key[0]];
+      if (name === target) {
+        k++;
+        // Written in by the statement itself, now or the first time round.
+        if (before?.want.has(k)) { pins.set(name, [...(pins.get(name) ?? []), raw]); continue; }
+        if (!free(k)) { if (raw > next.get(name)) next.set(name, raw); continue; }
+      }
       if (raw !== next.get(name) + 1) continue;
       next.set(name, raw);
-      const list = (rec.pins[name] ??= []);
-      let want = raw;
+      const list = pins.get(name) ?? pins.set(name, []).get(name);
+      let to = raw;
       if (rec.freshId) {
-        want = rec.oldPins[name]?.[list.length];
-        const taken = want == null || (want !== raw && this.has(name, want) && !inserted.some(([n, i]) => n === name && i[t.key[0]] === want));
-        if (taken) want = rec.freshId(name);
+        to = rec.oldPins[name]?.[(rec.pins[name]?.length ?? 0) + list.length];
+        const taken = to == null || (to !== raw && this.has(name, to) && !inserted.some(([n, i]) => n === name && i[t.key[0]] === to));
+        if (taken) to = rec.freshId(name);
       }
-      list.push(want);
-      if (want !== raw) moves.push([name, raw, want]);
+      list.push(to);
+      if (name === target) want.set(k, to);
+      if (to !== raw) moves.push([name, raw, to]);
     }
-    // Through negative numbers first, so ids that trade places do not collide.
-    for (const [name, raw] of moves) this.move(name, raw, -raw - 1);
-    for (const [name, raw, want] of moves) this.move(name, -raw - 1, want);
-    return new Map(moves.map(([name, raw, want]) => [name + '\0' + raw, want]));
+    return { moves, pins, want };
   }
 
   /** Ids that never existed before start above everything SQLite has handed out. */
   async ids() {
     const at = new Map([...this.tables.values()].filter((t) => t.auto).map((t) => [t.name, this.top(t.name)]));
-    return { fresh: (t) => { at.set(t, at.get(t) + 1); return at.get(t); }, save: () => new Map(at), back(was) { for (const [k, v] of was) at.set(k, v); } };
+    // Also above those that were handed out and deleted since: somebody may still have them written down.
+    let used = null;
+    const look = () => new Map(this.raw.all('SELECT c.value->>0 AS t, max(CAST(c.value->>1 AS INTEGER)) FROM _retcon_log l, json_each(l.changes) c GROUP BY t UNION ALL SELECT p.key AS t, max(i.value) FROM _retcon_log l, json_each(l.pins) p, json_each(p.value) i GROUP BY t ORDER BY 2').rows);
+    return { fresh: (t) => { used ??= look(); at.set(t, Math.max(at.get(t), used.get(t) ?? 0) + 1); return at.get(t); }, save: () => new Map(at), back(was) { for (const [k, v] of was) at.set(k, v); } };
   }
 
   /** One transaction in which rows can be forced. Foreign keys can only be switched off outside it. */
@@ -269,19 +405,19 @@ export class World {
     // Delete first, then insert, so rows that swap unique values never collide.
     const place = new Map();
     for (const c of changes) {
-      const [name, , before, after] = c, t = this.tables.get(name), img = after ?? before;
+      const [name, , before, after] = c, t = this.tables.get(name), img = after ?? before, at = this.where(t, img), key = this.bind(t, img);
       if (t.placed && after) {
-        const at = raw.all(t.at ??= `SELECT _rowid_ FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i])).rows[0];
-        if (at) place.set(c, at[0]);
+        const old = raw.all(`SELECT _rowid_ FROM ${q(name)} ${at}`, key).rows[0];
+        if (old) place.set(c, old[0]);
       }
-      raw.all(t.del ??= `DELETE FROM ${q(name)} WHERE ${t.key.map((i) => `${q(t.cols[i])} IS ?`).join(' AND ')}`, t.key.map((i) => img[i]));
+      raw.all(`DELETE FROM ${q(name)} ${at}`, key);
     }
     for (const c of [...changes].sort((a, b) => place.has(b) - place.has(a))) {
       const [name, , , img] = c;
       if (!img) continue;
-      const t = this.tables.get(name), marks = t.cols.map(() => '?').join(',');
-      if (place.has(c)) raw.all(t.put ??= `INSERT INTO ${q(name)}(_rowid_,${t.cols.map(q).join(',')}) VALUES(?,${marks})`, [place.get(c), ...img]);
-      else raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${marks})`, img);
+      const t = this.tables.get(name), marks = t.cols.map(() => '?').join(','), values = this.exact(img);
+      if (place.has(c)) raw.all(t.put ??= `INSERT INTO ${q(name)}(_rowid_,${t.cols.map(q).join(',')}) VALUES(?,${marks})`, [place.get(c), ...values]);
+      else raw.all(t.ins ??= `INSERT INTO ${q(name)}(${t.cols.map(q).join(',')}) VALUES(${marks})`, values);
     }
     for (const n of names) raw.all(`DELETE FROM ${q('_retcon_c_' + n)}`);
     for (const t of this.triggers) raw.exec(t.sql);
@@ -290,14 +426,14 @@ export class World {
   async brokenLinks() { return this.raw.all('PRAGMA foreign_key_check').rows.map(([table, rowid, parent]) => ({ table, rowid, parent })); }
 
   /** Everything in the app's tables, as text. Two worlds are the same when this is the same. */
-  named(name, img) { const { cols } = this.tables.get(name); return img && Object.fromEntries(cols.map((c, i) => [c, img[i]])); }
+  named(name, img) { const { cols } = this.tables.get(name); return img && Object.fromEntries(cols.map((c, i) => [c, img[i] instanceof Real ? img[i].v : img[i]])); }
 
   sameAnswer(sql, a, b, same) { return same(a, b); }
 
   async snapshot() {
     const out = {};
     for (const t of this.tables.values()) {
-      out[t.name] = this.raw.all(`SELECT ${t.cols.map(q).join(',')} FROM ${q(t.name)} ORDER BY ${t.key.map((i) => q(t.cols[i])).join(',')}`).rows.map(dump);
+      out[t.name] = this.grab(t, `ORDER BY ${t.key.map((i) => q(t.cols[i])).join(',')}`).map(dump);
     }
     return out;
   }
